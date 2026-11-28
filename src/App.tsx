@@ -62,6 +62,8 @@ import {
   Moon,
   BarChart3,
   FileSpreadsheet,
+  Loader2,
+  QrCode,
 } from "lucide-react";
 import {
   DEFAULT_WHATSAPP_TEMPLATES,
@@ -105,6 +107,14 @@ import {
 import { CentralizedReminderTemplatesSection } from "./components/CentralizedReminderTemplatesSection";
 import { DelinquencyEvolutionChart } from "./components/DelinquencyEvolutionChart";
 import { exportClientsToExcel } from "./utils/clientsExcelExport";
+import {
+  CepLookupStatus,
+  CepTargetKey,
+  extractCepDigits,
+  formatCepMask,
+} from "./utils/cepMask";
+import { CepLookupStatusBadge } from "./components/CepLookupStatusBadge";
+import { PixQrModal, PixQrModalTarget } from "./components/PixQrModal";
 import {
   DEFAULT_PUSH_CONFIG,
   normalizePushConfig,
@@ -638,6 +648,8 @@ export default function App() {
   >("clientes");
   const [showClientesDelinquencyChart, setShowClientesDelinquencyChart] =
     useState(false);
+  const [pixQrModalTarget, setPixQrModalTarget] =
+    useState<PixQrModalTarget | null>(null);
   //
 
   const [produtos, setProdutos] = useState<Produto[]>([]);
@@ -3069,6 +3081,26 @@ export default function App() {
   const [loadingCep, setLoadingCep] = useState(false);
   const [loadingParenteCep, setLoadingParenteCep] = useState(false);
   const [loadingAtividadeCep, setLoadingAtividadeCep] = useState(false);
+  const [cepLookupStatus, setCepLookupStatus] = useState<
+    Record<CepTargetKey, CepLookupStatus>
+  >({
+    client: "idle",
+    parente: "idle",
+    atividadeFinanceira: "idle",
+    produto: "idle",
+  });
+  const lastFetchedCepRef = useRef<Record<CepTargetKey, string>>({
+    client: "",
+    parente: "",
+    atividadeFinanceira: "",
+    produto: "",
+  });
+  const cepRequestSeqRef = useRef<Record<CepTargetKey, number>>({
+    client: 0,
+    parente: 0,
+    atividadeFinanceira: 0,
+    produto: 0,
+  });
   const [cpfError, setCpfError] = useState("");
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [showContactModal, setShowContactModal] = useState(false);
@@ -3197,32 +3229,43 @@ export default function App() {
   };
 
   const handleSelectCep = (address: any) => {
+    const maskedCep = formatCepMask(address.cep || "");
+    const cleanCep = extractCepDigits(maskedCep);
     if (cepTarget === "client") {
       setFormData((prev) => ({
         ...prev,
-        cep: address.cep,
-        endereco: address.logradouro,
-        bairro: address.bairro,
-        cidade: address.localidade,
-        estado: address.uf,
+        cep: maskedCep,
+        endereco: address.logradouro || "",
+        bairro: address.bairro || "",
+        cidade: address.localidade || "",
+        estado: address.uf || "",
       }));
+      lastFetchedCepRef.current.client = cleanCep;
+      setCepLookupStatus((prev) => ({ ...prev, client: "success" }));
     } else if (cepTarget === "parente") {
       setFormData((prev) => ({
         ...prev,
-        parenteCep: address.cep,
-        parenteEndereco: address.logradouro,
-        parenteBairro: address.bairro,
-        parenteCidade: address.localidade,
-        parenteEstado: address.uf,
+        parenteCep: maskedCep,
+        parenteEndereco: address.logradouro || "",
+        parenteBairro: address.bairro || "",
+        parenteCidade: address.localidade || "",
+        parenteEstado: address.uf || "",
       }));
+      lastFetchedCepRef.current.parente = cleanCep;
+      setCepLookupStatus((prev) => ({ ...prev, parente: "success" }));
     } else if (cepTarget === "atividadeFinanceira") {
       setFormData((prev) => ({
         ...prev,
-        atividadeFinanceiraCep: address.cep,
-        atividadeFinanceiraEndereco: address.logradouro,
-        atividadeFinanceiraBairro: address.bairro,
-        atividadeFinanceiraCidade: address.localidade,
-        atividadeFinanceiraEstado: address.uf,
+        atividadeFinanceiraCep: maskedCep,
+        atividadeFinanceiraEndereco: address.logradouro || "",
+        atividadeFinanceiraBairro: address.bairro || "",
+        atividadeFinanceiraCidade: address.localidade || "",
+        atividadeFinanceiraEstado: address.uf || "",
+      }));
+      lastFetchedCepRef.current.atividadeFinanceira = cleanCep;
+      setCepLookupStatus((prev) => ({
+        ...prev,
+        atividadeFinanceira: "success",
       }));
     }
     setShowCepSearchModal(false);
@@ -3827,6 +3870,35 @@ export default function App() {
           formattedValue = `${digits.slice(0, 2)}/${digits.slice(2, 4)}/${digits.slice(4, 8)}`;
         }
       }
+    } else if (
+      name === "cep" ||
+      name === "parenteCep" ||
+      name === "atividadeFinanceiraCep"
+    ) {
+      formattedValue = formatCepMask(value);
+      const target: "client" | "parente" | "atividadeFinanceira" =
+        name === "parenteCep"
+          ? "parente"
+          : name === "atividadeFinanceiraCep"
+            ? "atividadeFinanceira"
+            : "client";
+      const cleanCep = extractCepDigits(formattedValue);
+      setFormData((prev) => ({ ...prev, [name]: formattedValue }));
+      if (cleanCep.length === 8) {
+        if (lastFetchedCepRef.current[target] !== cleanCep) {
+          fetchAddress(formattedValue, target);
+        }
+      } else {
+        cepRequestSeqRef.current[target] += 1;
+        lastFetchedCepRef.current[target] = "";
+        setCepLookupStatus((prev) =>
+          prev[target] === "idle" ? prev : { ...prev, [target]: "idle" },
+        );
+        if (target === "parente") setLoadingParenteCep(false);
+        else if (target === "atividadeFinanceira") setLoadingAtividadeCep(false);
+        else setLoadingCep(false);
+      }
+      return;
     }
 
     setFormData((prev) => ({ ...prev, [name]: formattedValue }));
@@ -3861,52 +3933,88 @@ export default function App() {
     }
   };
 
-  const fetchProdutoAddress = async (cep: string) => {
-    const cleanCep = cep.replace(/\D/g, "");
+  const fetchProdutoAddress = async (cep: string, force = false) => {
+    const cleanCep = extractCepDigits(cep);
     if (cleanCep.length !== 8) return;
+    if (
+      !force &&
+      lastFetchedCepRef.current.produto === cleanCep &&
+      (cepLookupStatus.produto === "loading" ||
+        cepLookupStatus.produto === "success")
+    ) {
+      return;
+    }
+    lastFetchedCepRef.current.produto = cleanCep;
+    const reqSeq = ++cepRequestSeqRef.current.produto;
     setLoadingCep(true);
+    setCepLookupStatus((prev) => ({ ...prev, produto: "loading" }));
     try {
       const response = await fetch(
         `https://viacep.com.br/ws/${cleanCep}/json/`,
       );
+      if (!response.ok) throw new Error("ViaCEP error");
       const data = await response.json();
+      if (cepRequestSeqRef.current.produto !== reqSeq) return;
       if (!data.erro) {
         setProdutoFormData((prev) => ({
           ...prev,
+          cep: formatCepMask(cleanCep),
           endereco: data.logradouro || "",
           bairro: data.bairro || "",
           cidade: data.localidade || "",
           estado: data.uf || "",
         }));
+        setCepLookupStatus((prev) => ({ ...prev, produto: "success" }));
+      } else {
+        setCepLookupStatus((prev) => ({ ...prev, produto: "not_found" }));
       }
     } catch (error) {
+      if (cepRequestSeqRef.current.produto !== reqSeq) return;
       console.error("Erro ao buscar CEP:", error);
+      setCepLookupStatus((prev) => ({ ...prev, produto: "error" }));
     } finally {
-      setLoadingCep(false);
+      if (cepRequestSeqRef.current.produto === reqSeq) {
+        setLoadingCep(false);
+      }
     }
   };
 
   const fetchAddress = async (
     cep: string,
     target: "client" | "parente" | "atividadeFinanceira",
+    force = false,
   ) => {
-    const cleanCep = cep.replace(/\D/g, "");
+    const cleanCep = extractCepDigits(cep);
     if (cleanCep.length !== 8) return;
+    if (
+      !force &&
+      lastFetchedCepRef.current[target] === cleanCep &&
+      (cepLookupStatus[target] === "loading" ||
+        cepLookupStatus[target] === "success")
+    ) {
+      return;
+    }
+    lastFetchedCepRef.current[target] = cleanCep;
+    const reqSeq = ++cepRequestSeqRef.current[target];
 
     if (target === "parente") setLoadingParenteCep(true);
     else if (target === "atividadeFinanceira") setLoadingAtividadeCep(true);
     else setLoadingCep(true);
+    setCepLookupStatus((prev) => ({ ...prev, [target]: "loading" }));
 
     try {
       const response = await fetch(
         `https://viacep.com.br/ws/${cleanCep}/json/`,
       );
+      if (!response.ok) throw new Error("ViaCEP error");
       const data = await response.json();
+      if (cepRequestSeqRef.current[target] !== reqSeq) return;
 
       if (!data.erro) {
         if (target === "parente") {
           setFormData((prev) => ({
             ...prev,
+            parenteCep: formatCepMask(cleanCep),
             parenteEndereco: data.logradouro || "",
             parenteBairro: data.bairro || "",
             parenteCidade: data.localidade || "",
@@ -3915,6 +4023,7 @@ export default function App() {
         } else if (target === "atividadeFinanceira") {
           setFormData((prev) => ({
             ...prev,
+            atividadeFinanceiraCep: formatCepMask(cleanCep),
             atividadeFinanceiraEndereco: data.logradouro || "",
             atividadeFinanceiraBairro: data.bairro || "",
             atividadeFinanceiraCidade: data.localidade || "",
@@ -3923,19 +4032,27 @@ export default function App() {
         } else {
           setFormData((prev) => ({
             ...prev,
+            cep: formatCepMask(cleanCep),
             endereco: data.logradouro || "",
             bairro: data.bairro || "",
             cidade: data.localidade || "",
             estado: data.uf || "",
           }));
         }
+        setCepLookupStatus((prev) => ({ ...prev, [target]: "success" }));
+      } else {
+        setCepLookupStatus((prev) => ({ ...prev, [target]: "not_found" }));
       }
     } catch (error) {
+      if (cepRequestSeqRef.current[target] !== reqSeq) return;
       console.error("Erro ao buscar CEP:", error);
+      setCepLookupStatus((prev) => ({ ...prev, [target]: "error" }));
     } finally {
-      if (target === "parente") setLoadingParenteCep(false);
-      else if (target === "atividadeFinanceira") setLoadingAtividadeCep(false);
-      else setLoadingCep(false);
+      if (cepRequestSeqRef.current[target] === reqSeq) {
+        if (target === "parente") setLoadingParenteCep(false);
+        else if (target === "atividadeFinanceira") setLoadingAtividadeCep(false);
+        else setLoadingCep(false);
+      }
     }
   };
 
@@ -6012,24 +6129,63 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                 <div className="relative">
                   <input
                     type="text"
+                    inputMode="numeric"
+                    maxLength={9}
                     required
-                    value={produtoFormData.cep}
+                    value={formatCepMask(produtoFormData.cep)}
                     onChange={(e) => {
-                      let v = e.target.value.replace(/\D/g, "");
-                      if (v.length > 8) v = v.slice(0, 8);
-                      if (v.length > 5) v = `${v.slice(0, 5)}-${v.slice(5)}`;
-                      setProdutoFormData({ ...produtoFormData, cep: v });
+                      const masked = formatCepMask(e.target.value);
+                      const cleanCep = extractCepDigits(masked);
+                      setProdutoFormData({ ...produtoFormData, cep: masked });
+                      if (cleanCep.length === 8) {
+                        if (lastFetchedCepRef.current.produto !== cleanCep) {
+                          fetchProdutoAddress(masked);
+                        }
+                      } else {
+                        cepRequestSeqRef.current.produto += 1;
+                        lastFetchedCepRef.current.produto = "";
+                        setLoadingCep(false);
+                        setCepLookupStatus((prev) =>
+                          prev.produto === "idle"
+                            ? prev
+                            : { ...prev, produto: "idle" },
+                        );
+                      }
                     }}
                     onBlur={(e) => fetchProdutoAddress(e.target.value)}
-                    className="w-full px-4 py-3 bg-slate-50 border border-slate-200 rounded-xl focus:ring-2 focus:ring-yellow-500 focus:border-yellow-500 transition-colors outline-none"
+                    className={`w-full px-4 py-3 border rounded-xl transition-all outline-none ${
+                      cepLookupStatus.produto === "loading"
+                        ? "bg-amber-50/50 border-amber-400 ring-2 ring-amber-200 pr-28"
+                        : cepLookupStatus.produto === "success"
+                          ? "bg-emerald-50/20 border-emerald-400 focus:ring-2 focus:ring-emerald-500 focus:border-emerald-500 pr-10"
+                          : cepLookupStatus.produto === "not_found" ||
+                              cepLookupStatus.produto === "error"
+                            ? "bg-rose-50/20 border-rose-400 focus:ring-2 focus:ring-rose-500 focus:border-rose-500 pr-10"
+                            : "bg-slate-50 border-slate-200 focus:ring-2 focus:ring-yellow-500 focus:border-yellow-500"
+                    }`}
                     placeholder="00000-000"
                   />
-                  {loadingCep && (
-                    <div className="absolute right-3 top-1/2 -translate-y-1/2">
-                      <div className="w-5 h-5 border-2 border-yellow-500 border-t-transparent rounded-full animate-spin"></div>
+                  {cepLookupStatus.produto === "loading" && (
+                    <div className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 inline-flex items-center gap-1 rounded-md bg-amber-100 px-2 py-0.5 text-xs font-semibold text-amber-800">
+                      <Loader2 size={14} className="animate-spin text-amber-600" />
+                      <span>Buscando...</span>
                     </div>
                   )}
+                  {cepLookupStatus.produto === "success" && (
+                    <CheckCircle2
+                      size={18}
+                      className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 text-emerald-600"
+                    />
+                  )}
+                  {(cepLookupStatus.produto === "not_found" ||
+                    cepLookupStatus.produto === "error") && (
+                    <AlertCircle
+                      size={18}
+                      className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 text-rose-500"
+                    />
+                  )}
                 </div>
+                <CepLookupStatusBadge status={cepLookupStatus.produto} />
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
@@ -6047,8 +6203,16 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                         endereco: e.target.value,
                       })
                     }
-                    className="w-full px-4 py-3 bg-slate-50 border border-slate-200 rounded-xl focus:ring-2 focus:ring-yellow-500 focus:border-yellow-500 transition-colors outline-none"
-                    placeholder="Rua, Avenida, etc."
+                    className={`w-full px-4 py-3 border rounded-xl focus:ring-2 focus:ring-yellow-500 focus:border-yellow-500 transition-colors outline-none ${
+                      cepLookupStatus.produto === "loading"
+                        ? "animate-pulse bg-amber-50/60 border-amber-300"
+                        : "bg-slate-50 border-slate-200"
+                    }`}
+                    placeholder={
+                      cepLookupStatus.produto === "loading"
+                        ? "Buscando endereço..."
+                        : "Rua, Avenida, etc."
+                    }
                   />
                 </div>
                 <div>
@@ -6103,8 +6267,16 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                         bairro: e.target.value,
                       })
                     }
-                    className="w-full px-4 py-3 bg-slate-50 border border-slate-200 rounded-xl focus:ring-2 focus:ring-yellow-500 focus:border-yellow-500 transition-colors outline-none"
-                    placeholder="Bairro"
+                    className={`w-full px-4 py-3 border rounded-xl focus:ring-2 focus:ring-yellow-500 focus:border-yellow-500 transition-colors outline-none ${
+                      cepLookupStatus.produto === "loading"
+                        ? "animate-pulse bg-amber-50/60 border-amber-300"
+                        : "bg-slate-50 border-slate-200"
+                    }`}
+                    placeholder={
+                      cepLookupStatus.produto === "loading"
+                        ? "Buscando..."
+                        : "Bairro"
+                    }
                   />
                 </div>
               </div>
@@ -6124,8 +6296,16 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                         cidade: e.target.value,
                       })
                     }
-                    className="w-full px-4 py-3 bg-slate-50 border border-slate-200 rounded-xl focus:ring-2 focus:ring-yellow-500 focus:border-yellow-500 transition-colors outline-none"
-                    placeholder="Cidade"
+                    className={`w-full px-4 py-3 border rounded-xl focus:ring-2 focus:ring-yellow-500 focus:border-yellow-500 transition-colors outline-none ${
+                      cepLookupStatus.produto === "loading"
+                        ? "animate-pulse bg-amber-50/60 border-amber-300"
+                        : "bg-slate-50 border-slate-200"
+                    }`}
+                    placeholder={
+                      cepLookupStatus.produto === "loading"
+                        ? "Buscando..."
+                        : "Cidade"
+                    }
                   />
                 </div>
                 <div>
@@ -6143,8 +6323,14 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                         estado: e.target.value.toUpperCase(),
                       })
                     }
-                    className="w-full px-4 py-3 bg-slate-50 border border-slate-200 rounded-xl focus:ring-2 focus:ring-yellow-500 focus:border-yellow-500 transition-colors outline-none uppercase"
-                    placeholder="UF"
+                    className={`w-full px-4 py-3 border rounded-xl focus:ring-2 focus:ring-yellow-500 focus:border-yellow-500 transition-colors outline-none uppercase ${
+                      cepLookupStatus.produto === "loading"
+                        ? "animate-pulse bg-amber-50/60 border-amber-300"
+                        : "bg-slate-50 border-slate-200"
+                    }`}
+                    placeholder={
+                      cepLookupStatus.produto === "loading" ? "..." : "UF"
+                    }
                   />
                 </div>
               </div>
@@ -18066,6 +18252,33 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                             </td>
                             <td className="py-3 px-4 align-top text-right print:hidden">
                               <div className="flex items-center justify-end gap-2">
+                                {item.isVencido && (
+                                  <button
+                                    type="button"
+                                    data-testid={`gerar-qr-pix-btn-${item.uniqueKey}`}
+                                    onClick={() =>
+                                      setPixQrModalTarget({
+                                        clientName: item.clientName,
+                                        clientPhone: item.clientPhone,
+                                        referencia:
+                                          item.prazo === "abater"
+                                            ? `Lembrete #${item.numero}`
+                                            : `Parcela #${item.numero}`,
+                                        dataVencimentoLabel: formatDate(
+                                          item.dataVencimentoClean,
+                                        ),
+                                        diasAtraso: item.diasAtraso,
+                                        valor: Number(item.valorRestante || 0),
+                                        txidHint: `${item.prazo === "abater" ? "LEM" : "PAR"}${item.numero || 1}`,
+                                      })
+                                    }
+                                    className="px-2.5 py-1.5 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap shrink-0 flex items-center gap-1 bg-amber-50 text-amber-800 hover:bg-amber-100 border border-amber-300"
+                                    title="Gerar QR Code e código Pix copia-e-cola para esta parcela vencida"
+                                  >
+                                    <QrCode size={14} />
+                                    <span>Gerar QR Pix</span>
+                                  </button>
+                                )}
                                 <button
                                   type="button"
                                   onClick={() => handleToggleLembretePago(item)}
@@ -18306,6 +18519,11 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                   </div>
                 </div>
               )}
+              <PixQrModal
+                target={pixQrModalTarget}
+                onClose={() => setPixQrModalTarget(null)}
+                onCopyText={copyTextSafe}
+              />
             </div>
           )}
 
@@ -20186,16 +20404,43 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                   <div className="relative flex-1 min-w-0">
                     <input
                       type="text"
+                      inputMode="numeric"
+                      maxLength={9}
                       name="cep"
-                      value={formData.cep}
+                      value={formatCepMask(formData.cep)}
                       onChange={handleInputChange}
                       onBlur={(e) => handleCepBlur(e, "client")}
-                      className="w-full px-3.5 py-2 border border-slate-300 rounded-lg focus:ring-2 focus:ring-yellow-500 focus:border-yellow-500 outline-none transition-all"
+                      className={`w-full px-3.5 py-2 border rounded-lg outline-none transition-all ${
+                        cepLookupStatus.client === "loading"
+                          ? "border-amber-400 bg-amber-50/40 ring-2 ring-amber-200 pr-24"
+                          : cepLookupStatus.client === "success"
+                            ? "border-emerald-400 bg-emerald-50/20 focus:ring-2 focus:ring-emerald-500 focus:border-emerald-500 pr-9"
+                            : cepLookupStatus.client === "not_found" ||
+                                cepLookupStatus.client === "error"
+                              ? "border-rose-400 bg-rose-50/20 focus:ring-2 focus:ring-rose-500 focus:border-rose-500 pr-9"
+                              : "border-slate-300 focus:ring-2 focus:ring-yellow-500 focus:border-yellow-500"
+                      }`}
                       placeholder="00000-000"
                       required
                     />
-                    {loadingCep && (
-                      <div className="absolute right-3 top-1/2 -translate-y-1/2 w-4 h-4 border-2 border-yellow-500 border-t-transparent rounded-full animate-spin"></div>
+                    {cepLookupStatus.client === "loading" && (
+                      <div className="pointer-events-none absolute right-2 top-1/2 -translate-y-1/2 inline-flex items-center gap-1 rounded bg-amber-100 px-1.5 py-0.5 text-[11px] font-semibold text-amber-800">
+                        <Loader2 size={12} className="animate-spin text-amber-600" />
+                        <span>Buscando...</span>
+                      </div>
+                    )}
+                    {cepLookupStatus.client === "success" && (
+                      <CheckCircle2
+                        size={16}
+                        className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 text-emerald-600"
+                      />
+                    )}
+                    {(cepLookupStatus.client === "not_found" ||
+                      cepLookupStatus.client === "error") && (
+                      <AlertCircle
+                        size={16}
+                        className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 text-rose-500"
+                      />
                     )}
                   </div>
                   <button
@@ -20211,6 +20456,7 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                     <Search size={18} />
                   </button>
                 </div>
+                <CepLookupStatusBadge status={cepLookupStatus.client} />
                 <button
                   type="button"
                   onClick={() => {
@@ -20232,7 +20478,16 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                   name="endereco"
                   value={formData.endereco}
                   onChange={handleInputChange}
-                  className="w-full px-4 py-2 border border-slate-300 rounded-lg bg-slate-50 focus:bg-white focus:ring-2 focus:ring-yellow-500 focus:border-yellow-500 outline-none transition-all"
+                  placeholder={
+                    cepLookupStatus.client === "loading"
+                      ? "Buscando endereço..."
+                      : undefined
+                  }
+                  className={`w-full px-4 py-2 border rounded-lg focus:bg-white focus:ring-2 focus:ring-yellow-500 focus:border-yellow-500 outline-none transition-all ${
+                    cepLookupStatus.client === "loading"
+                      ? "animate-pulse bg-amber-50/60 border-amber-300"
+                      : "border-slate-300 bg-slate-50"
+                  }`}
                   required
                 />
               </div>
@@ -20273,7 +20528,16 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                   name="bairro"
                   value={formData.bairro}
                   onChange={handleInputChange}
-                  className="w-full px-4 py-2 border border-slate-300 rounded-lg bg-slate-50 focus:bg-white focus:ring-2 focus:ring-yellow-500 focus:border-yellow-500 outline-none transition-all"
+                  placeholder={
+                    cepLookupStatus.client === "loading"
+                      ? "Buscando..."
+                      : undefined
+                  }
+                  className={`w-full px-4 py-2 border rounded-lg focus:bg-white focus:ring-2 focus:ring-yellow-500 focus:border-yellow-500 outline-none transition-all ${
+                    cepLookupStatus.client === "loading"
+                      ? "animate-pulse bg-amber-50/60 border-amber-300"
+                      : "border-slate-300 bg-slate-50"
+                  }`}
                   required
                 />
               </div>
@@ -20287,7 +20551,16 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                   name="cidade"
                   value={formData.cidade}
                   onChange={handleInputChange}
-                  className="w-full px-4 py-2 border border-slate-300 rounded-lg bg-slate-50 focus:bg-white focus:ring-2 focus:ring-yellow-500 focus:border-yellow-500 outline-none transition-all"
+                  placeholder={
+                    cepLookupStatus.client === "loading"
+                      ? "Buscando..."
+                      : undefined
+                  }
+                  className={`w-full px-4 py-2 border rounded-lg focus:bg-white focus:ring-2 focus:ring-yellow-500 focus:border-yellow-500 outline-none transition-all ${
+                    cepLookupStatus.client === "loading"
+                      ? "animate-pulse bg-amber-50/60 border-amber-300"
+                      : "border-slate-300 bg-slate-50"
+                  }`}
                   required
                 />
               </div>
@@ -20301,7 +20574,14 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                   name="estado"
                   value={formData.estado}
                   onChange={handleInputChange}
-                  className="w-full px-4 py-2 border border-slate-300 rounded-lg bg-slate-50 focus:bg-white focus:ring-2 focus:ring-yellow-500 focus:border-yellow-500 outline-none transition-all"
+                  placeholder={
+                    cepLookupStatus.client === "loading" ? "..." : undefined
+                  }
+                  className={`w-full px-4 py-2 border rounded-lg focus:bg-white focus:ring-2 focus:ring-yellow-500 focus:border-yellow-500 outline-none transition-all ${
+                    cepLookupStatus.client === "loading"
+                      ? "animate-pulse bg-amber-50/60 border-amber-300"
+                      : "border-slate-300 bg-slate-50"
+                  }`}
                   required
                 />
               </div>
@@ -20367,19 +20647,49 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                 <label className="block text-sm font-medium text-slate-700 mb-1">
                   CEP do parente
                 </label>
-                <input
-                  type="text"
-                  name="parenteCep"
-                  value={formData.parenteCep}
-                  onChange={handleInputChange}
-                  onBlur={(e) => handleCepBlur(e, "parente")}
-                  className="w-full px-4 py-2 border border-slate-300 rounded-lg focus:ring-2 focus:ring-yellow-500 focus:border-yellow-500 outline-none transition-all"
-                  placeholder="00000-000"
-                  required={!isEditingClientData}
-                />
-                {loadingParenteCep && (
-                  <div className="absolute right-3 top-9 w-4 h-4 border-2 border-yellow-500 border-t-transparent rounded-full animate-spin"></div>
-                )}
+                <div className="relative">
+                  <input
+                    type="text"
+                    inputMode="numeric"
+                    maxLength={9}
+                    name="parenteCep"
+                    value={formatCepMask(formData.parenteCep)}
+                    onChange={handleInputChange}
+                    onBlur={(e) => handleCepBlur(e, "parente")}
+                    className={`w-full px-4 py-2 border rounded-lg outline-none transition-all ${
+                      cepLookupStatus.parente === "loading"
+                        ? "border-amber-400 bg-amber-50/40 ring-2 ring-amber-200 pr-24"
+                        : cepLookupStatus.parente === "success"
+                          ? "border-emerald-400 bg-emerald-50/20 focus:ring-2 focus:ring-emerald-500 focus:border-emerald-500 pr-9"
+                          : cepLookupStatus.parente === "not_found" ||
+                              cepLookupStatus.parente === "error"
+                            ? "border-rose-400 bg-rose-50/20 focus:ring-2 focus:ring-rose-500 focus:border-rose-500 pr-9"
+                            : "border-slate-300 focus:ring-2 focus:ring-yellow-500 focus:border-yellow-500"
+                    }`}
+                    placeholder="00000-000"
+                    required={!isEditingClientData}
+                  />
+                  {cepLookupStatus.parente === "loading" && (
+                    <div className="pointer-events-none absolute right-2 top-1/2 -translate-y-1/2 inline-flex items-center gap-1 rounded bg-amber-100 px-1.5 py-0.5 text-[11px] font-semibold text-amber-800">
+                      <Loader2 size={12} className="animate-spin text-amber-600" />
+                      <span>Buscando...</span>
+                    </div>
+                  )}
+                  {cepLookupStatus.parente === "success" && (
+                    <CheckCircle2
+                      size={16}
+                      className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 text-emerald-600"
+                    />
+                  )}
+                  {(cepLookupStatus.parente === "not_found" ||
+                    cepLookupStatus.parente === "error") && (
+                    <AlertCircle
+                      size={16}
+                      className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 text-rose-500"
+                    />
+                  )}
+                </div>
+                <CepLookupStatusBadge status={cepLookupStatus.parente} />
                 <button
                   type="button"
                   onClick={() => {
@@ -20401,7 +20711,16 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                   name="parenteEndereco"
                   value={formData.parenteEndereco}
                   onChange={handleInputChange}
-                  className="w-full px-4 py-2 border border-slate-300 rounded-lg bg-slate-50 focus:bg-white focus:ring-2 focus:ring-yellow-500 focus:border-yellow-500 outline-none transition-all"
+                  placeholder={
+                    cepLookupStatus.parente === "loading"
+                      ? "Buscando endereço..."
+                      : undefined
+                  }
+                  className={`w-full px-4 py-2 border rounded-lg focus:bg-white focus:ring-2 focus:ring-yellow-500 focus:border-yellow-500 outline-none transition-all ${
+                    cepLookupStatus.parente === "loading"
+                      ? "animate-pulse bg-amber-50/60 border-amber-300"
+                      : "border-slate-300 bg-slate-50"
+                  }`}
                   required={!isEditingClientData}
                 />
               </div>
@@ -20442,7 +20761,16 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                   name="parenteBairro"
                   value={formData.parenteBairro}
                   onChange={handleInputChange}
-                  className="w-full px-4 py-2 border border-slate-300 rounded-lg bg-slate-50 focus:bg-white focus:ring-2 focus:ring-yellow-500 focus:border-yellow-500 outline-none transition-all"
+                  placeholder={
+                    cepLookupStatus.parente === "loading"
+                      ? "Buscando..."
+                      : undefined
+                  }
+                  className={`w-full px-4 py-2 border rounded-lg focus:bg-white focus:ring-2 focus:ring-yellow-500 focus:border-yellow-500 outline-none transition-all ${
+                    cepLookupStatus.parente === "loading"
+                      ? "animate-pulse bg-amber-50/60 border-amber-300"
+                      : "border-slate-300 bg-slate-50"
+                  }`}
                   required={!isEditingClientData}
                 />
               </div>
@@ -20456,7 +20784,16 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                   name="parenteCidade"
                   value={formData.parenteCidade}
                   onChange={handleInputChange}
-                  className="w-full px-4 py-2 border border-slate-300 rounded-lg bg-slate-50 focus:bg-white focus:ring-2 focus:ring-yellow-500 focus:border-yellow-500 outline-none transition-all"
+                  placeholder={
+                    cepLookupStatus.parente === "loading"
+                      ? "Buscando..."
+                      : undefined
+                  }
+                  className={`w-full px-4 py-2 border rounded-lg focus:bg-white focus:ring-2 focus:ring-yellow-500 focus:border-yellow-500 outline-none transition-all ${
+                    cepLookupStatus.parente === "loading"
+                      ? "animate-pulse bg-amber-50/60 border-amber-300"
+                      : "border-slate-300 bg-slate-50"
+                  }`}
                   required={!isEditingClientData}
                 />
               </div>
@@ -20470,7 +20807,14 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                   name="parenteEstado"
                   value={formData.parenteEstado}
                   onChange={handleInputChange}
-                  className="w-full px-4 py-2 border border-slate-300 rounded-lg bg-slate-50 focus:bg-white focus:ring-2 focus:ring-yellow-500 focus:border-yellow-500 outline-none transition-all"
+                  placeholder={
+                    cepLookupStatus.parente === "loading" ? "..." : undefined
+                  }
+                  className={`w-full px-4 py-2 border rounded-lg focus:bg-white focus:ring-2 focus:ring-yellow-500 focus:border-yellow-500 outline-none transition-all ${
+                    cepLookupStatus.parente === "loading"
+                      ? "animate-pulse bg-amber-50/60 border-amber-300"
+                      : "border-slate-300 bg-slate-50"
+                  }`}
                   required={!isEditingClientData}
                 />
               </div>
@@ -20510,18 +20854,51 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                     <label className="block text-sm font-medium text-slate-700 mb-1">
                       CEP
                     </label>
-                    <input
-                      type="text"
-                      name="atividadeFinanceiraCep"
-                      value={formData.atividadeFinanceiraCep}
-                      onChange={handleInputChange}
-                      onBlur={(e) => handleCepBlur(e, "atividadeFinanceira")}
-                      className="w-full px-4 py-2 border border-slate-300 rounded-lg focus:ring-2 focus:ring-yellow-500 focus:border-yellow-500 outline-none transition-all"
-                      placeholder="00000-000"
+                    <div className="relative">
+                      <input
+                        type="text"
+                        inputMode="numeric"
+                        maxLength={9}
+                        name="atividadeFinanceiraCep"
+                        value={formatCepMask(formData.atividadeFinanceiraCep)}
+                        onChange={handleInputChange}
+                        onBlur={(e) => handleCepBlur(e, "atividadeFinanceira")}
+                        className={`w-full px-4 py-2 border rounded-lg outline-none transition-all ${
+                          cepLookupStatus.atividadeFinanceira === "loading"
+                            ? "border-amber-400 bg-amber-50/40 ring-2 ring-amber-200 pr-24"
+                            : cepLookupStatus.atividadeFinanceira === "success"
+                              ? "border-emerald-400 bg-emerald-50/20 focus:ring-2 focus:ring-emerald-500 focus:border-emerald-500 pr-9"
+                              : cepLookupStatus.atividadeFinanceira ===
+                                    "not_found" ||
+                                  cepLookupStatus.atividadeFinanceira === "error"
+                                ? "border-rose-400 bg-rose-50/20 focus:ring-2 focus:ring-rose-500 focus:border-rose-500 pr-9"
+                                : "border-slate-300 focus:ring-2 focus:ring-yellow-500 focus:border-yellow-500"
+                        }`}
+                        placeholder="00000-000"
+                      />
+                      {cepLookupStatus.atividadeFinanceira === "loading" && (
+                        <div className="pointer-events-none absolute right-2 top-1/2 -translate-y-1/2 inline-flex items-center gap-1 rounded bg-amber-100 px-1.5 py-0.5 text-[11px] font-semibold text-amber-800">
+                          <Loader2 size={12} className="animate-spin text-amber-600" />
+                          <span>Buscando...</span>
+                        </div>
+                      )}
+                      {cepLookupStatus.atividadeFinanceira === "success" && (
+                        <CheckCircle2
+                          size={16}
+                          className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 text-emerald-600"
+                        />
+                      )}
+                      {(cepLookupStatus.atividadeFinanceira === "not_found" ||
+                        cepLookupStatus.atividadeFinanceira === "error") && (
+                        <AlertCircle
+                          size={16}
+                          className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 text-rose-500"
+                        />
+                      )}
+                    </div>
+                    <CepLookupStatusBadge
+                      status={cepLookupStatus.atividadeFinanceira}
                     />
-                    {loadingAtividadeCep && (
-                      <div className="absolute right-3 top-9 w-4 h-4 border-2 border-yellow-500 border-t-transparent rounded-full animate-spin"></div>
-                    )}
                     <button
                       type="button"
                       onClick={() => {
@@ -20543,7 +20920,16 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                       name="atividadeFinanceiraEndereco"
                       value={formData.atividadeFinanceiraEndereco}
                       onChange={handleInputChange}
-                      className="w-full px-4 py-2 border border-slate-300 rounded-lg bg-slate-50 focus:bg-white focus:ring-2 focus:ring-yellow-500 focus:border-yellow-500 outline-none transition-all"
+                      placeholder={
+                        cepLookupStatus.atividadeFinanceira === "loading"
+                          ? "Buscando endereço..."
+                          : undefined
+                      }
+                      className={`w-full px-4 py-2 border rounded-lg focus:bg-white focus:ring-2 focus:ring-yellow-500 focus:border-yellow-500 outline-none transition-all ${
+                        cepLookupStatus.atividadeFinanceira === "loading"
+                          ? "animate-pulse bg-amber-50/60 border-amber-300"
+                          : "border-slate-300 bg-slate-50"
+                      }`}
                     />
                   </div>
 
@@ -20582,7 +20968,16 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                       name="atividadeFinanceiraBairro"
                       value={formData.atividadeFinanceiraBairro}
                       onChange={handleInputChange}
-                      className="w-full px-4 py-2 border border-slate-300 rounded-lg bg-slate-50 focus:bg-white focus:ring-2 focus:ring-yellow-500 focus:border-yellow-500 outline-none transition-all"
+                      placeholder={
+                        cepLookupStatus.atividadeFinanceira === "loading"
+                          ? "Buscando..."
+                          : undefined
+                      }
+                      className={`w-full px-4 py-2 border rounded-lg focus:bg-white focus:ring-2 focus:ring-yellow-500 focus:border-yellow-500 outline-none transition-all ${
+                        cepLookupStatus.atividadeFinanceira === "loading"
+                          ? "animate-pulse bg-amber-50/60 border-amber-300"
+                          : "border-slate-300 bg-slate-50"
+                      }`}
                     />
                   </div>
 
@@ -20595,7 +20990,16 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                       name="atividadeFinanceiraCidade"
                       value={formData.atividadeFinanceiraCidade}
                       onChange={handleInputChange}
-                      className="w-full px-4 py-2 border border-slate-300 rounded-lg bg-slate-50 focus:bg-white focus:ring-2 focus:ring-yellow-500 focus:border-yellow-500 outline-none transition-all"
+                      placeholder={
+                        cepLookupStatus.atividadeFinanceira === "loading"
+                          ? "Buscando..."
+                          : undefined
+                      }
+                      className={`w-full px-4 py-2 border rounded-lg focus:bg-white focus:ring-2 focus:ring-yellow-500 focus:border-yellow-500 outline-none transition-all ${
+                        cepLookupStatus.atividadeFinanceira === "loading"
+                          ? "animate-pulse bg-amber-50/60 border-amber-300"
+                          : "border-slate-300 bg-slate-50"
+                      }`}
                     />
                   </div>
 
@@ -20608,7 +21012,16 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                       name="atividadeFinanceiraEstado"
                       value={formData.atividadeFinanceiraEstado}
                       onChange={handleInputChange}
-                      className="w-full px-4 py-2 border border-slate-300 rounded-lg bg-slate-50 focus:bg-white focus:ring-2 focus:ring-yellow-500 focus:border-yellow-500 outline-none transition-all"
+                      placeholder={
+                        cepLookupStatus.atividadeFinanceira === "loading"
+                          ? "..."
+                          : undefined
+                      }
+                      className={`w-full px-4 py-2 border rounded-lg focus:bg-white focus:ring-2 focus:ring-yellow-500 focus:border-yellow-500 outline-none transition-all ${
+                        cepLookupStatus.atividadeFinanceira === "loading"
+                          ? "animate-pulse bg-amber-50/60 border-amber-300"
+                          : "border-slate-300 bg-slate-50"
+                      }`}
                     />
                   </div>
                 </div>
