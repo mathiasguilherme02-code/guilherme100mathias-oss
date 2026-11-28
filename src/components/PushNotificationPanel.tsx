@@ -3,9 +3,11 @@ import {
   Bell,
   BellOff,
   BellRing,
+  CalendarDays,
   CheckCircle2,
   Clock,
   Send,
+  SlidersHorizontal,
   Smartphone,
   Trash2,
   AlertTriangle,
@@ -14,13 +16,23 @@ import {
   ShieldCheck,
   UserPlus,
   Moon,
+  Pin,
 } from "lucide-react";
 import {
   BrowserPushDiagnostics,
+  PUSH_ALERT_TYPE_METADATA,
+  PushAlertPreferenceItem,
+  PushAlertTypeKey,
   PushDeviceSummary,
   PushNotificationConfig,
+  PushPreferredScheduleConfig,
   QuietHoursConfig,
+  getBrazilDayOfWeek,
+  getEffectiveAlertPreferredTime,
   isTimeInQuietWindow,
+  isWithinPushPreferredSchedule,
+  normalizePushConfig,
+  updatePushAlertPreference,
 } from "../utils/pushNotifications";
 import { getBrazilTimeHHMM } from "../utils/whatsappReminders";
 
@@ -61,6 +73,16 @@ interface PushNotificationPanelProps {
   onRefreshStatus: () => void;
 }
 
+const WEEKDAY_LABELS: Array<{ day: number; short: string; full: string }> = [
+  { day: 0, short: "Dom", full: "Domingo" },
+  { day: 1, short: "Seg", full: "Segunda-feira" },
+  { day: 2, short: "Ter", full: "Terça-feira" },
+  { day: 3, short: "Qua", full: "Quarta-feira" },
+  { day: 4, short: "Qui", full: "Quinta-feira" },
+  { day: 5, short: "Sex", full: "Sexta-feira" },
+  { day: 6, short: "Sáb", full: "Sábado" },
+];
+
 export const PushNotificationPanel: React.FC<PushNotificationPanelProps> = ({
   pushSupported,
   permissionState,
@@ -92,6 +114,15 @@ export const PushNotificationPanel: React.FC<PushNotificationPanelProps> = ({
   const [testClientName, setTestClientName] = useState("João Silva (Teste)");
   const [testClientValue, setTestClientValue] = useState("1500");
 
+  const normalizedConfig = normalizePushConfig(pushConfig);
+  const nowHHMM = getBrazilTimeHHMM();
+  const todayDow = getBrazilDayOfWeek();
+  const insidePreferredSchedule = isWithinPushPreferredSchedule(
+    normalizedConfig,
+    nowHHMM,
+    todayDow,
+  );
+
   const isInIframe =
     typeof window !== "undefined" && window.self !== window.top;
 
@@ -112,8 +143,68 @@ export const PushNotificationPanel: React.FC<PushNotificationPanelProps> = ({
         ? "bg-red-100 text-red-800 border-red-200"
         : "bg-amber-100 text-amber-800 border-amber-200";
 
+  const updatePreferredSchedule = (
+    patch: Partial<PushPreferredScheduleConfig>,
+  ) => {
+    onUpdateConfig({
+      preferredSchedule: {
+        ...normalizedConfig.preferredSchedule,
+        ...patch,
+      },
+    });
+  };
+
+  const toggleAllowedDay = (day: number) => {
+    const current = normalizedConfig.preferredSchedule.allowedDays;
+    const exists = current.includes(day);
+    const nextDays = exists
+      ? current.filter((d) => d !== day)
+      : [...current, day].sort((a, b) => a - b);
+    updatePreferredSchedule({ allowedDays: nextDays });
+  };
+
+  const handleAlertPrefPatch = (
+    key: PushAlertTypeKey,
+    patch: Partial<PushAlertPreferenceItem>,
+  ) => {
+    if (key === "new_client" && patch.enabled !== undefined && Object.keys(patch).length === 1) {
+      onToggleNewClientsPush(patch.enabled);
+      return;
+    }
+    const next = updatePushAlertPreference(normalizedConfig, key, patch);
+    onUpdateConfig(next);
+  };
+
+  const handleEnableAllAlerts = () => {
+    let next = normalizedConfig;
+    for (const meta of PUSH_ALERT_TYPE_METADATA) {
+      next = updatePushAlertPreference(next, meta.key, { enabled: true });
+    }
+    onUpdateConfig(next);
+  };
+
+  const handleUseGlobalScheduleForAll = () => {
+    let next = normalizedConfig;
+    for (const meta of PUSH_ALERT_TYPE_METADATA) {
+      if (meta.supportsScheduledTime) {
+        next = updatePushAlertPreference(next, meta.key, {
+          useCustomTime: false,
+          preferredTime: normalizedConfig.horarioLembretePush,
+        });
+      }
+    }
+    onUpdateConfig(next);
+  };
+
+  const activeAlertCount = PUSH_ALERT_TYPE_METADATA.filter(
+    (meta) => normalizedConfig.alertPreferences[meta.key].enabled,
+  ).length;
+
   return (
-    <div className="mt-6 pt-6 border-t border-slate-200">
+    <div
+      className="mt-6 pt-6 border-t border-slate-200"
+      data-testid="push-notification-panel"
+    >
       <div className="bg-slate-50 border border-slate-200 rounded-2xl p-5 space-y-5">
         <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
           <div>
@@ -122,7 +213,8 @@ export const PushNotificationPanel: React.FC<PushNotificationPanelProps> = ({
               Notificações Push no Navegador (Service Worker — Segundo Plano)
             </h3>
             <p className="text-xs text-slate-500 mt-0.5">
-              Receba alertas de novos cadastros e lembretes de pagamento em tempo real diretamente no sistema operacional, mesmo com a aba fechada ou em segundo plano.
+              Configure horários preferenciais de recebimento e personalize
+              individualmente cada tipo de alerta Push em segundo plano.
             </p>
           </div>
 
@@ -130,16 +222,20 @@ export const PushNotificationPanel: React.FC<PushNotificationPanelProps> = ({
             <label className="inline-flex items-center gap-2 px-3 py-1.5 rounded-lg border border-slate-300 bg-white cursor-pointer select-none">
               <input
                 type="checkbox"
-                checked={pushConfig.enabled}
+                checked={normalizedConfig.enabled}
                 onChange={(e) => onUpdateConfig({ enabled: e.target.checked })}
                 className="rounded border-slate-300 text-yellow-600 focus:ring-yellow-500"
               />
               <span
                 className={`text-xs font-bold ${
-                  pushConfig.enabled ? "text-emerald-700" : "text-slate-600"
+                  normalizedConfig.enabled
+                    ? "text-emerald-700"
+                    : "text-slate-600"
                 }`}
               >
-                {pushConfig.enabled ? "Envio Push Ativo" : "Envio Push Pausado"}
+                {normalizedConfig.enabled
+                  ? "Envio Push Ativo"
+                  : "Envio Push Pausado"}
               </span>
             </label>
 
@@ -156,6 +252,7 @@ export const PushNotificationPanel: React.FC<PushNotificationPanelProps> = ({
 
             <button
               type="button"
+              data-testid="save-push-preferences-btn"
               disabled={isSavingConfig}
               onClick={onSaveConfig}
               className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 disabled:opacity-60 rounded-lg transition-colors"
@@ -167,7 +264,7 @@ export const PushNotificationPanel: React.FC<PushNotificationPanelProps> = ({
         </div>
 
         {quietHoursConfig?.enabled &&
-          isTimeInQuietWindow(quietHoursConfig, getBrazilTimeHHMM()) && (
+          isTimeInQuietWindow(quietHoursConfig, nowHHMM) && (
             <div className="flex items-start gap-2.5 px-3.5 py-2.5 rounded-xl bg-indigo-50 border border-indigo-200 text-xs text-indigo-900">
               <Moon size={16} className="text-indigo-600 shrink-0 mt-0.5" />
               <div>
@@ -175,7 +272,9 @@ export const PushNotificationPanel: React.FC<PushNotificationPanelProps> = ({
                   Janela de silêncio ativa agora ({quietHoursConfig.startTime} às{" "}
                   {quietHoursConfig.endTime}):
                 </span>{" "}
-                as notificações push automáticas e alertas sonoros estão temporariamente suprimidos. Os botões de teste manual continuam funcionando normalmente.
+                as notificações push automáticas e alertas sonoros estão
+                temporariamente suprimidos. Os botões de teste manual continuam
+                funcionando normalmente.
               </div>
             </div>
           )}
@@ -304,8 +403,7 @@ export const PushNotificationPanel: React.FC<PushNotificationPanelProps> = ({
                 Service Worker (Segundo Plano)
               </div>
               <div className="text-xs font-bold text-slate-800 mt-0.5">
-                {!browserDiagnostics?.serviceWorkerSupported &&
-                !pushSupported
+                {!browserDiagnostics?.serviceWorkerSupported && !pushSupported
                   ? "Indisponível"
                   : browserDiagnostics?.serviceWorkerActive
                     ? "Ativo e pronto"
@@ -329,280 +427,559 @@ export const PushNotificationPanel: React.FC<PushNotificationPanelProps> = ({
 
           {effectivePermission === "denied" && (
             <p className="text-[11px] text-red-700 bg-red-50 border border-red-200 rounded-lg px-3 py-2">
-              As notificações estão bloqueadas nas configurações deste navegador. Clique no cadeado na barra de endereço, altere <strong>Notificações</strong> para &ldquo;Permitir&rdquo; e clique em <strong>Verificar Permissão</strong>.
+              As notificações estão bloqueadas nas configurações deste
+              navegador. Clique no cadeado na barra de endereço, altere{" "}
+              <strong>Notificações</strong> para &ldquo;Permitir&rdquo; e
+              clique em <strong>Verificar Permissão</strong>.
             </p>
           )}
           {isInIframe && !isSubscribedThisDevice && (
             <p className="text-[11px] text-amber-700 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2">
-              Dica: em visualizações incorporadas (iframe), alguns navegadores bloqueiam o pedido de permissão. Caso o botão não solicite permissão, abra o painel em uma nova aba ou instale o aplicativo.
+              Dica: em visualizações incorporadas (iframe), alguns navegadores
+              bloqueiam o pedido de permissão. Caso o botão não solicite
+              permissão, abra o painel em uma nova aba ou instale o aplicativo.
             </p>
           )}
         </div>
 
-        {/* Gerenciamento e Teste — Push de Novos Cadastros + Lembretes */}
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-          <div className="bg-white border border-slate-200 rounded-xl p-4 space-y-3">
-            <h4 className="text-xs font-bold text-slate-700 uppercase tracking-wider">
-              Eventos que Disparam Push em Tempo Real
-            </h4>
-
-            {/* Seção dedicada para Novos Cadastros */}
-            <div className="p-3.5 rounded-xl border border-yellow-300 bg-yellow-50/50 space-y-3">
-              <div className="flex flex-wrap items-start justify-between gap-2">
-                <label className="flex items-start gap-2.5 cursor-pointer flex-1 min-w-[200px]">
-                  <input
-                    id="toggle-push-new-clients"
-                    type="checkbox"
-                    checked={pushConfig.notifyNewClients}
-                    onChange={(e) => onToggleNewClientsPush(e.target.checked)}
-                    className="mt-0.5 rounded border-slate-300 text-yellow-600 focus:ring-yellow-500"
-                  />
-                  <div>
-                    <div className="text-xs font-bold text-slate-900 flex items-center gap-1.5">
-                      <UserPlus size={14} className="text-yellow-700" />
-                      Notificações Push para Novos Cadastros
-                    </div>
-                    <p className="text-[11px] text-slate-600 mt-0.5 leading-relaxed">
-                      Dispara imediatamente assim que um cliente envia a ficha cadastral (nome, CPF e valor solicitado), mesmo com o navegador em segundo plano.
-                    </p>
-                  </div>
-                </label>
-
-                <span
-                  className={`px-2 py-0.5 rounded text-[10px] font-bold border shrink-0 ${
-                    pushConfig.enabled && pushConfig.notifyNewClients
-                      ? "bg-emerald-100 text-emerald-800 border-emerald-200"
-                      : "bg-slate-100 text-slate-600 border-slate-200"
-                  }`}
-                >
-                  {pushConfig.enabled && pushConfig.notifyNewClients
-                    ? "Ativo"
-                    : "Pausado"}
-                </span>
-              </div>
-
-              <div className="pt-2 border-t border-yellow-200/80 space-y-2">
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                  <div>
-                    <label className="block text-[10px] font-semibold text-slate-600 mb-0.5">
-                      Nome no teste de cadastro
-                    </label>
-                    <input
-                      type="text"
-                      value={testClientName}
-                      onChange={(e) => setTestClientName(e.target.value)}
-                      placeholder="Ex: João Silva (Teste)"
-                      className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-lg focus:ring-2 focus:ring-yellow-500 outline-none"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-[10px] font-semibold text-slate-600 mb-0.5">
-                      Valor simulado (R$)
-                    </label>
-                    <input
-                      type="number"
-                      min="1"
-                      value={testClientValue}
-                      onChange={(e) => setTestClientValue(e.target.value)}
-                      placeholder="1500"
-                      className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-lg focus:ring-2 focus:ring-yellow-500 outline-none tabular-nums"
-                    />
-                  </div>
-                </div>
-
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <button
-                    id="btn-test-new-client-push"
-                    type="button"
-                    disabled={isSendingNewClientTest || devices.length === 0}
-                    onClick={() =>
-                      onSendTestNewClientPush({
-                        clientName: testClientName,
-                        valorSolicitado: testClientValue,
-                      })
-                    }
-                    className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-bold text-slate-900 bg-yellow-400 hover:bg-yellow-500 disabled:opacity-50 rounded-lg transition-colors shadow-xs"
-                    title={
-                      devices.length === 0
-                        ? "Ative o Push neste dispositivo antes de testar o envio em segundo plano"
-                        : "Enviar uma notificação push simulando um novo cadastro de cliente"
-                    }
-                  >
-                    <UserPlus size={13} />
-                    {isSendingNewClientTest
-                      ? "Enviando teste..."
-                      : "Testar Notificação de Novo Cadastro"}
-                  </button>
-
-                  {devices.length === 0 && (
-                    <span className="text-[11px] text-amber-800 font-medium">
-                      Ative o Push neste dispositivo para enviar o teste.
-                    </span>
-                  )}
-                </div>
-
-                {lastNewClientTestResult && (
-                  <p className="text-[11px] text-slate-600 tabular-nums">
-                    Último teste de cadastro às{" "}
-                    <strong>
-                      {new Date(lastNewClientTestResult.at).toLocaleTimeString(
-                        "pt-BR",
-                      )}
-                    </strong>
-                    : {lastNewClientTestResult.sent} de{" "}
-                    {lastNewClientTestResult.total} dispositivo(s) notificado(s)
-                    {lastNewClientTestResult.failed > 0
-                      ? ` (${lastNewClientTestResult.failed} falha(s))`
-                      : ""}
-                    .
-                  </p>
-                )}
-              </div>
-            </div>
-
-            <div className="p-2.5 rounded-lg border border-slate-200 bg-slate-50/70 space-y-2.5">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <label className="flex items-center gap-2 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={pushConfig.notifyPaymentReminders}
-                    onChange={(e) =>
-                      onUpdateConfig({
-                        notifyPaymentReminders: e.target.checked,
-                      })
-                    }
-                    className="rounded border-slate-300 text-yellow-600 focus:ring-yellow-500"
-                  />
-                  <span className="text-xs font-bold text-slate-800">
-                    Lembretes de Pagamento e Vencimentos
-                  </span>
-                </label>
-
-                <div className="flex items-center gap-1.5">
-                  <span className="text-[11px] text-slate-500">Horário:</span>
-                  <input
-                    type="time"
-                    value={pushConfig.horarioLembretePush}
-                    onChange={(e) =>
-                      onUpdateConfig({ horarioLembretePush: e.target.value })
-                    }
-                    className="px-2 py-0.5 text-xs font-semibold text-slate-800 bg-white border border-slate-300 rounded outline-none tabular-nums"
-                  />
-                </div>
-              </div>
-
-              <div className="grid grid-cols-2 gap-2 pl-6 text-xs text-slate-700">
-                <label className="inline-flex items-center gap-1.5 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={pushConfig.incluirVenceHoje}
-                    onChange={(e) =>
-                      onUpdateConfig({ incluirVenceHoje: e.target.checked })
-                    }
-                    className="rounded border-slate-300 text-emerald-600"
-                  />
-                  <span>Vence Hoje</span>
-                </label>
-                <label className="inline-flex items-center gap-1.5 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={pushConfig.incluirPreVencimento}
-                    onChange={(e) =>
-                      onUpdateConfig({
-                        incluirPreVencimento: e.target.checked,
-                      })
-                    }
-                    className="rounded border-slate-300 text-emerald-600"
-                  />
-                  <span>Pré-Vencimento</span>
-                </label>
-                <label className="inline-flex items-center gap-1.5 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={pushConfig.incluirVencido}
-                    onChange={(e) =>
-                      onUpdateConfig({ incluirVencido: e.target.checked })
-                    }
-                    className="rounded border-slate-300 text-emerald-600"
-                  />
-                  <span>Em Atraso</span>
-                </label>
-                <label className="inline-flex items-center gap-1.5 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={pushConfig.incluirCongelado7Dias}
-                    onChange={(e) =>
-                      onUpdateConfig({
-                        incluirCongelado7Dias: e.target.checked,
-                      })
-                    }
-                    className="rounded border-slate-300 text-emerald-600"
-                  />
-                  <span>Juros Congelados (7d)</span>
-                </label>
-              </div>
-
-              {pushConfig.lastReminderPushAt && (
-                <p className="text-[11px] text-slate-500 pl-6 tabular-nums">
-                  Último disparo de lembretes:{" "}
-                  {new Date(pushConfig.lastReminderPushAt).toLocaleString(
-                    "pt-BR",
-                  )}
-                </p>
-              )}
-            </div>
-
-            <div className="p-2.5 rounded-lg border border-indigo-200 bg-indigo-50/50 space-y-2">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <label className="flex items-center gap-2 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={pushConfig.notifyClientDataUpdateReminders}
-                    onChange={(e) =>
-                      onUpdateConfig({
-                        notifyClientDataUpdateReminders: e.target.checked,
-                      })
-                    }
-                    className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
-                  />
-                  <span className="text-xs font-bold text-slate-800">
-                    Atualização Cadastral de Clientes (Recadastro)
-                  </span>
-                </label>
-
-                <div className="flex items-center gap-1.5">
-                  <span className="text-[11px] text-slate-600">A cada</span>
-                  <input
-                    type="number"
-                    min={1}
-                    max={24}
-                    value={pushConfig.clientDataUpdateMonths}
-                    onChange={(e) => {
-                      const val = Math.min(
-                        24,
-                        Math.max(1, parseInt(e.target.value || "3", 10) || 3),
-                      );
-                      onUpdateConfig({ clientDataUpdateMonths: val });
-                    }}
-                    className="w-14 px-2 py-0.5 text-xs font-bold text-slate-800 bg-white border border-slate-300 rounded outline-none tabular-nums text-center"
-                  />
-                  <span className="text-[11px] text-slate-600">mes(es)</span>
-                </div>
-              </div>
-
-              <p className="text-[11px] text-slate-600 pl-6 leading-relaxed">
-                Lembra o administrador automaticamente quando completar{" "}
-                <strong>{pushConfig.clientDataUpdateMonths} mês(es)</strong> do
-                cadastro do cliente (ou da última atualização confirmada). Ao
-                atualizar os dados ou confirmar na ficha, o ciclo reinicia para
-                os próximos {pushConfig.clientDataUpdateMonths} mês(es).
+        {/* Painel Detalhado de Horários Preferenciais e Tipos de Alerta */}
+        <div
+          className="bg-white border border-slate-200 rounded-xl p-4 space-y-4"
+          data-testid="push-preferred-schedule-section"
+        >
+          <div className="flex flex-col md:flex-row md:items-center justify-between gap-3 pb-3 border-b border-slate-100">
+            <div>
+              <h4 className="text-xs font-bold text-slate-800 uppercase tracking-wider flex items-center gap-1.5">
+                <SlidersHorizontal size={14} className="text-indigo-600" />
+                Horários Preferenciais e Dias de Disparo Push
+              </h4>
+              <p className="text-[11px] text-slate-500 mt-0.5">
+                Defina a janela de horários e os dias da semana preferenciais
+                para envio automático, além do horário padrão dos lembretes.
               </p>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <span
+                className={`px-2.5 py-1 rounded-md text-[11px] font-semibold border ${
+                  !normalizedConfig.preferredSchedule.enabled
+                    ? "bg-slate-100 text-slate-700 border-slate-200"
+                    : insidePreferredSchedule
+                      ? "bg-emerald-50 text-emerald-700 border-emerald-200"
+                      : "bg-amber-50 text-amber-800 border-amber-200"
+                }`}
+              >
+                {!normalizedConfig.preferredSchedule.enabled
+                  ? "Janela livre (sem restrição)"
+                  : insidePreferredSchedule
+                    ? "Dentro do horário preferencial agora"
+                    : "Fora do horário/dia preferencial"}
+              </span>
+
+              <label className="inline-flex items-center gap-2 px-3 py-1.5 rounded-lg border border-slate-200 bg-slate-50 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  data-testid="push-preferred-window-toggle"
+                  checked={normalizedConfig.preferredSchedule.enabled}
+                  onChange={(e) =>
+                    updatePreferredSchedule({ enabled: e.target.checked })
+                  }
+                  className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
+                />
+                <span className="text-xs font-semibold text-slate-800">
+                  Restringir ao horário preferencial
+                </span>
+              </label>
             </div>
           </div>
 
-          {/* Dispositivos Inscritos */}
-          <div className="bg-white border border-slate-200 rounded-xl p-4 space-y-3">
-            <div className="flex items-center justify-between">
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
+            {/* Faixa de horário preferencial + horário padrão */}
+            <div className="lg:col-span-5 p-3.5 rounded-xl bg-slate-50 border border-slate-200 space-y-3">
+              <div className="grid grid-cols-2 gap-2.5">
+                <div>
+                  <label
+                    htmlFor="push-preferred-start"
+                    className="block text-[11px] font-semibold text-slate-600 mb-1"
+                  >
+                    Início Preferencial
+                  </label>
+                  <input
+                    id="push-preferred-start"
+                    data-testid="push-preferred-start"
+                    type="time"
+                    value={normalizedConfig.preferredSchedule.startTime}
+                    onChange={(e) =>
+                      updatePreferredSchedule({ startTime: e.target.value })
+                    }
+                    className="w-full px-2.5 py-1.5 text-xs font-bold text-slate-800 bg-white border border-slate-300 rounded-lg outline-none focus:ring-2 focus:ring-indigo-500 tabular-nums"
+                  />
+                </div>
+                <div>
+                  <label
+                    htmlFor="push-preferred-end"
+                    className="block text-[11px] font-semibold text-slate-600 mb-1"
+                  >
+                    Término Preferencial
+                  </label>
+                  <input
+                    id="push-preferred-end"
+                    data-testid="push-preferred-end"
+                    type="time"
+                    value={normalizedConfig.preferredSchedule.endTime}
+                    onChange={(e) =>
+                      updatePreferredSchedule({ endTime: e.target.value })
+                    }
+                    className="w-full px-2.5 py-1.5 text-xs font-bold text-slate-800 bg-white border border-slate-300 rounded-lg outline-none focus:ring-2 focus:ring-indigo-500 tabular-nums"
+                  />
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="text-[10px] font-semibold text-slate-500 uppercase mr-1">
+                  Atalhos:
+                </span>
+                {[
+                  { label: "08:00–18:00", start: "08:00", end: "18:00" },
+                  { label: "07:00–21:00", start: "07:00", end: "21:00" },
+                  { label: "08:00–12:00", start: "08:00", end: "12:00" },
+                ].map((preset) => (
+                  <button
+                    key={preset.label}
+                    type="button"
+                    onClick={() =>
+                      updatePreferredSchedule({
+                        enabled: true,
+                        startTime: preset.start,
+                        endTime: preset.end,
+                      })
+                    }
+                    className="px-2 py-1 text-[11px] font-semibold text-slate-700 bg-white hover:bg-indigo-50 hover:text-indigo-700 border border-slate-200 rounded-md transition-colors tabular-nums"
+                  >
+                    {preset.label}
+                  </button>
+                ))}
+              </div>
+
+              <div className="pt-2 border-t border-slate-200 flex items-center justify-between gap-2">
+                <div>
+                  <label
+                    htmlFor="push-global-default-time"
+                    className="block text-[11px] font-bold text-slate-700"
+                  >
+                    Horário Padrão dos Lembretes Diários
+                  </label>
+                  <span className="text-[10px] text-slate-500">
+                    Usado pelos alertas que seguem o horário padrão
+                  </span>
+                </div>
+                <input
+                  id="push-global-default-time"
+                  data-testid="push-global-default-time"
+                  type="time"
+                  value={normalizedConfig.horarioLembretePush}
+                  onChange={(e) =>
+                    onUpdateConfig({ horarioLembretePush: e.target.value })
+                  }
+                  className="px-2.5 py-1.5 text-xs font-bold text-slate-800 bg-white border border-slate-300 rounded-lg outline-none focus:ring-2 focus:ring-indigo-500 tabular-nums"
+                />
+              </div>
+            </div>
+
+            {/* Dias da semana permitidos */}
+            <div className="lg:col-span-7 p-3.5 rounded-xl bg-slate-50 border border-slate-200 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5">
+                  <CalendarDays size={14} className="text-indigo-600" />
+                  <span className="text-xs font-bold text-slate-800">
+                    Dias Preferenciais para Disparo Automático
+                  </span>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      updatePreferredSchedule({ allowedDays: [1, 2, 3, 4, 5] })
+                    }
+                    className="px-2 py-1 text-[10px] font-semibold bg-white border border-slate-200 rounded hover:bg-slate-100 text-slate-700"
+                  >
+                    Seg–Sex
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      updatePreferredSchedule({
+                        allowedDays: [1, 2, 3, 4, 5, 6],
+                      })
+                    }
+                    className="px-2 py-1 text-[10px] font-semibold bg-white border border-slate-200 rounded hover:bg-slate-100 text-slate-700"
+                  >
+                    Seg–Sáb
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      updatePreferredSchedule({
+                        allowedDays: [0, 1, 2, 3, 4, 5, 6],
+                      })
+                    }
+                    className="px-2 py-1 text-[10px] font-semibold bg-white border border-slate-200 rounded hover:bg-slate-100 text-slate-700"
+                  >
+                    Todos
+                  </button>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-7 gap-1.5">
+                {WEEKDAY_LABELS.map((item) => {
+                  const selected =
+                    normalizedConfig.preferredSchedule.allowedDays.includes(
+                      item.day,
+                    );
+                  return (
+                    <button
+                      key={item.day}
+                      type="button"
+                      data-testid={`push-day-${item.day}`}
+                      title={item.full}
+                      onClick={() => toggleAllowedDay(item.day)}
+                      className={`py-2 rounded-lg border text-xs font-bold transition-colors ${
+                        selected
+                          ? "bg-indigo-600 text-white border-indigo-600 shadow-xs"
+                          : "bg-white text-slate-500 border-slate-200 hover:bg-slate-100"
+                      }`}
+                    >
+                      {item.short}
+                    </button>
+                  );
+                })}
+              </div>
+
+              <p className="text-[11px] text-slate-500 leading-relaxed">
+                Quando a restrição está ativada, alertas marcados para{" "}
+                <strong>respeitar a janela preferencial</strong> aguardam o
+                próximo horário/dia permitido antes de enviar notificações em
+                segundo plano.
+              </p>
+            </div>
+          </div>
+        </div>
+
+        {/* Matriz Detalhada por Tipo de Alerta + Dispositivos */}
+        <div className="grid grid-cols-1 xl:grid-cols-12 gap-4">
+          {/* Coluna Esquerda: Tipos de Alerta Configuráveis Individualmente */}
+          <div
+            className="xl:col-span-8 bg-white border border-slate-200 rounded-xl p-4 space-y-3"
+            data-testid="push-alert-types-section"
+          >
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-2.5 border-b border-slate-100">
+              <div>
+                <h4 className="text-xs font-bold text-slate-800 uppercase tracking-wider">
+                  Tipos de Alerta Push ({activeAlertCount}/
+                  {PUSH_ALERT_TYPE_METADATA.length} ativos)
+                </h4>
+                <p className="text-[11px] text-slate-500 mt-0.5">
+                  Personalize horário de envio, prioridade na tela e vínculo com
+                  a janela preferencial para cada tipo de alerta.
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={handleEnableAllAlerts}
+                  className="px-2.5 py-1 text-[11px] font-semibold text-emerald-700 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 rounded-md transition-colors"
+                >
+                  Ativar Todos
+                </button>
+                <button
+                  type="button"
+                  onClick={handleUseGlobalScheduleForAll}
+                  className="px-2.5 py-1 text-[11px] font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 border border-slate-200 rounded-md transition-colors"
+                >
+                  Unificar Horários ({normalizedConfig.horarioLembretePush})
+                </button>
+              </div>
+            </div>
+
+            <div className="space-y-3">
+              {PUSH_ALERT_TYPE_METADATA.map((meta) => {
+                const pref = normalizedConfig.alertPreferences[meta.key];
+                const effectiveTime = getEffectiveAlertPreferredTime(
+                  normalizedConfig,
+                  meta.key,
+                );
+                const isNewClient = meta.key === "new_client";
+                const isRecadastro = meta.key === "recadastro_cliente";
+
+                return (
+                  <div
+                    key={meta.key}
+                    data-testid={`push-alert-card-${meta.key}`}
+                    className={`p-3.5 rounded-xl border transition-colors space-y-3 ${
+                      pref.enabled
+                        ? isNewClient
+                          ? "bg-yellow-50/50 border-yellow-300"
+                          : isRecadastro
+                            ? "bg-indigo-50/40 border-indigo-200"
+                            : "bg-slate-50/80 border-slate-200"
+                        : "bg-slate-50/40 border-slate-200 opacity-75"
+                    }`}
+                  >
+                    <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-2.5">
+                      <label className="flex items-start gap-2.5 cursor-pointer flex-1 min-w-0">
+                        <input
+                          id={isNewClient ? "toggle-push-new-clients" : undefined}
+                          data-testid={`push-alert-toggle-${meta.key}`}
+                          type="checkbox"
+                          checked={pref.enabled}
+                          onChange={(e) =>
+                            handleAlertPrefPatch(meta.key, {
+                              enabled: e.target.checked,
+                            })
+                          }
+                          className="mt-0.5 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500 shrink-0"
+                        />
+                        <div className="min-w-0">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="text-xs font-bold text-slate-900">
+                              {meta.label}
+                            </span>
+                            <span className="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-white border border-slate-200 text-slate-600">
+                              {meta.category}
+                            </span>
+                            {meta.supportsScheduledTime && pref.enabled && (
+                              <span className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-indigo-100 text-indigo-800 tabular-nums">
+                                Disparo: {effectiveTime}
+                                {pref.useCustomTime ? " (Individual)" : " (Padrão)"}
+                              </span>
+                            )}
+                          </div>
+                          <p className="text-[11px] text-slate-600 mt-0.5 leading-relaxed">
+                            {meta.description}
+                          </p>
+                        </div>
+                      </label>
+
+                      <span
+                        className={`px-2 py-0.5 rounded text-[10px] font-bold border self-start shrink-0 ${
+                          normalizedConfig.enabled && pref.enabled
+                            ? "bg-emerald-100 text-emerald-800 border-emerald-200"
+                            : "bg-slate-100 text-slate-600 border-slate-200"
+                        }`}
+                      >
+                        {normalizedConfig.enabled && pref.enabled
+                          ? "Ativo"
+                          : "Pausado"}
+                      </span>
+                    </div>
+
+                    {/* Controles Individuais por Tipo */}
+                    <div className="flex flex-wrap items-center gap-3 pl-6 pt-2 border-t border-slate-200/70">
+                      {meta.supportsScheduledTime && (
+                        <div className="flex flex-wrap items-center gap-2">
+                          <select
+                            aria-label={`Modo de horário para ${meta.label}`}
+                            data-testid={`push-alert-mode-${meta.key}`}
+                            value={pref.useCustomTime ? "custom" : "global"}
+                            onChange={(e) =>
+                              handleAlertPrefPatch(meta.key, {
+                                useCustomTime: e.target.value === "custom",
+                                preferredTime:
+                                  e.target.value === "custom"
+                                    ? pref.preferredTime ||
+                                      normalizedConfig.horarioLembretePush
+                                    : normalizedConfig.horarioLembretePush,
+                              })
+                            }
+                            className="px-2 py-1 text-[11px] font-semibold text-slate-700 bg-white border border-slate-300 rounded-md outline-none"
+                          >
+                            <option value="global">
+                              Horário Padrão (
+                              {normalizedConfig.horarioLembretePush})
+                            </option>
+                            <option value="custom">Horário Individual</option>
+                          </select>
+
+                          <input
+                            aria-label={`Horário preferencial de ${meta.label}`}
+                            data-testid={`push-alert-time-${meta.key}`}
+                            type="time"
+                            value={
+                              pref.useCustomTime
+                                ? pref.preferredTime
+                                : normalizedConfig.horarioLembretePush
+                            }
+                            onChange={(e) =>
+                              handleAlertPrefPatch(meta.key, {
+                                useCustomTime: true,
+                                preferredTime: e.target.value,
+                              })
+                            }
+                            className="px-2 py-1 text-xs font-bold text-slate-800 bg-white border border-slate-300 rounded-md outline-none tabular-nums"
+                          />
+                        </div>
+                      )}
+
+                      {isRecadastro && (
+                        <div className="flex items-center gap-1.5">
+                          <span className="text-[11px] text-slate-600">
+                            Ciclo:
+                          </span>
+                          <input
+                            aria-label="Intervalo em meses para atualização cadastral"
+                            data-testid="push-recadastro-months"
+                            type="number"
+                            min={1}
+                            max={24}
+                            value={normalizedConfig.clientDataUpdateMonths}
+                            onChange={(e) => {
+                              const val = Math.min(
+                                24,
+                                Math.max(
+                                  1,
+                                  parseInt(e.target.value || "3", 10) || 3,
+                                ),
+                              );
+                              onUpdateConfig({ clientDataUpdateMonths: val });
+                            }}
+                            className="w-12 px-1.5 py-0.5 text-xs font-bold text-slate-800 bg-white border border-slate-300 rounded outline-none tabular-nums text-center"
+                          />
+                          <span className="text-[11px] text-slate-600">
+                            mês(es)
+                          </span>
+                        </div>
+                      )}
+
+                      <label className="inline-flex items-center gap-1.5 text-[11px] font-medium text-slate-700 cursor-pointer select-none">
+                        <input
+                          type="checkbox"
+                          data-testid={`push-alert-window-${meta.key}`}
+                          checked={pref.respectPreferredWindow}
+                          onChange={(e) =>
+                            handleAlertPrefPatch(meta.key, {
+                              respectPreferredWindow: e.target.checked,
+                            })
+                          }
+                          className="rounded border-slate-300 text-indigo-600"
+                        />
+                        <span>Respeitar janela preferencial</span>
+                      </label>
+
+                      <label className="inline-flex items-center gap-1.5 text-[11px] font-medium text-slate-700 cursor-pointer select-none">
+                        <input
+                          type="checkbox"
+                          data-testid={`push-alert-persistent-${meta.key}`}
+                          checked={pref.requireInteraction}
+                          onChange={(e) =>
+                            handleAlertPrefPatch(meta.key, {
+                              requireInteraction: e.target.checked,
+                            })
+                          }
+                          className="rounded border-slate-300 text-amber-600"
+                        />
+                        <Pin size={11} className="text-slate-500" />
+                        <span>Fixar na tela</span>
+                      </label>
+                    </div>
+
+                    {/* Teste dedicado de Novo Cadastro */}
+                    {isNewClient && (
+                      <div className="pl-6 pt-2.5 border-t border-yellow-200/80 space-y-2">
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                          <div>
+                            <label className="block text-[10px] font-semibold text-slate-600 mb-0.5">
+                              Nome no teste de cadastro
+                            </label>
+                            <input
+                              type="text"
+                              value={testClientName}
+                              onChange={(e) => setTestClientName(e.target.value)}
+                              placeholder="Ex: João Silva (Teste)"
+                              className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-lg focus:ring-2 focus:ring-yellow-500 outline-none"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-[10px] font-semibold text-slate-600 mb-0.5">
+                              Valor simulado (R$)
+                            </label>
+                            <input
+                              type="number"
+                              min="1"
+                              value={testClientValue}
+                              onChange={(e) =>
+                                setTestClientValue(e.target.value)
+                              }
+                              placeholder="1500"
+                              className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-lg focus:ring-2 focus:ring-yellow-500 outline-none tabular-nums"
+                            />
+                          </div>
+                        </div>
+
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <button
+                            id="btn-test-new-client-push"
+                            type="button"
+                            disabled={
+                              isSendingNewClientTest || devices.length === 0
+                            }
+                            onClick={() =>
+                              onSendTestNewClientPush({
+                                clientName: testClientName,
+                                valorSolicitado: testClientValue,
+                              })
+                            }
+                            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-bold text-slate-900 bg-yellow-400 hover:bg-yellow-500 disabled:opacity-50 rounded-lg transition-colors shadow-xs"
+                          >
+                            <UserPlus size={13} />
+                            {isSendingNewClientTest
+                              ? "Enviando teste..."
+                              : "Testar Notificação de Novo Cadastro"}
+                          </button>
+
+                          {devices.length === 0 && (
+                            <span className="text-[11px] text-amber-800 font-medium">
+                              Ative o Push neste dispositivo para enviar o teste.
+                            </span>
+                          )}
+                        </div>
+
+                        {lastNewClientTestResult && (
+                          <p className="text-[11px] text-slate-600 tabular-nums">
+                            Último teste de cadastro às{" "}
+                            <strong>
+                              {new Date(
+                                lastNewClientTestResult.at,
+                              ).toLocaleTimeString("pt-BR")}
+                            </strong>
+                            : {lastNewClientTestResult.sent} de{" "}
+                            {lastNewClientTestResult.total} dispositivo(s)
+                            notificado(s)
+                            {lastNewClientTestResult.failed > 0
+                              ? ` (${lastNewClientTestResult.failed} falha(s))`
+                              : ""}
+                            .
+                          </p>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+
+            {normalizedConfig.lastReminderPushAt && (
+              <p className="text-[11px] text-slate-500 pt-1 tabular-nums">
+                Último disparo de lembretes automáticos:{" "}
+                {new Date(normalizedConfig.lastReminderPushAt).toLocaleString(
+                  "pt-BR",
+                )}
+              </p>
+            )}
+          </div>
+
+          {/* Coluna Direita: Dispositivos Inscritos */}
+          <div className="xl:col-span-4 bg-white border border-slate-200 rounded-xl p-4 space-y-3">
+            <div className="flex items-center justify-between pb-2.5 border-b border-slate-100">
               <h4 className="text-xs font-bold text-slate-700 uppercase tracking-wider flex items-center gap-1.5">
                 <Smartphone size={14} className="text-slate-600" />
                 Dispositivos Registrados ({devices.length})
@@ -611,10 +988,12 @@ export const PushNotificationPanel: React.FC<PushNotificationPanelProps> = ({
 
             {devices.length === 0 ? (
               <div className="p-6 border border-dashed border-slate-200 rounded-xl text-center text-xs text-slate-500">
-                Nenhum navegador registrado ainda. Clique em &ldquo;Ativar Push neste Dispositivo&rdquo; acima para começar a receber notificações em segundo plano.
+                Nenhum navegador registrado ainda. Clique em &ldquo;Ativar Push
+                neste Dispositivo&rdquo; acima para começar a receber
+                notificações em segundo plano.
               </div>
             ) : (
-              <div className="space-y-2 max-h-64 overflow-y-auto pr-1">
+              <div className="space-y-2 max-h-96 overflow-y-auto pr-1">
                 {devices.map((dev) => {
                   const isCurrent =
                     Boolean(currentEndpoint) &&
@@ -643,7 +1022,12 @@ export const PushNotificationPanel: React.FC<PushNotificationPanelProps> = ({
                           Ativado em{" "}
                           {new Date(dev.createdAt).toLocaleDateString("pt-BR")}
                           {dev.lastSuccessAt
-                            ? ` • Último envio: ${new Date(dev.lastSuccessAt).toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" })}`
+                            ? ` • Último envio: ${new Date(
+                                dev.lastSuccessAt,
+                              ).toLocaleTimeString("pt-BR", {
+                                hour: "2-digit",
+                                minute: "2-digit",
+                              })}`
                             : ""}
                         </div>
                       </div>

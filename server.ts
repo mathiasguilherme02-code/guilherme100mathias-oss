@@ -24,6 +24,10 @@ import {
   DEFAULT_PUSH_CONFIG,
   normalizePushConfig,
   PushNotificationConfig,
+  PushAlertTypeKey,
+  getEffectiveAlertPreferredTime,
+  getBrazilDayOfWeek,
+  isWithinPushPreferredSchedule,
   DEFAULT_NEW_CLIENT_ALERT_CONFIG,
   normalizeNewClientAlertConfig,
   DEFAULT_QUIET_HOURS_CONFIG,
@@ -707,6 +711,10 @@ app.put("/api/settings", requireAdmin, async (req, res) => {
             pushConfig.lastDataUpdatePushDate !== undefined
               ? pushConfig.lastDataUpdatePushDate
               : currentSettings.pushConfig?.lastDataUpdatePushDate || "",
+          lastAlertDispatchDates: {
+            ...(currentSettings.pushConfig?.lastAlertDispatchDates || {}),
+            ...(pushConfig.lastAlertDispatchDates || {}),
+          },
         })
       : currentSettings.pushConfig;
 
@@ -2460,12 +2468,24 @@ const notifyNewClientPush = async (client: {
   try {
     const settings = await loadServerSettings();
     const pushCfg = normalizePushConfig(settings.pushConfig);
-    if (!pushCfg.enabled || !pushCfg.notifyNewClients) return;
+    const newClientPref = pushCfg.alertPreferences.new_client;
+    if (!pushCfg.enabled || !newClientPref.enabled) return;
 
+    const nowHHMM = getBrazilTimeHHMM();
     const quietCfg = normalizeQuietHoursConfig(settings.quietHoursConfig);
-    if (isTimeInQuietWindow(quietCfg, getBrazilTimeHHMM())) {
+    if (isTimeInQuietWindow(quietCfg, nowHHMM)) {
       console.log(
         `[WebPush] Notificação de novo cadastro suprimida pela janela de silêncio (${quietCfg.startTime} - ${quietCfg.endTime}).`,
+      );
+      return;
+    }
+
+    if (
+      newClientPref.respectPreferredWindow &&
+      !isWithinPushPreferredSchedule(pushCfg, nowHHMM, getBrazilDayOfWeek())
+    ) {
+      console.log(
+        `[WebPush] Notificação de novo cadastro fora do horário/dia preferencial (${pushCfg.preferredSchedule.startTime} - ${pushCfg.preferredSchedule.endTime}).`,
       );
       return;
     }
@@ -2484,7 +2504,7 @@ const notifyNewClientPush = async (client: {
       clientId: client.id,
       tab: "clientes",
       url: `/?view=admin&tab=clientes&clientId=${encodeURIComponent(client.id)}`,
-      requireInteraction: true,
+      requireInteraction: newClientPref.requireInteraction,
     });
   } catch (err) {
     console.error("[WebPush] Erro ao notificar novo cadastro:", err);
@@ -2492,6 +2512,30 @@ const notifyNewClientPush = async (client: {
 };
 
 let isPushReminderRunning = false;
+
+const isAlertReadyNow = (
+  pushCfg: PushNotificationConfig,
+  key: PushAlertTypeKey,
+  targetDateISO: string,
+  nowHHMM: string,
+  dayOfWeek: number,
+  force: boolean,
+): boolean => {
+  const pref = pushCfg.alertPreferences[key];
+  if (!force) {
+    if (!pref.enabled) return false;
+    if (pushCfg.lastAlertDispatchDates?.[key] === targetDateISO) return false;
+    const effectiveTime = getEffectiveAlertPreferredTime(pushCfg, key);
+    if (nowHHMM < effectiveTime) return false;
+    if (
+      pref.respectPreferredWindow &&
+      !isWithinPushPreferredSchedule(pushCfg, nowHHMM, dayOfWeek)
+    ) {
+      return false;
+    }
+  }
+  return true;
+};
 
 const runPaymentReminderPushCheck = async (options: {
   trigger: "automatic" | "manual" | "schedule";
@@ -2503,18 +2547,26 @@ const runPaymentReminderPushCheck = async (options: {
   }
   isPushReminderRunning = true;
   const targetDateISO = options.dateISO || getBrazilTodayISO();
+  const nowHHMM = getBrazilTimeHHMM();
+  const dayOfWeek = getBrazilDayOfWeek();
+  const force = Boolean(options.force);
 
   try {
     const settings = await loadServerSettings();
     const pushCfg = normalizePushConfig(settings.pushConfig);
     const quietCfg = normalizeQuietHoursConfig(settings.quietHoursConfig);
 
-    const shouldEvalPayments =
-      Boolean(options.force) || pushCfg.notifyPaymentReminders;
-    const shouldEvalDataUpdates =
-      Boolean(options.force) || pushCfg.notifyClientDataUpdateReminders;
+    const readyVenceHoje = isAlertReadyNow(pushCfg, "vence_hoje", targetDateISO, nowHHMM, dayOfWeek, force);
+    const readyPreVenc = isAlertReadyNow(pushCfg, "pre_vencimento", targetDateISO, nowHHMM, dayOfWeek, force);
+    const readyVencido = isAlertReadyNow(pushCfg, "vencido", targetDateISO, nowHHMM, dayOfWeek, force);
+    const readyCongelado = isAlertReadyNow(pushCfg, "congelado_7d", targetDateISO, nowHHMM, dayOfWeek, force);
+    const readyRecadastro = isAlertReadyNow(pushCfg, "recadastro_cliente", targetDateISO, nowHHMM, dayOfWeek, force);
 
-    if (!options.force && (!pushCfg.enabled || (!shouldEvalPayments && !shouldEvalDataUpdates))) {
+    const shouldEvalPayments =
+      force || readyVenceHoje || readyPreVenc || readyVencido || readyCongelado;
+    const shouldEvalDataUpdates = force || readyRecadastro;
+
+    if (!force && (!pushCfg.enabled || (!shouldEvalPayments && !shouldEvalDataUpdates))) {
       return {
         alreadyRunning: false,
         evaluated: 0,
@@ -2522,11 +2574,11 @@ const runPaymentReminderPushCheck = async (options: {
         dataUpdateDispatched: 0,
         sent: 0,
         dateISO: targetDateISO,
-        skipped: "disabled",
+        skipped: "disabled_or_not_scheduled",
       };
     }
 
-    if (!options.force && isTimeInQuietWindow(quietCfg, getBrazilTimeHHMM())) {
+    if (!force && isTimeInQuietWindow(quietCfg, nowHHMM)) {
       return {
         alreadyRunning: false,
         evaluated: 0,
@@ -2552,28 +2604,31 @@ const runPaymentReminderPushCheck = async (options: {
     }
 
     const clients = await loadAllClientsForSchedule();
-    const sentKeysForDate = options.force
+    const sentKeysForDate = force
       ? new Set<string>()
       : await loadPushSentKeysForDate(targetDateISO);
 
     let totalSentDeliveries = 0;
     const newSentKeys: string[] = [];
+    const nextDispatchDates: Partial<Record<PushAlertTypeKey, string>> = {
+      ...(pushCfg.lastAlertDispatchDates || {}),
+    };
 
-    // 1. Lembretes de Pagamento e Vencimentos
+    // 1. Lembretes de Pagamento e Vencimentos (avaliados por tipo individual e horário preferencial)
     let candidatesCount = 0;
     let sortedPayments: any[] = [];
-    if (shouldEvalPayments && (options.force || pushCfg.lastReminderPushDate !== targetDateISO)) {
+    if (shouldEvalPayments) {
       const evalSettings = {
         ...settings,
         autoScheduleConfig: {
           ...normalizeAutoScheduleConfig(settings.autoScheduleConfig),
           enabled: true,
-          enviarPreVencimento: pushCfg.incluirPreVencimento,
+          enviarPreVencimento: force ? pushCfg.incluirPreVencimento : readyPreVenc,
           preVencimentoModo: "janela" as const,
-          enviarVenceHoje: pushCfg.incluirVenceHoje,
-          enviarVencido: pushCfg.incluirVencido,
+          enviarVenceHoje: force ? pushCfg.incluirVenceHoje : readyVenceHoje,
+          enviarVencido: force ? pushCfg.incluirVencido : readyVencido,
           frequenciaVencidoDias: "1",
-          enviarCongelado: pushCfg.incluirCongelado7Dias,
+          enviarCongelado: force ? pushCfg.incluirCongelado7Dias : readyCongelado,
           frequenciaCongeladoDias: "1",
           incluirEmprestimos: true,
           incluirLembretesAbater: true,
@@ -2592,6 +2647,13 @@ const runPaymentReminderPushCheck = async (options: {
         congelado: "Juros Congelados (Prazo 7 dias)",
       };
 
+      const situacaoToAlertKey: Record<string, PushAlertTypeKey> = {
+        vence_hoje: "vence_hoje",
+        pre_vencimento: "pre_vencimento",
+        vencido: "vencido",
+        congelado: "congelado_7d",
+      };
+
       const priorityOrder = (s: string) =>
         s === "vence_hoje" ? 0 : s === "congelado" ? 1 : s === "vencido" ? 2 : 3;
       sortedPayments = [...pendingToPush].sort((a, b) => priorityOrder(a.situacao) - priorityOrder(b.situacao));
@@ -2601,6 +2663,8 @@ const runPaymentReminderPushCheck = async (options: {
 
         for (const item of individualSlice) {
           const sitLabel = situacaoLabels[item.situacao] || "Lembrete de Pagamento";
+          const alertKey = situacaoToAlertKey[item.situacao] || "vence_hoje";
+          const pref = pushCfg.alertPreferences[alertKey];
           const refText = item.parcelaNumero > 0 ? `Parcela ${item.parcelaNumero}` : "Lembrete (Abater)";
           const res = await sendAdminWebPushNotification(
             {
@@ -2611,10 +2675,10 @@ const runPaymentReminderPushCheck = async (options: {
               clientId: item.clientId,
               tab: "lembretes",
               url: `/?view=admin&tab=lembretes&clientId=${encodeURIComponent(item.clientId)}`,
-              requireInteraction: item.situacao === "vence_hoje" || item.situacao === "congelado",
+              requireInteraction: pref?.requireInteraction ?? (item.situacao === "vence_hoje" || item.situacao === "congelado"),
             },
             undefined,
-            { bypassQuietHours: Boolean(options.force) },
+            { bypassQuietHours: force },
           );
           totalSentDeliveries += res.sent;
         }
@@ -2641,7 +2705,7 @@ const runPaymentReminderPushCheck = async (options: {
               requireInteraction: true,
             },
             undefined,
-            { bypassQuietHours: Boolean(options.force) },
+            { bypassQuietHours: force },
           );
           totalSentDeliveries += sumRes.sent;
         }
@@ -2650,11 +2714,17 @@ const runPaymentReminderPushCheck = async (options: {
           newSentKeys.push(`push::${targetDateISO}::${item.id}`);
         }
       }
+
+      if (readyVenceHoje) nextDispatchDates.vence_hoje = targetDateISO;
+      if (readyPreVenc) nextDispatchDates.pre_vencimento = targetDateISO;
+      if (readyVencido) nextDispatchDates.vencido = targetDateISO;
+      if (readyCongelado) nextDispatchDates.congelado_7d = targetDateISO;
     }
 
-    // 2. Lembretes de Atualização Cadastral dos Clientes (a cada 3 meses / configurado)
+    // 2. Lembretes de Atualização Cadastral dos Clientes (recadastro)
     let dueDataUpdatesForPush: ReturnType<typeof evaluateClientsDueForDataUpdate> = [];
-    if (shouldEvalDataUpdates && (options.force || pushCfg.lastDataUpdatePushDate !== targetDateISO)) {
+    if (shouldEvalDataUpdates) {
+      const recadastroPref = pushCfg.alertPreferences.recadastro_cliente;
       const allDueDataUpdates = evaluateClientsDueForDataUpdate(
         clients,
         pushCfg.clientDataUpdateMonths,
@@ -2665,7 +2735,7 @@ const runPaymentReminderPushCheck = async (options: {
       dueDataUpdatesForPush = allDueDataUpdates.filter((item) => {
         const key = `push-data-update::${targetDateISO}::${item.clientId}`;
         if (sentKeysForDate.has(key)) return false;
-        if (options.force) return true;
+        if (force) return true;
         return (
           isFirstAutomaticSweep ||
           item.daysOverdue === 0 ||
@@ -2685,10 +2755,10 @@ const runPaymentReminderPushCheck = async (options: {
               clientId: item.clientId,
               tab: "lembretes",
               url: `/?view=admin&tab=lembretes`,
-              requireInteraction: true,
+              requireInteraction: recadastroPref.requireInteraction,
             },
             undefined,
-            { bypassQuietHours: Boolean(options.force) },
+            { bypassQuietHours: force },
           );
           totalSentDeliveries += res.sent;
         }
@@ -2702,10 +2772,10 @@ const runPaymentReminderPushCheck = async (options: {
               type: "payment_reminder",
               tab: "lembretes",
               url: "/?view=admin&tab=lembretes",
-              requireInteraction: true,
+              requireInteraction: recadastroPref.requireInteraction,
             },
             undefined,
-            { bypassQuietHours: Boolean(options.force) },
+            { bypassQuietHours: force },
           );
           totalSentDeliveries += sumDataRes.sent;
         }
@@ -2714,6 +2784,8 @@ const runPaymentReminderPushCheck = async (options: {
           newSentKeys.push(`push-data-update::${targetDateISO}::${item.clientId}`);
         }
       }
+
+      if (readyRecadastro) nextDispatchDates.recadastro_cliente = targetDateISO;
     }
 
     if (newSentKeys.length > 0) {
@@ -2730,6 +2802,7 @@ const runPaymentReminderPushCheck = async (options: {
       lastDataUpdatePushDate: shouldEvalDataUpdates
         ? targetDateISO
         : pushCfg.lastDataUpdatePushDate,
+      lastAlertDispatchDates: nextDispatchDates,
     };
     if (!db) {
       mockSettings = { ...(mockSettings || {}), pushConfig: updatedPushConfig };
@@ -2842,6 +2915,9 @@ app.put("/api/push/config", requireAdmin, async (req, res) => {
       lastReminderPushDate: currentSettings.pushConfig?.lastReminderPushDate || "",
       lastReminderPushAt: currentSettings.pushConfig?.lastReminderPushAt || "",
       lastDataUpdatePushDate: currentSettings.pushConfig?.lastDataUpdatePushDate || "",
+      lastAlertDispatchDates: {
+        ...(currentSettings.pushConfig?.lastAlertDispatchDates || {}),
+      },
     });
     if (!db) {
       mockSettings = { ...(mockSettings || {}), pushConfig: merged };
@@ -3289,18 +3365,34 @@ const startAutoScheduleCron = () => {
 
       const pushCfg = normalizePushConfig(settings.pushConfig);
       const nowMs = Date.now();
+      const dayOfWeek = getBrazilDayOfWeek();
       const alreadyAttemptedRecently =
-        lastAutoPushAttemptDate === todayISO && nowMs - lastAutoPushAttemptAt < 15 * 60 * 1000;
+        lastAutoPushAttemptDate === todayISO && nowMs - lastAutoPushAttemptAt < 60 * 1000;
 
-      const needsPaymentPush =
-        pushCfg.notifyPaymentReminders && pushCfg.lastReminderPushDate !== todayISO;
-      const needsDataUpdatePush =
-        pushCfg.notifyClientDataUpdateReminders && pushCfg.lastDataUpdatePushDate !== todayISO;
+      const scheduledKeys: PushAlertTypeKey[] = [
+        "vence_hoje",
+        "pre_vencimento",
+        "vencido",
+        "congelado_7d",
+        "recadastro_cliente",
+      ];
+      const hasAnyScheduledAlertDue = scheduledKeys.some((key) => {
+        const pref = pushCfg.alertPreferences[key];
+        if (!pref.enabled) return false;
+        if (pushCfg.lastAlertDispatchDates?.[key] === todayISO) return false;
+        if (nowTime < getEffectiveAlertPreferredTime(pushCfg, key)) return false;
+        if (
+          pref.respectPreferredWindow &&
+          !isWithinPushPreferredSchedule(pushCfg, nowTime, dayOfWeek)
+        ) {
+          return false;
+        }
+        return true;
+      });
 
       if (
         pushCfg.enabled &&
-        (needsPaymentPush || needsDataUpdatePush) &&
-        nowTime >= pushCfg.horarioLembretePush &&
+        hasAnyScheduledAlertDue &&
         !alreadyAttemptedRecently
       ) {
         lastAutoPushAttemptDate = todayISO;

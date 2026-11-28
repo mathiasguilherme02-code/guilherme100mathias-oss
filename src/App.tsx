@@ -88,10 +88,8 @@ import {
 import {
   DEFAULT_FERIADOS_CONFIG,
   FeriadosConfig,
-  FeriadoPersonalizadoItem,
   normalizeFeriadosConfig,
   calculateQuintoDiaUtilDetails,
-  resolveNacionalHolidayISOForYear,
   setActiveFeriadosConfig,
 } from "./utils/holidays";
 import {
@@ -115,9 +113,11 @@ import {
 } from "./utils/cepMask";
 import { CepLookupStatusBadge } from "./components/CepLookupStatusBadge";
 import { PixQrModal, PixQrModalTarget } from "./components/PixQrModal";
+import { FeriadosManagementPanel } from "./components/FeriadosManagementPanel";
 import {
   DEFAULT_PUSH_CONFIG,
   normalizePushConfig,
+  updatePushAlertPreference,
   PushNotificationConfig,
   DEFAULT_NEW_CLIENT_ALERT_CONFIG,
   normalizeNewClientAlertConfig,
@@ -1152,9 +1152,6 @@ export default function App() {
     useState(false);
   setActiveFeriadosConfig(adminSettings.feriadosConfig);
 
-  const [newHolidayName, setNewHolidayName] = useState("");
-  const [newHolidayDate, setNewHolidayDate] = useState("");
-  const [newHolidayRecorrente, setNewHolidayRecorrente] = useState(true);
   const [holidaysPreviewYear, setHolidaysPreviewYear] = useState(() =>
     new Date().getFullYear(),
   );
@@ -1842,7 +1839,9 @@ export default function App() {
   };
 
   const handleToggleNewClientsPush = async (notifyNewClients: boolean) => {
-    const nextConfig = { ...pushConfig, notifyNewClients };
+    const nextConfig = updatePushAlertPreference(pushConfig, "new_client", {
+      enabled: notifyNewClients,
+    });
     setPushConfig(nextConfig);
     if (!adminToken) return;
     try {
@@ -11740,413 +11739,22 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
 
               {/* Gerenciamento de Feriados Nacionais e Personalizados (5º Dia Útil) */}
               <div className="mt-6 pt-6 border-t border-slate-200">
-                {(() => {
-                  const feriadosCfg = normalizeFeriadosConfig(
+                <FeriadosManagementPanel
+                  feriadosConfig={normalizeFeriadosConfig(
                     adminSettings.feriadosConfig,
-                  );
-                  const updateFeriadosCfg = (patch: Partial<FeriadosConfig>) => {
-                    const nextCfg = normalizeFeriadosConfig({
-                      ...feriadosCfg,
-                      ...patch,
-                    });
+                  )}
+                  previewYear={holidaysPreviewYear}
+                  onChangePreviewYear={setHolidaysPreviewYear}
+                  onUpdateConfig={(nextCfg) => {
                     setActiveFeriadosConfig(nextCfg);
                     setAdminSettings((prev) => ({
                       ...prev,
                       feriadosConfig: nextCfg,
                     }));
-                  };
-
-                  const handleToggleNacional = (id: string) => {
-                    updateFeriadosCfg({
-                      nacionais: feriadosCfg.nacionais.map((n) =>
-                        n.id === id ? { ...n, ativo: !n.ativo } : n,
-                      ),
-                    });
-                  };
-
-                  const handleAddCustomHoliday = () => {
-                    const trimmedName = newHolidayName.trim();
-                    if (!trimmedName) {
-                      toast.error("Informe o nome do feriado.");
-                      return;
-                    }
-                    if (!newHolidayDate) {
-                      toast.error("Selecione a data do feriado.");
-                      return;
-                    }
-                    const newItem: FeriadoPersonalizadoItem = {
-                      id: `feriado-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-                      nome: trimmedName,
-                      data: newHolidayDate,
-                      recorrenteAnual: newHolidayRecorrente,
-                      ativo: true,
-                    };
-                    updateFeriadosCfg({
-                      personalizados: [...feriadosCfg.personalizados, newItem],
-                    });
-                    setNewHolidayName("");
-                    setNewHolidayDate("");
-                    toast.success(
-                      "Feriado personalizado adicionado! Clique em Salvar Feriados para confirmar.",
-                    );
-                  };
-
-                  const handleToggleCustomHoliday = (id: string) => {
-                    updateFeriadosCfg({
-                      personalizados: feriadosCfg.personalizados.map((c) =>
-                        c.id === id ? { ...c, ativo: !c.ativo } : c,
-                      ),
-                    });
-                  };
-
-                  const handleDeleteCustomHoliday = (id: string) => {
-                    updateFeriadosCfg({
-                      personalizados: feriadosCfg.personalizados.filter(
-                        (c) => c.id !== id,
-                      ),
-                    });
-                    toast.info(
-                      "Feriado removido. Clique em Salvar Feriados para confirmar.",
-                    );
-                  };
-
-                  const monthNamesShort = [
-                    "Jan",
-                    "Fev",
-                    "Mar",
-                    "Abr",
-                    "Mai",
-                    "Jun",
-                    "Jul",
-                    "Ago",
-                    "Set",
-                    "Out",
-                    "Nov",
-                    "Dez",
-                  ];
-
-                  return (
-                    <div className="bg-slate-50 border border-slate-200 rounded-2xl p-5 space-y-5">
-                      <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
-                        <div>
-                          <h3 className="text-base font-bold text-slate-800 flex items-center gap-2">
-                            <Calendar size={19} className="text-indigo-600" />
-                            Gerenciamento de Feriados e 5º Dia Útil
-                          </h3>
-                          <p className="text-xs text-slate-500 mt-0.5">
-                            Gerencie os feriados nacionais (fixos e móveis) e cadastre feriados municipais, estaduais ou recessos. A função <strong>5º dia útil</strong> considera todas as datas ativas automaticamente.
-                          </p>
-                        </div>
-
-                        <div className="flex flex-wrap items-center gap-2">
-                          <div className="flex items-center gap-1.5 bg-white border border-slate-300 rounded-lg px-2.5 py-1.5">
-                            <span className="text-[11px] font-medium text-slate-600">
-                              Ano ref.:
-                            </span>
-                            <select
-                              value={holidaysPreviewYear}
-                              onChange={(e) =>
-                                setHolidaysPreviewYear(Number(e.target.value))
-                              }
-                              className="text-xs font-bold text-slate-800 bg-transparent outline-none tabular-nums"
-                            >
-                              {[2024, 2025, 2026, 2027, 2028, 2029, 2030].map(
-                                (yr) => (
-                                  <option key={yr} value={yr}>
-                                    {yr}
-                                  </option>
-                                ),
-                              )}
-                            </select>
-                          </div>
-
-                          <button
-                            type="button"
-                            onClick={() => {
-                              updateFeriadosCfg({
-                                nacionais: DEFAULT_FERIADOS_CONFIG.nacionais.map(
-                                  (f) => ({ ...f }),
-                                ),
-                              });
-                              toast.info(
-                                "Feriados nacionais restaurados para o padrão.",
-                              );
-                            }}
-                            className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 bg-white hover:bg-slate-100 border border-slate-300 rounded-lg transition-colors"
-                          >
-                            <RotateCcw size={13} />
-                            Restaurar Nacionais
-                          </button>
-
-                          <button
-                            type="button"
-                            disabled={isSavingFeriados}
-                            onClick={handleSaveFeriadosSettings}
-                            className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-indigo-600 hover:bg-indigo-700 disabled:opacity-60 rounded-lg transition-colors"
-                          >
-                            <Save size={14} />
-                            {isSavingFeriados ? "Salvando..." : "Salvar Feriados"}
-                          </button>
-                        </div>
-                      </div>
-
-                      <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
-                        {/* Coluna 1: Feriados Nacionais */}
-                        <div className="bg-white border border-slate-200 rounded-xl p-4 flex flex-col">
-                          <div className="flex items-center justify-between gap-2 pb-2.5 mb-3 border-b border-slate-100">
-                            <h4 className="text-xs font-bold text-slate-700 uppercase tracking-wider">
-                              Feriados Nacionais ({feriadosCfg.nacionais.filter((n) => n.ativo).length}/{feriadosCfg.nacionais.length} ativos)
-                            </h4>
-                            <span className="text-[11px] text-slate-500">
-                              Fixos e móveis ({holidaysPreviewYear})
-                            </span>
-                          </div>
-                          <div className="space-y-1.5 max-h-72 overflow-y-auto pr-1">
-                            {feriadosCfg.nacionais.map((nat) => {
-                              const resolvedIso = resolveNacionalHolidayISOForYear(
-                                nat,
-                                holidaysPreviewYear,
-                              );
-                              const dateLabel = resolvedIso
-                                ? resolvedIso.split("-").reverse().join("/")
-                                : nat.mmdd || "-";
-                              return (
-                                <label
-                                  key={nat.id}
-                                  className={`flex items-center justify-between gap-2 px-3 py-2 rounded-lg border cursor-pointer transition-colors ${
-                                    nat.ativo
-                                      ? "bg-indigo-50/50 border-indigo-200 text-slate-800"
-                                      : "bg-slate-50 border-slate-200 text-slate-400"
-                                  }`}
-                                >
-                                  <div className="flex items-center gap-2.5 min-w-0">
-                                    <input
-                                      type="checkbox"
-                                      checked={nat.ativo}
-                                      onChange={() =>
-                                        handleToggleNacional(nat.id)
-                                      }
-                                      className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500 shrink-0"
-                                    />
-                                    <div className="min-w-0">
-                                      <div className="text-xs font-semibold truncate">
-                                        {nat.nome}
-                                      </div>
-                                    </div>
-                                  </div>
-                                  <div className="flex items-center gap-2 shrink-0">
-                                    <span
-                                      className={`px-1.5 py-0.5 rounded text-[10px] font-semibold ${
-                                        nat.tipo === "movel"
-                                          ? "bg-amber-100 text-amber-800"
-                                          : "bg-slate-100 text-slate-600"
-                                      }`}
-                                    >
-                                      {nat.tipo === "movel" ? "Móvel" : "Fixo"}
-                                    </span>
-                                    <span className="text-xs font-bold tabular-nums text-slate-700">
-                                      {dateLabel}
-                                    </span>
-                                  </div>
-                                </label>
-                              );
-                            })}
-                          </div>
-                        </div>
-
-                        {/* Coluna 2: Feriados Personalizados */}
-                        <div className="bg-white border border-slate-200 rounded-xl p-4 flex flex-col justify-between gap-3">
-                          <div className="space-y-3">
-                            <div className="flex items-center justify-between gap-2 pb-2.5 border-b border-slate-100">
-                              <h4 className="text-xs font-bold text-slate-700 uppercase tracking-wider">
-                                Feriados Personalizados ({feriadosCfg.personalizados.length})
-                              </h4>
-                              <span className="text-[11px] text-slate-500">
-                                Municipais, estaduais ou recessos
-                              </span>
-                            </div>
-
-                            <div className="p-3 bg-slate-50 border border-slate-200 rounded-xl space-y-2.5">
-                              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                                <div>
-                                  <label className="block text-[11px] font-semibold text-slate-600 mb-1">
-                                    Nome do Feriado
-                                  </label>
-                                  <input
-                                    type="text"
-                                    value={newHolidayName}
-                                    onChange={(e) =>
-                                      setNewHolidayName(e.target.value)
-                                    }
-                                    placeholder="Ex: Aniversário da Cidade"
-                                    className="w-full px-3 py-1.5 text-xs text-slate-800 bg-white border border-slate-300 rounded-lg focus:ring-2 focus:ring-indigo-500 outline-none"
-                                  />
-                                </div>
-                                <div>
-                                  <label className="block text-[11px] font-semibold text-slate-600 mb-1">
-                                    Data
-                                  </label>
-                                  <input
-                                    type="date"
-                                    value={newHolidayDate}
-                                    onChange={(e) =>
-                                      setNewHolidayDate(e.target.value)
-                                    }
-                                    className="w-full px-3 py-1.5 text-xs text-slate-800 bg-white border border-slate-300 rounded-lg focus:ring-2 focus:ring-indigo-500 outline-none tabular-nums"
-                                  />
-                                </div>
-                              </div>
-                              <div className="flex flex-wrap items-center justify-between gap-2">
-                                <label className="inline-flex items-center gap-1.5 text-xs text-slate-700 cursor-pointer select-none">
-                                  <input
-                                    type="checkbox"
-                                    checked={newHolidayRecorrente}
-                                    onChange={(e) =>
-                                      setNewHolidayRecorrente(e.target.checked)
-                                    }
-                                    className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
-                                  />
-                                  Repetir todo ano nesta data
-                                </label>
-                                <button
-                                  type="button"
-                                  onClick={handleAddCustomHoliday}
-                                  className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-semibold text-white bg-indigo-600 hover:bg-indigo-700 rounded-lg transition-colors"
-                                >
-                                  <Plus size={14} />
-                                  Adicionar Feriado
-                                </button>
-                              </div>
-                            </div>
-
-                            {feriadosCfg.personalizados.length > 0 ? (
-                              <div className="space-y-1.5 max-h-44 overflow-y-auto pr-1">
-                                {feriadosCfg.personalizados.map((cust) => {
-                                  const dateDisplay = cust.recorrenteAnual
-                                    ? cust.data
-                                        .split("-")
-                                        .slice(1)
-                                        .reverse()
-                                        .join("/")
-                                    : cust.data.split("-").reverse().join("/");
-                                  return (
-                                    <div
-                                      key={cust.id}
-                                      className={`flex items-center justify-between gap-2 px-3 py-2 rounded-lg border transition-colors ${
-                                        cust.ativo
-                                          ? "bg-emerald-50/50 border-emerald-200 text-slate-800"
-                                          : "bg-slate-50 border-slate-200 text-slate-400"
-                                      }`}
-                                    >
-                                      <label className="flex items-center gap-2.5 min-w-0 cursor-pointer flex-1">
-                                        <input
-                                          type="checkbox"
-                                          checked={cust.ativo}
-                                          onChange={() =>
-                                            handleToggleCustomHoliday(cust.id)
-                                          }
-                                          className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500 shrink-0"
-                                        />
-                                        <span className="text-xs font-semibold truncate">
-                                          {cust.nome}
-                                        </span>
-                                      </label>
-                                      <div className="flex items-center gap-2 shrink-0">
-                                        <span
-                                          className={`px-1.5 py-0.5 rounded text-[10px] font-semibold ${
-                                            cust.recorrenteAnual
-                                              ? "bg-indigo-100 text-indigo-800"
-                                              : "bg-slate-100 text-slate-600"
-                                          }`}
-                                        >
-                                          {cust.recorrenteAnual
-                                            ? "Anual"
-                                            : "Pontual"}
-                                        </span>
-                                        <span className="text-xs font-bold tabular-nums">
-                                          {dateDisplay}
-                                        </span>
-                                        <button
-                                          type="button"
-                                          onClick={() =>
-                                            handleDeleteCustomHoliday(cust.id)
-                                          }
-                                          className="p-1 text-red-500 hover:bg-red-50 rounded transition-colors"
-                                          title="Excluir feriado"
-                                        >
-                                          <Trash2 size={13} />
-                                        </button>
-                                      </div>
-                                    </div>
-                                  );
-                                })}
-                              </div>
-                            ) : (
-                              <div className="p-4 border border-dashed border-slate-200 rounded-xl text-center text-xs text-slate-500">
-                                Nenhum feriado personalizado cadastrado. Utilize os campos acima para adicionar feriados locais ou recessos.
-                              </div>
-                            )}
-                          </div>
-                        </div>
-                      </div>
-
-                      {/* Pré-visualização ao vivo do 5º dia útil por mês */}
-                      <div className="bg-white border border-slate-200 rounded-xl p-4">
-                        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 mb-3">
-                          <h4 className="text-xs font-bold text-slate-700 uppercase tracking-wider">
-                            Prévia Automática do 5º Dia Útil em {holidaysPreviewYear}
-                          </h4>
-                          <span className="text-[11px] text-slate-500">
-                            Meses destacados em azul tiveram feriado em dia útil entre o 1º e o 5º dia útil
-                          </span>
-                        </div>
-                        <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-2">
-                          {monthNamesShort.map((mName, mIdx) => {
-                            const info = calculateQuintoDiaUtilDetails(
-                              holidaysPreviewYear,
-                              mIdx,
-                              feriadosCfg,
-                            );
-                            const hasSkipped = info.skippedHolidays.length > 0;
-                            const shortDay = info.iso.split("-").reverse().slice(0, 2).join("/");
-                            return (
-                              <div
-                                key={mName}
-                                title={
-                                  hasSkipped
-                                    ? `Feriado(s) considerado(s): ${info.skippedHolidays.map((h) => h.nome).join(", ")}`
-                                    : undefined
-                                }
-                                className={`p-2 rounded-lg border text-xs ${
-                                  hasSkipped
-                                    ? "bg-indigo-50/70 border-indigo-200"
-                                    : "bg-slate-50 border-slate-200"
-                                }`}
-                              >
-                                <div className="flex items-center justify-between">
-                                  <span className="font-bold text-slate-700">
-                                    {mName}
-                                  </span>
-                                  <span className="font-bold text-slate-900 tabular-nums">
-                                    {shortDay}
-                                  </span>
-                                </div>
-                                <div className="text-[10px] text-slate-500 truncate mt-0.5">
-                                  {info.diaSemana}
-                                </div>
-                                {hasSkipped && (
-                                  <div className="text-[10px] font-semibold text-indigo-700 truncate mt-0.5">
-                                    ★ {info.skippedHolidays[0].nome}
-                                  </div>
-                                )}
-                              </div>
-                            );
-                          })}
-                        </div>
-                      </div>
-                    </div>
-                  );
-                })()}
+                  }}
+                  onSave={handleSaveFeriadosSettings}
+                  isSaving={isSavingFeriados}
+                />
               </div>
 
               {/* Seção: Som e Alerta Visual Nativo para Novos Cadastros */}
@@ -12594,7 +12202,9 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                 devices={pushDevices}
                 currentEndpoint={currentPushEndpoint}
                 onUpdateConfig={(patch) =>
-                  setPushConfig((prev) => ({ ...prev, ...patch }))
+                  setPushConfig((prev) =>
+                    normalizePushConfig({ ...prev, ...patch }),
+                  )
                 }
                 onToggleNewClientsPush={handleToggleNewClientsPush}
                 onSaveConfig={handleSavePushConfig}
