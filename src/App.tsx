@@ -113,6 +113,10 @@ import {
 } from "./utils/cepMask";
 import { CepLookupStatusBadge } from "./components/CepLookupStatusBadge";
 import { PixQrModal, PixQrModalTarget } from "./components/PixQrModal";
+import {
+  LoanSimpleReportModal,
+  LoanSimpleReportTarget,
+} from "./components/LoanSimpleReportModal";
 import { FeriadosManagementPanel } from "./components/FeriadosManagementPanel";
 import {
   DEFAULT_PUSH_CONFIG,
@@ -728,9 +732,10 @@ export default function App() {
   });
 
   const [adminPassword, setAdminPassword] = useState("");
-  const [adminToken, setAdminToken] = useState(
-    () => safeStorageGet("adminToken") || "",
-  );
+  const [adminConfirmPassword, setAdminConfirmPassword] = useState("");
+  const [adminToken, setAdminToken] = useState("");
+  const [clientToken, setClientToken] = useState("");
+  const [needsAdminSetup, setNeedsAdminSetup] = useState<boolean | null>(null);
   const [loginError, setLoginError] = useState("");
   const [undoState, setUndoState] = useState<{
     message: string;
@@ -762,10 +767,15 @@ export default function App() {
   };
 
   const handleViewFile = async (file: any) => {
-    if (!file.url) return;
+    if (!file?.url || typeof file.url !== "string") return;
     try {
-      if (file.url.startsWith("data:")) {
-        const res = await fetch(file.url);
+      const rawUrl = file.url.trim();
+      if (rawUrl.startsWith("data:")) {
+        if (!/^data:(image\/[a-zA-Z0-9.+-]+|application\/pdf|text\/plain);base64,/i.test(rawUrl)) {
+          toast.error("Formato de arquivo não permitido para visualização.");
+          return;
+        }
+        const res = await fetch(rawUrl);
         const blob = await res.blob();
         const blobUrl = URL.createObjectURL(blob);
         const a = document.createElement("a");
@@ -776,11 +786,22 @@ export default function App() {
         document.body.removeChild(a);
         setTimeout(() => URL.revokeObjectURL(blobUrl), 1000);
       } else {
-        window.open(file.url, "_blank");
+        const parsed = new URL(rawUrl, window.location.origin);
+        if (parsed.protocol !== "https:" && parsed.protocol !== "http:" && parsed.protocol !== "blob:") {
+          toast.error("Link de arquivo inválido.");
+          return;
+        }
+        const a = document.createElement("a");
+        a.href = parsed.href;
+        a.target = "_blank";
+        a.rel = "noopener noreferrer";
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
       }
     } catch (e) {
       console.error("Error opening file", e);
-      alert("Erro ao abrir o arquivo. Verifique o console.");
+      toast.error("Erro ao abrir o arquivo.");
     }
   };
 
@@ -792,7 +813,8 @@ export default function App() {
       clients.find((c) => c.id === updatedClient.id) || selectedClient;
 
     const headers: any = { "Content-Type": "application/json" };
-    if (adminToken) headers["Authorization"] = `Bearer ${adminToken}`;
+    const activeToken = adminToken || clientToken;
+    if (activeToken) headers["Authorization"] = `Bearer ${activeToken}`;
 
     try {
       const res = await fetch(
@@ -847,12 +869,13 @@ export default function App() {
   };
 
   useEffect(() => {
-    if (adminToken) {
-      safeStorageSet("adminToken", adminToken);
-    } else {
-      safeStorageRemove("adminToken");
+    if (view === "admin_login" || (view === "admin" && !adminToken)) {
+      fetch("/api/admin/auth-status")
+        .then((r) => (r.ok ? r.json() : { needsSetup: false }))
+        .then((data) => setNeedsAdminSetup(Boolean(data?.needsSetup)))
+        .catch(() => setNeedsAdminSetup(false));
     }
-  }, [adminToken]);
+  }, [view, adminToken]);
   const [clientCpf, setClientCpf] = useState("");
   const [clientLoginError, setClientLoginError] = useState("");
   const [isClientLoggingIn, setIsClientLoggingIn] = useState(false);
@@ -2422,8 +2445,12 @@ export default function App() {
   };
 
   const fetchMessages = async (clientId: string) => {
+    const activeToken = adminToken || clientToken;
+    if (!activeToken) return;
     try {
-      const res = await fetch(`/api/chat/${clientId}`);
+      const res = await fetch(`/api/chat/${clientId}`, {
+        headers: { Authorization: `Bearer ${activeToken}` },
+      });
       if (res.ok) {
         const messages = await res.json();
         setChatMessages(messages);
@@ -2437,10 +2464,15 @@ export default function App() {
     clientId: string,
     reader: "admin" | "client",
   ) => {
+    const activeToken = adminToken || clientToken;
+    if (!activeToken) return;
     try {
       await fetch(`/api/chat/${clientId}/read`, {
         method: "PUT",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${activeToken}`,
+        },
         body: JSON.stringify({ reader }),
       });
     } catch (error) {
@@ -2532,7 +2564,12 @@ export default function App() {
     // Fetch initial data
     const fetchData = async () => {
       try {
-        const settingsRes = await fetch("/api/settings");
+        const settingsRes = await fetch(
+          "/api/settings",
+          adminToken
+            ? { headers: { Authorization: `Bearer ${adminToken}` } }
+            : undefined,
+        );
 
         if (settingsRes.ok) {
           const settings = await settingsRes.json();
@@ -2627,21 +2664,11 @@ export default function App() {
 
     fetchData();
 
-    // Setup SSE for real-time updates (safe in restricted mobile browsers)
+    // Setup SSE for real-time updates (scoped via short-lived ticket when authenticated)
     let eventSource: EventSource | null = null;
-    try {
-      if (typeof EventSource !== "undefined") {
-        eventSource = new EventSource("/api/events");
-      }
-    } catch (e) {
-      eventSource = null;
-    }
+    let cancelled = false;
 
-    if (!eventSource) {
-      return;
-    }
-
-    eventSource.onmessage = (event) => {
+    const handleSseMessage = (event: MessageEvent) => {
       try {
         const data = JSON.parse(event.data);
         if (data.type === "UPDATE_SETTINGS") {
@@ -2909,12 +2936,39 @@ export default function App() {
       }
     };
 
+    const connectSse = async () => {
+      try {
+        if (typeof EventSource === "undefined") return;
+        let eventsUrl = "/api/events";
+        const activeToken = adminToken || clientToken;
+        if (activeToken) {
+          const ticketRes = await fetch("/api/sse-ticket", {
+            headers: { Authorization: `Bearer ${activeToken}` },
+          });
+          if (ticketRes.ok) {
+            const ticketData = await ticketRes.json();
+            if (ticketData?.ticket) {
+              eventsUrl = `/api/events?ticket=${encodeURIComponent(ticketData.ticket)}`;
+            }
+          }
+        }
+        if (cancelled) return;
+        eventSource = new EventSource(eventsUrl);
+        eventSource.onmessage = handleSseMessage;
+      } catch (e) {
+        eventSource = null;
+      }
+    };
+
+    void connectSse();
+
     return () => {
+      cancelled = true;
       try {
         eventSource?.close();
       } catch {}
     };
-  }, [adminToken]);
+  }, [adminToken, clientToken]);
 
   // Handle Service Worker Push click navigation & URL query deep-links
   useEffect(() => {
@@ -3044,9 +3098,16 @@ export default function App() {
     setChatInput("");
 
     try {
+      const activeToken = adminToken || clientToken;
+      const headers: Record<string, string> = {
+        "Content-Type": "application/json",
+      };
+      if (activeToken) {
+        headers["Authorization"] = `Bearer ${activeToken}`;
+      }
       const res = await fetch(`/api/chat/${clientId}`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers,
         body: JSON.stringify({ text, sender, clientName }),
       });
       if (!res.ok) {
@@ -3125,6 +3186,8 @@ export default function App() {
     "client" | "parente" | "atividadeFinanceira"
   >("client");
   const [printingSimIndex, setPrintingSimIndex] = useState<number | null>(null);
+  const [simpleReportTarget, setSimpleReportTarget] =
+    useState<LoanSimpleReportTarget | null>(null);
   const [isBackingUp, setIsBackingUp] = useState(false);
 
   useEffect(() => {
@@ -3163,6 +3226,9 @@ export default function App() {
           });
           if (res.ok) {
             const clientData = await res.json();
+            if (clientData?.clientToken) {
+              setClientToken(clientData.clientToken);
+            }
 
             const oldHasReprovado = (
               selectedClient.simulacoes ||
@@ -4236,9 +4302,14 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
       const method = isEditingClientData ? "PUT" : "POST";
 
       let clientToSave = newClient;
+      const activeToken = adminToken || clientToken;
 
       if (isEditingClientData) {
-        const fetchRes = await fetch(`/api/clients/${selectedClient.id}`);
+        const fetchRes = await fetch(`/api/clients/${selectedClient.id}`, {
+          headers: activeToken
+            ? { Authorization: `Bearer ${activeToken}` }
+            : undefined,
+        });
         if (fetchRes.ok) {
           const latestClient = await fetchRes.json();
           clientToSave = {
@@ -4256,8 +4327,8 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
       const payload = JSON.stringify(clientToSave);
 
       const headers: any = { "Content-Type": "application/json" };
-      if (isEditingClientData && adminToken) {
-        headers["Authorization"] = `Bearer ${adminToken}`;
+      if (activeToken) {
+        headers["Authorization"] = `Bearer ${activeToken}`;
       }
 
       const response = await fetch(url, {
@@ -4280,6 +4351,11 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
         alert(`Erro: ${errorMsg}`);
         setIsSubmitting(false);
         return;
+      }
+
+      const responseData = await response.json().catch(() => null);
+      if (responseData?.clientToken && !adminToken) {
+        setClientToken(responseData.clientToken);
       }
 
       if (isEditingClientData) {
@@ -4382,7 +4458,12 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
     const simToUse = simulacaoOverride || simulacao;
 
     try {
-      const res = await fetch(`/api/clients/${selectedClient.id}`);
+      const activeToken = adminToken || clientToken;
+      const res = await fetch(`/api/clients/${selectedClient.id}`, {
+        headers: activeToken
+          ? { Authorization: `Bearer ${activeToken}` }
+          : undefined,
+      });
       if (!res.ok) throw new Error("Failed to fetch latest client data");
       const latestClient = await res.json();
 
@@ -4521,6 +4602,9 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
 
       if (res.ok) {
         const clientData = await res.json();
+        if (clientData?.clientToken) {
+          setClientToken(clientData.clientToken);
+        }
         setSelectedClient(clientData);
         setClientLoginError("");
         setView("client_dashboard");
@@ -4589,7 +4673,12 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
     }
 
     try {
-      const fetchRes = await fetch(`/api/clients/${selectedClient.id}`);
+      const activeToken = adminToken || clientToken;
+      const fetchRes = await fetch(`/api/clients/${selectedClient.id}`, {
+        headers: activeToken
+          ? { Authorization: `Bearer ${activeToken}` }
+          : undefined,
+      });
       if (!fetchRes.ok) throw new Error("Failed to fetch latest client data");
       const latestClient = await fetchRes.json();
 
@@ -4629,7 +4718,10 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
 
       const res = await fetch(`/api/clients/${updatedClient.id}`, {
         method: "PUT",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          ...(activeToken ? { Authorization: `Bearer ${activeToken}` } : {}),
+        },
         body: JSON.stringify(updatedClient),
       });
       console.log("Fetch response status:", res.status);
@@ -4662,19 +4754,15 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
     }
   };
 
-  const handleClientCancelSolicitacao = async (simIndex: number) => {
+  const executeClientCancelSolicitacao = async (simIndex: number) => {
     if (!selectedClient) return;
-
-    if (
-      !confirm(
-        "Tem certeza que deseja cancelar esta solicitação de empréstimo? Esta ação não pode ser desfeita.",
-      )
-    ) {
-      return;
-    }
-
+    const activeToken = adminToken || clientToken;
     try {
-      const fetchRes = await fetch(`/api/clients/${selectedClient.id}`);
+      const fetchRes = await fetch(`/api/clients/${selectedClient.id}`, {
+        headers: activeToken
+          ? { Authorization: `Bearer ${activeToken}` }
+          : undefined,
+      });
       if (!fetchRes.ok) throw new Error("Failed to fetch latest client data");
       const latestClient = await fetchRes.json();
 
@@ -4689,15 +4777,17 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
         clientAccepted: "nao",
         anotacoes:
           (updatedSimulacoes[simIndex].anotacoes || "") +
-          `
-[${getLocalISODateTime()}] Cancelado pelo próprio cliente durante a análise.`,
+          `\n[${getLocalISODateTime()}] Cancelado pelo próprio cliente durante a análise.`,
       };
 
       const updatedClient = { ...latestClient, simulacoes: updatedSimulacoes };
 
       const res = await fetch(`/api/clients/${updatedClient.id}`, {
         method: "PUT",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          ...(activeToken ? { Authorization: `Bearer ${activeToken}` } : {}),
+        },
         body: JSON.stringify(updatedClient),
       });
 
@@ -4713,6 +4803,23 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
       console.error("Erro ao cancelar solicitação:", err);
       setClientActionError("Erro ao cancelar solicitação. Tente novamente.");
     }
+  };
+
+  const handleClientCancelSolicitacao = (simIndex: number) => {
+    if (!selectedClient) return;
+    setConfirmModal({
+      isOpen: true,
+      title: "Cancelar Solicitação",
+      message:
+        "Tem certeza que deseja cancelar esta solicitação de empréstimo? Esta ação não pode ser desfeita.",
+      confirmText: "Sim, cancelar",
+      cancelText: "Voltar",
+      type: "danger",
+      onConfirm: () => {
+        setConfirmModal(null);
+        void executeClientCancelSolicitacao(simIndex);
+      },
+    });
   };
 
   const renderModals = () => (
@@ -8070,6 +8177,31 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
   };
 
   if (view === "admin_login" || (view === "admin" && !adminToken)) {
+    const completeAdminEntry = async (token: string) => {
+      setAdminToken(token);
+      setNeedsAdminSetup(false);
+      const [clientsRes, settingsRes] = await Promise.all([
+        fetch("/api/clients", {
+          headers: { Authorization: `Bearer ${token}` },
+        }),
+        fetch("/api/settings", {
+          headers: { Authorization: `Bearer ${token}` },
+        }),
+      ]);
+      if (clientsRes.ok) {
+        const clientsData = await clientsRes.json();
+        setClients(clientsData);
+      }
+      if (settingsRes.ok) {
+        const fullSettings = await settingsRes.json();
+        setAdminSettings((prev) => ({ ...prev, ...fullSettings }));
+      }
+      setView("admin");
+      setAdminPassword("");
+      setAdminConfirmPassword("");
+      setLoginError("");
+    };
+
     return (
       <div className="min-h-screen bg-slate-50 flex items-center justify-center py-12 px-4 sm:px-6 lg:px-8 font-sans">
         <div className="max-w-md w-full bg-white rounded-2xl shadow-xl overflow-hidden p-8">
@@ -8079,10 +8211,14 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
               className="mx-auto text-yellow-500 mb-4"
             />
             <h2 className="text-2xl font-bold text-slate-800">
-              Acesso Restrito
+              {needsAdminSetup
+                ? "Configurar Acesso Administrador"
+                : "Acesso Restrito"}
             </h2>
             <p className="text-slate-500 mt-2">
-              Digite a senha para acessar o painel do administrador.
+              {needsAdminSetup
+                ? "Primeiro acesso: defina uma senha forte (mínimo 6 caracteres) para proteger o painel administrativo."
+                : "Digite a senha para acessar o painel do administrador."}
             </p>
           </div>
 
@@ -8090,6 +8226,35 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
             onSubmit={async (e) => {
               e.preventDefault();
               try {
+                if (needsAdminSetup) {
+                  if (adminPassword.trim().length < 6) {
+                    setLoginError("A senha deve ter pelo menos 6 caracteres.");
+                    return;
+                  }
+                  if (adminPassword !== adminConfirmPassword) {
+                    setLoginError("As senhas não conferem.");
+                    return;
+                  }
+                  const setupRes = await fetch("/api/admin/setup", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({ password: adminPassword }),
+                  });
+                  if (setupRes.ok) {
+                    const { token } = await setupRes.json();
+                    await completeAdminEntry(token);
+                  } else {
+                    const err = await setupRes.json().catch(() => ({}));
+                    setLoginError(
+                      err?.error || "Não foi possível configurar a senha.",
+                    );
+                    if (setupRes.status === 403) {
+                      setNeedsAdminSetup(false);
+                    }
+                  }
+                  return;
+                }
+
                 const res = await fetch("/api/admin/login", {
                   method: "POST",
                   headers: { "Content-Type": "application/json" },
@@ -8098,23 +8263,17 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
 
                 if (res.ok) {
                   const { token } = await res.json();
-                  setAdminToken(token);
-
-                  // Fetch clients now that we have the token
-                  const clientsRes = await fetch("/api/clients", {
-                    headers: { Authorization: `Bearer ${token}` },
-                  });
-
-                  if (clientsRes.ok) {
-                    const clientsData = await clientsRes.json();
-                    setClients(clientsData);
-                  }
-
-                  setView("admin");
-                  setAdminPassword("");
-                  setLoginError("");
+                  await completeAdminEntry(token);
                 } else {
-                  setLoginError("Senha incorreta. Tente novamente.");
+                  const err = await res.json().catch(() => ({}));
+                  if (err?.needsSetup) {
+                    setNeedsAdminSetup(true);
+                    setLoginError(
+                      "Nenhuma senha definida ainda. Cadastre sua senha de administrador.",
+                    );
+                  } else {
+                    setLoginError(err?.error || "Senha incorreta. Tente novamente.");
+                  }
                 }
               } catch (error) {
                 setLoginError("Erro ao conectar com o servidor.");
@@ -8124,53 +8283,37 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
           >
             <div>
               <label className="block text-sm font-medium text-slate-700 mb-1">
-                Senha
+                {needsAdminSetup ? "Nova Senha" : "Senha"}
               </label>
               <input
                 type="password"
                 value={adminPassword}
                 onChange={(e) => setAdminPassword(e.target.value)}
-                onKeyDown={async (e) => {
-                  if (e.key === "Enter") {
-                    e.preventDefault();
-                    try {
-                      const res = await fetch("/api/admin/login", {
-                        method: "POST",
-                        headers: { "Content-Type": "application/json" },
-                        body: JSON.stringify({ password: adminPassword }),
-                      });
-
-                      if (res.ok) {
-                        const { token } = await res.json();
-                        setAdminToken(token);
-
-                        const clientsRes = await fetch("/api/clients", {
-                          headers: { Authorization: `Bearer ${token}` },
-                        });
-
-                        if (clientsRes.ok) {
-                          const clientsData = await clientsRes.json();
-                          setClients(clientsData);
-                        }
-
-                        setView("admin");
-                        setAdminPassword("");
-                        setLoginError("");
-                      } else {
-                        setLoginError("Senha incorreta. Tente novamente.");
-                      }
-                    } catch (error) {
-                      setLoginError("Erro ao conectar com o servidor.");
-                    }
-                  }
-                }}
+                minLength={needsAdminSetup ? 6 : undefined}
                 className={`w-full px-4 py-2 border ${loginError ? "border-red-500 focus:ring-red-500" : "border-slate-300 focus:ring-yellow-500"} rounded-lg focus:ring-2 outline-none transition-all`}
                 required
               />
-              {loginError && (
-                <p className="text-red-500 text-xs mt-1">{loginError}</p>
-              )}
             </div>
+
+            {needsAdminSetup && (
+              <div>
+                <label className="block text-sm font-medium text-slate-700 mb-1">
+                  Confirmar Nova Senha
+                </label>
+                <input
+                  type="password"
+                  value={adminConfirmPassword}
+                  onChange={(e) => setAdminConfirmPassword(e.target.value)}
+                  minLength={6}
+                  className={`w-full px-4 py-2 border ${loginError ? "border-red-500 focus:ring-red-500" : "border-slate-300 focus:ring-yellow-500"} rounded-lg focus:ring-2 outline-none transition-all`}
+                  required
+                />
+              </div>
+            )}
+
+            {loginError && (
+              <p className="text-red-500 text-xs mt-1">{loginError}</p>
+            )}
 
             <div className="flex gap-4">
               <button
@@ -8178,6 +8321,7 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                 onClick={() => {
                   setView("welcome");
                   setAdminPassword("");
+                  setAdminConfirmPassword("");
                   setLoginError("");
                 }}
                 className="flex-1 bg-slate-100 hover:bg-slate-200 text-slate-700 font-medium py-2 px-4 rounded-lg transition-colors"
@@ -8188,7 +8332,7 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                 type="submit"
                 className="flex-1 bg-yellow-500 hover:bg-yellow-600 text-white font-medium py-2 px-4 rounded-lg transition-colors"
               >
-                Entrar
+                {needsAdminSetup ? "Salvar e Entrar" : "Entrar"}
               </button>
             </div>
           </form>
@@ -9131,7 +9275,10 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
           };
           await fetch("/api/clients", {
             method: "POST",
-            headers: { "Content-Type": "application/json" },
+            headers: {
+              "Content-Type": "application/json",
+              ...(adminToken ? { Authorization: `Bearer ${adminToken}` } : {}),
+            },
             body: JSON.stringify(newAdminClient),
           });
           setClients([...clients, newAdminClient]);
@@ -10017,7 +10164,9 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
     };
 
     return (
-      <div className="min-h-screen bg-slate-50 py-6 sm:py-10 px-4 sm:px-6 lg:px-8 font-sans">
+      <div
+        className={`min-h-screen bg-slate-50 py-6 sm:py-10 px-4 sm:px-6 lg:px-8 font-sans ${simpleReportTarget ? "print:p-0 print:bg-white" : ""}`}
+      >
         <div className="max-w-[98%] mx-auto flex flex-wrap items-center gap-2 mb-6 print:hidden">
           <button
             onClick={() => window.history.back()}
@@ -10035,7 +10184,9 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
             {isFullscreen ? "Sair da Tela Cheia" : "Tela Cheia"}
           </button>
         </div>
-        <div className="max-w-[98%] mx-auto">
+        <div
+          className={`max-w-[98%] mx-auto ${simpleReportTarget ? "print:hidden" : ""}`}
+        >
           <div className="flex justify-between items-center mb-8 print:hidden">
             <div>
               <h1 className="text-3xl font-bold text-slate-800">
@@ -10459,37 +10610,44 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
             </button>
             <div className="ml-auto flex items-center mb-3 shrink-0">
               <button
-                onClick={async () => {
-                  if (
-                    !confirm(
+                type="button"
+                onClick={() => {
+                  setConfirmModal({
+                    isOpen: true,
+                    title: "Gerar Backup Completo",
+                    message:
                       "Deseja gerar e baixar um arquivo ZIP contendo todo o banco de dados e arquivos de imagens/comprovantes de todos os clientes? Isso pode demorar alguns minutos.",
-                    )
-                  )
-                    return;
-                  setIsBackingUp(true);
-                  try {
-                    const res = await fetch("/api/backup", {
-                      headers: {
-                        Authorization: `Bearer ${adminToken}`,
-                      },
-                    });
-                    if (!res.ok) throw new Error("Falha ao gerar backup");
-                    const blob = await res.blob();
-                    const url = window.URL.createObjectURL(blob);
-                    const a = document.createElement("a");
-                    a.href = url;
-                    a.download = `backup_gm_${new Date().toISOString().slice(0, 10)}.zip`;
-                    document.body.appendChild(a);
-                    a.click();
-                    document.body.removeChild(a);
-                    setTimeout(() => window.URL.revokeObjectURL(url), 1000);
-                    alert("Backup concluído com sucesso!");
-                  } catch (error) {
-                    console.error("Backup error:", error);
-                    alert("Erro ao gerar backup. Tente novamente mais tarde.");
-                  } finally {
-                    setIsBackingUp(false);
-                  }
+                    confirmText: "Gerar Backup",
+                    cancelText: "Cancelar",
+                    type: "info",
+                    onConfirm: async () => {
+                      setConfirmModal(null);
+                      setIsBackingUp(true);
+                      try {
+                        const res = await fetch("/api/backup", {
+                          headers: {
+                            Authorization: `Bearer ${adminToken}`,
+                          },
+                        });
+                        if (!res.ok) throw new Error("Falha ao gerar backup");
+                        const blob = await res.blob();
+                        const url = window.URL.createObjectURL(blob);
+                        const a = document.createElement("a");
+                        a.href = url;
+                        a.download = `backup_gm_${new Date().toISOString().slice(0, 10)}.zip`;
+                        document.body.appendChild(a);
+                        a.click();
+                        document.body.removeChild(a);
+                        setTimeout(() => window.URL.revokeObjectURL(url), 1000);
+                        toast.success("Backup concluído com sucesso!");
+                      } catch (error) {
+                        console.error("Backup error:", error);
+                        toast.error("Erro ao gerar backup. Tente novamente mais tarde.");
+                      } finally {
+                        setIsBackingUp(false);
+                      }
+                    },
+                  });
                 }}
                 disabled={isBackingUp}
                 className={`flex items-center gap-2 px-3 py-1.5 rounded-lg transition-colors text-sm font-medium ${isBackingUp ? "bg-slate-200 text-slate-500 cursor-not-allowed" : "bg-blue-100 hover:bg-blue-200 text-blue-800"}`}
@@ -12326,70 +12484,74 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                   <button
                     type="button"
                     disabled={isRestoringData || !restoreDate || !restoreStartTime || !restoreEndTime}
-                    onClick={async () => {
+                    onClick={() => {
                       if (!restoreDate || !restoreStartTime || !restoreEndTime) {
-                        alert("Por favor, preencha a data e os horários de início e fim.");
+                        toast.error("Por favor, preencha a data e os horários de início e fim.");
                         return;
                       }
-                      if (
-                        confirm(
-                          `Confirmar restauração dos dados excluídos no dia ${formatDate(restoreDate)} entre ${restoreStartTime} e ${restoreEndTime}?`,
-                        )
-                      ) {
-                        setIsRestoringData(true);
-                        setRestoreResultMsg(null);
-                        try {
-                          const res = await fetch(
-                            "/api/admin/restore-deleted-simulations",
-                            {
-                              method: "POST",
-                              headers: {
-                                "Content-Type": "application/json",
-                                Authorization: `Bearer ${adminToken}`,
+                      setConfirmModal({
+                        isOpen: true,
+                        title: "Confirmar Restauração",
+                        message: `Confirmar restauração dos dados excluídos no dia ${formatDate(restoreDate)} entre ${restoreStartTime} e ${restoreEndTime}?`,
+                        confirmText: "Restaurar",
+                        cancelText: "Cancelar",
+                        type: "warning",
+                        onConfirm: async () => {
+                          setConfirmModal(null);
+                          setIsRestoringData(true);
+                          setRestoreResultMsg(null);
+                          try {
+                            const res = await fetch(
+                              "/api/admin/restore-deleted-simulations",
+                              {
+                                method: "POST",
+                                headers: {
+                                  "Content-Type": "application/json",
+                                  Authorization: `Bearer ${adminToken}`,
+                                },
+                                body: JSON.stringify({
+                                  data: restoreDate,
+                                  horaInicio: restoreStartTime,
+                                  horaFim: restoreEndTime,
+                                }),
                               },
-                              body: JSON.stringify({
-                                data: restoreDate,
-                                horaInicio: restoreStartTime,
-                                horaFim: restoreEndTime,
-                              }),
-                            },
-                          );
-                          const data = await res.json();
-                          if (res.ok) {
-                            setRestoreResultMsg({
-                              type: "success",
-                              text: data.message || "Dados restaurados com sucesso!",
-                              details: data.details || [],
-                            });
-                            // Atualizar lista de clientes no front-end
-                            const clientsRes = await fetch("/api/clients", {
-                              headers: { Authorization: `Bearer ${adminToken}` },
-                            });
-                            if (clientsRes.ok) {
-                              const clientsData = await clientsRes.json();
-                              setClients(clientsData);
-                              if (selectedClient) {
-                                const updated = clientsData.find(
-                                  (c: any) => c.id === selectedClient.id,
-                                );
-                                if (updated) setSelectedClient(updated);
+                            );
+                            const data = await res.json();
+                            if (res.ok) {
+                              setRestoreResultMsg({
+                                type: "success",
+                                text: data.message || "Dados restaurados com sucesso!",
+                                details: data.details || [],
+                              });
+                              const clientsRes = await fetch("/api/clients", {
+                                headers: { Authorization: `Bearer ${adminToken}` },
+                              });
+                              if (clientsRes.ok) {
+                                const clientsData = await clientsRes.json();
+                                setClients(clientsData);
+                                if (selectedClient) {
+                                  const updated = clientsData.find(
+                                    (c: any) => c.id === selectedClient.id,
+                                  );
+                                  if (updated) setSelectedClient(updated);
+                                }
                               }
+                            } else {
+                              setRestoreResultMsg({
+                                type: "error",
+                                text: "Erro ao restaurar: " + (data.error || "Falha desconhecida"),
+                              });
                             }
-                          } else {
+                          } catch (err: any) {
                             setRestoreResultMsg({
                               type: "error",
-                              text: "Erro ao restaurar: " + (data.error || "Falha desconhecida"),
+                              text: "Erro ao conectar com servidor: " + err.message,
                             });
+                          } finally {
+                            setIsRestoringData(false);
                           }
-                        } catch (err: any) {
-                          setRestoreResultMsg({
-                            type: "error",
-                            text: "Erro ao conectar com servidor: " + err.message,
-                          });
-                        } finally {
-                          setIsRestoringData(false);
-                        }
-                      }
+                        },
+                      });
                     }}
                     className={`bg-amber-600 hover:bg-amber-700 text-white font-semibold text-xs py-2 px-4 rounded-lg transition-all shadow-sm flex items-center gap-2 whitespace-nowrap ${
                       isRestoringData ? "opacity-75 cursor-not-allowed" : ""
@@ -12950,6 +13112,22 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                                     Arquivado
                                   </span>
                                 )}
+                                <button
+                                  type="button"
+                                  data-testid={`loan-header-simple-report-btn-${simIndex}`}
+                                  onClick={() =>
+                                    setSimpleReportTarget({
+                                      client: selectedClient,
+                                      sim,
+                                      simIndex,
+                                    })
+                                  }
+                                  className="ml-2 inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-amber-100 hover:bg-amber-200 text-amber-900 text-xs font-semibold transition-colors whitespace-nowrap print:hidden"
+                                  title="Abrir relatório simplificado com datas pagas e a pagar para imprimir ou enviar ao cliente"
+                                >
+                                  <Printer size={14} />
+                                  <span>Relatório</span>
+                                </button>
                                 <button
                                   onClick={async () => {
                                     if (!selectedClient) return;
@@ -13543,7 +13721,23 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                                       ? "Lembretes de Pagamento"
                                       : "Controle de Parcelas"}
                                   </h4>
-                                  <div className="flex gap-2 print:hidden">
+                                  <div className="flex flex-wrap gap-2 print:hidden">
+                                    <button
+                                      type="button"
+                                      data-testid={`loan-simple-report-btn-${simIndex}`}
+                                      onClick={() =>
+                                        setSimpleReportTarget({
+                                          client: selectedClient,
+                                          sim,
+                                          simIndex,
+                                        })
+                                      }
+                                      className="flex items-center gap-1.5 bg-amber-500 hover:bg-amber-600 text-slate-950 font-semibold px-3 py-1.5 rounded-lg transition-colors text-sm shadow-xs whitespace-nowrap"
+                                      title="Gerar relatório simplificado com datas pagas e a pagar para imprimir ou enviar ao cliente"
+                                    >
+                                      <FileText size={16} />
+                                      Relatório Simplificado
+                                    </button>
                                     <button
                                       onClick={() => {
                                         setPrintingSimIndex(simIndex);
@@ -18709,27 +18903,33 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                             Editar
                           </button>
                           <button
-                            onClick={async () => {
-                              if (
-                                window.confirm(
-                                  "Deseja realmente excluir este produto?",
-                                )
-                              ) {
-                                try {
-                                  const res = await fetch(
-                                    `/api/produtos/${p.id}`,
-                                    {
-                                      method: "DELETE",
-                                      headers: {
-                                        Authorization: `Bearer ${adminToken}`,
+                            type="button"
+                            onClick={() => {
+                              setConfirmModal({
+                                isOpen: true,
+                                title: "Excluir Produto",
+                                message: "Deseja realmente excluir este produto?",
+                                confirmText: "Excluir",
+                                cancelText: "Cancelar",
+                                type: "danger",
+                                onConfirm: async () => {
+                                  setConfirmModal(null);
+                                  try {
+                                    const res = await fetch(
+                                      `/api/produtos/${p.id}`,
+                                      {
+                                        method: "DELETE",
+                                        headers: {
+                                          Authorization: `Bearer ${adminToken}`,
+                                        },
                                       },
-                                    },
-                                  );
-                                  if (res.ok) fetchProdutos();
-                                } catch (e) {
-                                  console.error(e);
-                                }
-                              }
+                                    );
+                                    if (res.ok) fetchProdutos();
+                                  } catch (e) {
+                                    console.error(e);
+                                  }
+                                },
+                              });
                             }}
                             className="flex-1 border border-red-200 text-red-600 rounded py-2 text-sm font-medium hover:bg-red-50 transition-colors"
                           >
@@ -19305,6 +19505,19 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
             </div>
           </div>
         )}
+        <LoanSimpleReportModal
+          target={simpleReportTarget}
+          taxaAtrasoDia={adminSettings.taxaAtrasoDia}
+          getPrazoLabel={getPrazoLabel}
+          formatCurrency={formatCurrency}
+          formatWhatsAppHref={formatWhatsAppHref}
+          onCopyText={copyTextSafe}
+          onSendManualWhatsApp={(clientName, msg) => {
+            setSimpleReportTarget(null);
+            openManualWhatsAppSend(clientName, msg);
+          }}
+          onClose={() => setSimpleReportTarget(null)}
+        />
       </div>
     );
   }

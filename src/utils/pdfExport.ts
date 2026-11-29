@@ -524,3 +524,291 @@ export const exportLembretesPDF = ({
   const dateStamp = new Date().toISOString().split("T")[0];
   doc.save(`lembretes-agendados-${dateStamp}.pdf`);
 };
+
+export interface ExportEmprestimoSimplificadoPDFParams {
+  report: import("./loanReport").SimplifiedLoanReportData;
+  formatCurrency: (value: number) => string;
+}
+
+export const exportEmprestimoSimplificadoPDF = ({
+  report,
+  formatCurrency,
+}: ExportEmprestimoSimplificadoPDFParams) => {
+  const doc = new jsPDF({ orientation: "portrait", unit: "mm", format: "a4" });
+
+  const clientMeta = [
+    `Cliente: ${report.clientName}`,
+    report.clientCpf ? `CPF: ${report.clientCpf}` : "",
+    report.clientPhone ? `Tel: ${report.clientPhone}` : "",
+  ]
+    .filter(Boolean)
+    .join("  |  ");
+
+  const loanMeta = [
+    `${report.loanTitle} (${report.prazoLabel}${report.isRenegociacao ? " · Renegociação" : ""})`,
+    `Início: ${report.startDateLabel}`,
+    `Emitido em: ${getNowFormatted()}`,
+  ].join("  |  ");
+
+  let cursorY = addPdfHeaderAndFooters(
+    doc,
+    "GM-Empréstimo · Relatório Simplificado de Empréstimo",
+    clientMeta,
+    loanMeta,
+  );
+
+  // Resumo Consolidado
+  doc.setFont("helvetica", "bold");
+  doc.setFontSize(10.5);
+  doc.setTextColor(30, 41, 59);
+  doc.text("Resumo do Empréstimo", 14, cursorY);
+  cursorY += 3;
+
+  const progressLabel = `${report.paidParcelasCount} de ${report.totalParcelas} ${
+    report.isAbater
+      ? report.totalParcelas === 1
+        ? "lembrete pago"
+        : "lembretes pagos"
+      : report.totalParcelas === 1
+        ? "parcela paga"
+        : "parcelas pagas"
+  }`;
+
+  autoTable(doc, {
+    startY: cursorY,
+    margin: { left: 14, right: 14 },
+    head: [["Valor do Empréstimo", "Total Já Pago", "Total a Pagar", "Situação"]],
+    body: [
+      [
+        formatCurrency(report.valorSolicitado),
+        formatCurrency(report.totalPago),
+        formatCurrency(report.totalAPagar),
+        progressLabel,
+      ],
+    ],
+    theme: "grid",
+    styles: {
+      fontSize: 9,
+      cellPadding: 2.8,
+      textColor: [30, 41, 59],
+      lineColor: [226, 232, 240],
+      lineWidth: 0.25,
+      fontStyle: "bold",
+    },
+    headStyles: {
+      fillColor: [30, 41, 59],
+      textColor: [255, 255, 255],
+      fontSize: 8.5,
+    },
+    columnStyles: {
+      0: { cellWidth: 45 },
+      1: { cellWidth: 42, textColor: [4, 120, 87] },
+      2: {
+        cellWidth: 42,
+        textColor: report.totalAPagar > 0 ? [180, 83, 9] : [4, 120, 87],
+      },
+      3: { cellWidth: 53 },
+    },
+  });
+
+  cursorY = ((doc as any).lastAutoTable?.finalY || cursorY + 22) + 8;
+
+  // Tabela 1: Pagamentos Realizados (Datas Pagas e Valores)
+  doc.setFont("helvetica", "bold");
+  doc.setFontSize(10.5);
+  doc.setTextColor(4, 120, 87);
+  doc.text(
+    `Pagamentos Realizados — Datas Pagas e Valores (${report.paidEntries.length})`,
+    14,
+    cursorY,
+  );
+  cursorY += 3;
+
+  const paidRows =
+    report.paidEntries.length > 0
+      ? report.paidEntries.map((item) => [
+          item.dataPagamentoLabel,
+          item.referencia,
+          item.dataVencimentoLabel,
+          formatCurrency(item.valor),
+        ])
+      : [
+          [
+            "-",
+            "Nenhum pagamento registrado até o momento.",
+            "-",
+            formatCurrency(0),
+          ],
+        ];
+
+  autoTable(doc, {
+    startY: cursorY,
+    margin: { left: 14, right: 14, bottom: 18 },
+    head: [["Data Paga", "Referência", "Vencimento Original", "Valor Pago"]],
+    body: paidRows,
+    foot:
+      report.paidEntries.length > 0
+        ? [
+            [
+              `Total Pago (${report.paidEntries.length} ${report.paidEntries.length === 1 ? "lançamento" : "lançamentos"})`,
+              "",
+              "",
+              formatCurrency(report.totalPago),
+            ],
+          ]
+        : undefined,
+    theme: "striped",
+    styles: {
+      fontSize: 8.5,
+      cellPadding: 2.5,
+      textColor: [30, 41, 59],
+      lineColor: [226, 232, 240],
+      lineWidth: 0.2,
+      valign: "middle",
+    },
+    headStyles: {
+      fillColor: [6, 95, 70],
+      textColor: [255, 255, 255],
+      fontStyle: "bold",
+      fontSize: 8.5,
+    },
+    footStyles: {
+      fillColor: [236, 253, 245],
+      textColor: [6, 95, 70],
+      fontStyle: "bold",
+      fontSize: 8.5,
+    },
+    alternateRowStyles: {
+      fillColor: [248, 250, 252],
+    },
+    columnStyles: {
+      0: { cellWidth: 42, fontStyle: "bold" },
+      1: { cellWidth: 68 },
+      2: { cellWidth: 38 },
+      3: { cellWidth: 34, halign: "right", fontStyle: "bold", textColor: [4, 120, 87] },
+    },
+    didParseCell: (data) => {
+      if (data.section === "foot" && data.column.index === 3) {
+        data.cell.styles.halign = "right";
+      }
+    },
+  });
+
+  cursorY = ((doc as any).lastAutoTable?.finalY || cursorY + 30) + 9;
+
+  // Check if near bottom of page before next heading
+  const pageHeight = doc.internal.pageSize.getHeight();
+  if (cursorY > pageHeight - 40) {
+    doc.addPage();
+    cursorY = 18;
+  }
+
+  // Tabela 2: Valores a Pagar (Datas a Serem Pagas e Valores)
+  doc.setFont("helvetica", "bold");
+  doc.setFontSize(10.5);
+  doc.setTextColor(180, 83, 9);
+  doc.text(
+    `Parcelas a Pagar — Datas a Serem Pagas e Valores (${report.unpaidEntries.length})`,
+    14,
+    cursorY,
+  );
+  cursorY += 3;
+
+  const unpaidRows =
+    report.unpaidEntries.length > 0
+      ? report.unpaidEntries.map((item) => [
+          item.dataVencimentoLabel,
+          item.referencia,
+          item.statusLabel,
+          formatCurrency(item.valorAPagar),
+        ])
+      : [
+          [
+            "-",
+            "Todas as parcelas deste empréstimo estão quitadas.",
+            "Quitado",
+            formatCurrency(0),
+          ],
+        ];
+
+  autoTable(doc, {
+    startY: cursorY,
+    margin: { left: 14, right: 14, bottom: 18 },
+    head: [["Data a Pagar", "Referência", "Situação", "Valor a Pagar"]],
+    body: unpaidRows,
+    foot:
+      report.unpaidEntries.length > 0
+        ? [
+            [
+              `Total a Pagar (${report.unpaidEntries.length} ${report.unpaidEntries.length === 1 ? "pendente" : "pendentes"})`,
+              "",
+              "",
+              formatCurrency(report.totalAPagar),
+            ],
+          ]
+        : undefined,
+    theme: "striped",
+    styles: {
+      fontSize: 8.5,
+      cellPadding: 2.5,
+      textColor: [30, 41, 59],
+      lineColor: [226, 232, 240],
+      lineWidth: 0.2,
+      valign: "middle",
+    },
+    headStyles: {
+      fillColor: [30, 41, 59],
+      textColor: [255, 255, 255],
+      fontStyle: "bold",
+      fontSize: 8.5,
+    },
+    footStyles: {
+      fillColor: [254, 243, 199],
+      textColor: [146, 64, 14],
+      fontStyle: "bold",
+      fontSize: 8.5,
+    },
+    alternateRowStyles: {
+      fillColor: [248, 250, 252],
+    },
+    columnStyles: {
+      0: { cellWidth: 42, fontStyle: "bold" },
+      1: { cellWidth: 58 },
+      2: { cellWidth: 48, fontStyle: "bold" },
+      3: { cellWidth: 34, halign: "right", fontStyle: "bold" },
+    },
+    didParseCell: (data) => {
+      if (data.section === "foot" && data.column.index === 3) {
+        data.cell.styles.halign = "right";
+      }
+      if (
+        data.section === "body" &&
+        report.unpaidEntries.length > 0 &&
+        data.column.index === 2
+      ) {
+        const st = report.unpaidEntries[data.row.index]?.statusKind;
+        if (st === "vencido") data.cell.styles.textColor = [185, 28, 28];
+        else if (st === "hoje") data.cell.styles.textColor = [180, 83, 9];
+        else if (st === "congelado") data.cell.styles.textColor = [29, 78, 216];
+      }
+    },
+  });
+
+  addPageFooters(
+    doc,
+    `GM-Empréstimo · Demonstrativo para o Cliente (${report.clientName})`,
+  );
+
+  const safeClientSlug =
+    report.clientName
+      .normalize("NFD")
+      .replace(/[\u0300-\u036f]/g, "")
+      .replace(/[^a-zA-Z0-9]+/g, "-")
+      .replace(/^-|-$/g, "")
+      .toLowerCase() || "cliente";
+
+  doc.save(
+    `relatorio-simplificado-${safeClientSlug}-emprestimo-${report.loanNumber}.pdf`,
+  );
+};
+

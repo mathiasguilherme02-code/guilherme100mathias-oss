@@ -5,6 +5,8 @@ import admin from "firebase-admin";
 import { ZipArchive } from "archiver";
 import fs, { readFileSync, existsSync } from "fs";
 import crypto from "crypto";
+import dns from "dns/promises";
+import net from "net";
 import dotenv from 'dotenv';
 import * as webpush from "web-push";
 import {
@@ -42,22 +44,9 @@ import {
 dotenv.config();
 
 
-// Load service account
+// Load Firebase service account from local file or environment variable (never hardcoded)
 const serviceAccountPath = path.join(process.cwd(), 'serviceAccountKey.json');
-let serviceAccount: any;
-const embeddedFallbackServiceAccount = {
-  type: "service_account",
-  project_id: "gmemprestimo-69965",
-  private_key_id: "d91a245e41db3bb0d6a9202e9445300a56bbb44b",
-  private_key: "-----BEGIN PRIVATE KEY-----\nMIIEvwIBADANBgkqhkiG9w0BAQEFAASCBKkwggSlAgEAAoIBAQD4H1AvEyJMPaap\n1aEpXueIp45AXLWn7a4tKLy146/ylyuUa+xzzJgSD5DgzrKS1WMz46HcupUlkG9d\nYyQSopFatmfIF3ZLBaNnSlbThLhlMYIXXx3BgOFJ5fKp7bXI8mEdMrbfwg3gtm1i\nOy87iooOQQF0zrQtU9IqnutfxaOoguakS7qkYW/JGZh9Pi/2RlDwxzrjBBPMcFIh\nMabmsIg8hqW4dx7TMmPhg12QSxiRPVNfzLJAs76ishW3Ms5MdBmLBhrIeAia2wn3\nI7bpd843cgXcEn0ZD4jeZmDS0fP6yNwyaSXfZBhEpCIeSR46ZTQckQQSsTvT7sov\naxMgZyidAgMBAAECggEAQUavqCrO/6LKiWy/8OvcWtnF9U3OpqbDh3Lrrqh/fgFi\nQDJiaxacvUemFFacqT+FUT3mM/VMTq0gdz+hWlu1hNlvFTeC8frCQebPT+dfQZQU\nRwTJhcJbwr7BqA33IK4PeYiBjv10/DTSMyEh7Hammlhkwy+sPC6MoJTdlH0g8LA2\n1B1ajdahIgbi0ZxBpEhAFT68tpYk09O4CaVHpT/BJeZXJXqcaCoZzEdzjrHQclQ8\nboEnjZz/oKkvfWvecMttdg2yZun4/gBIONPLObeBeGzKB+Aw7NHTnmlscS4e+b1q\nfey18RoJiNVh7ZmWW6IsZ2gCVjZUIjiaRY0zbtu3uwKBgQD8OAvCmP9d3W7hbw6U\nrHVCMirbPV7YD1UG3WxT2lgofys5Dchq3QPZJNiAvIXu6GYtLOudGNXEmYQ286FJ\nUelrCiewR0rVfrtdcYvo6NnLS6ihr7ET4YsNAfXOY/MSahuJUTMHC9T9aZ0Vt4Tj\nUUxsfD8g18VomyOxNTzzVmTYwwKBgQD714ulab8ErIahKYjgNjJdg0JQd7r+hXDw\nTRVIjskUFlzuTIkYTpu74qMhGH7c/2pxoyhhoh3RrzBY98xKGrYupBm76fmRRo4Q\nkLqKYosIc/IJv0oraY8BJalYWLlbsO+Ku4J0lzPet1HPpspZG53Fl0V4nnWDDMXz\n79iwilTjHwKBgQDxbYCsVKHVKtoxhooRfId9xuHJHRTFgt+kA53nIlFS6m/oXC4l\nRMyjNabcjBk0WFc+FQqwRQ6S81Rg+ZLAyVzC7mSRU5zpgjc9uivv1bxs4k5X/wJl\nAneFCwRM/NW3IcScDBLpQsUtkcQg/puAsNiT29bdzE0V1bMztL9UOrWr2wKBgQCx\nuR3CYMq9mKb1iqMeXwDR/zRIJwZeYXsfCbbQWntKYrG4NWi2L5s1Ty4ByBCXEuRi\nR1rS854JgJEk59JSJWGVrpa+htJpFBpjVE9gI0SsdW5ENKs50adqjtJgF1TPgSC6\njbL1ZlLjhAkG+lRn59ZCP4t2IJUbI2N6zzLi+uwGzwKBgQC5sKs3OTFxjMKdslcZ\n9O8MGfFB3MPmDDG5TiWRSa/DRsWCd4ob1Lwhi/R28DEfzIPLfv0VwZYu3O1OBArR\nz2PJu1cNzPn4Gmm52r25GUQkOmCicA417MwXAP+S7BB+l1atZ1W/7VzfH3ZQv4fj\nedi25gfmeZlR3hDJ/+chLa5m3w==\n-----END PRIVATE KEY-----\n",
-  client_email: "firebase-adminsdk-fbsvc@gmemprestimo-69965.iam.gserviceaccount.com",
-  client_id: "100381538727015059185",
-  auth_uri: "https://accounts.google.com/o/oauth2/auth",
-  token_uri: "https://oauth2.googleapis.com/token",
-  auth_provider_x509_cert_url: "https://www.googleapis.com/oauth2/v1/certs",
-  client_x509_cert_url: "https://www.googleapis.com/robot/v1/metadata/x509/firebase-adminsdk-fbsvc%40gmemprestimo-69965.iam.gserviceaccount.com",
-  universe_domain: "googleapis.com"
-};
+let serviceAccount: any = null;
 
 try {
   if (existsSync(serviceAccountPath)) {
@@ -66,11 +55,11 @@ try {
     const rawEnvSa = process.env.FIREBASE_SERVICE_ACCOUNT_KEY || process.env.FIREBASE_SERVICE_ACCOUNT;
     serviceAccount = typeof rawEnvSa === 'string' ? JSON.parse(rawEnvSa) : rawEnvSa;
   } else {
-    serviceAccount = embeddedFallbackServiceAccount;
+    console.warn("Firebase service account not configured; using local JSON fallback store.");
   }
 } catch (e) {
-  console.error("Failed to load service account credentials, using fallback", e);
-  serviceAccount = embeddedFallbackServiceAccount;
+  console.error("Failed to parse Firebase service account credentials; using local JSON fallback store:", e);
+  serviceAccount = null;
 }
 
 let db: any;
@@ -199,16 +188,250 @@ const getDownloadURL = async (fileRef: any) => {
 };
 // -----------------------------------------
 
-const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || 'Gustavo@01';
-const ADMIN_TOKEN = process.env.ADMIN_TOKEN || 'secret-admin-token-123';
+const ENV_ADMIN_PASSWORD = (process.env.ADMIN_PASSWORD || "").trim();
+const ADMIN_TOKEN = (process.env.ADMIN_TOKEN || "").trim() || crypto.randomBytes(32).toString("hex");
+const SESSION_SIGNING_SECRET = (process.env.SESSION_SIGNING_SECRET || "").trim() || ADMIN_TOKEN;
+const CLIENT_TOKEN_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+
+interface StoredAdminCredential {
+  salt: string;
+  hash: string;
+  createdAt: string;
+}
+
+let cachedAdminCredential: StoredAdminCredential | null | undefined = undefined;
+let isClaimingAdminSetup = false;
+
+const safeEqualStrings = (a: string, b: string): boolean => {
+  const digestA = crypto.createHash("sha256").update(String(a || "")).digest();
+  const digestB = crypto.createHash("sha256").update(String(b || "")).digest();
+  return crypto.timingSafeEqual(digestA, digestB);
+};
+
+const hashPasswordScrypt = (password: string): StoredAdminCredential => {
+  const salt = crypto.randomBytes(16).toString("hex");
+  const hash = crypto.scryptSync(password, salt, 64).toString("hex");
+  return { salt, hash, createdAt: new Date().toISOString() };
+};
+
+const verifyPasswordScrypt = (
+  password: string,
+  stored: Partial<StoredAdminCredential> | null | undefined,
+): boolean => {
+  if (!stored?.salt || !stored?.hash) return false;
+  try {
+    const derived = crypto.scryptSync(password, stored.salt, 64);
+    const expected = Buffer.from(stored.hash, "hex");
+    if (derived.length !== expected.length) return false;
+    return crypto.timingSafeEqual(derived, expected);
+  } catch {
+    return false;
+  }
+};
+
+const loadStoredAdminCredential = async (): Promise<StoredAdminCredential | null> => {
+  if (!db) {
+    const cred = mockSettings?.adminCredential;
+    return cred?.salt && cred?.hash ? cred : null;
+  }
+  if (cachedAdminCredential !== undefined) {
+    return cachedAdminCredential;
+  }
+  try {
+    const docSnap = await getDoc(doc(db, "admin_settings", "1"));
+    const cred = docSnap.exists() ? docSnap.data()?.adminCredential : null;
+    cachedAdminCredential = cred?.salt && cred?.hash ? cred : null;
+    return cachedAdminCredential;
+  } catch {
+    return cachedAdminCredential ?? null;
+  }
+};
+
+const saveStoredAdminCredential = async (cred: StoredAdminCredential) => {
+  if (!db) {
+    mockSettings = { ...(mockSettings || {}), adminCredential: cred };
+    syncData();
+    cachedAdminCredential = cred;
+    return;
+  }
+  await setDoc(doc(db, "admin_settings", "1"), { adminCredential: cred }, { merge: true });
+  cachedAdminCredential = cred;
+  invalidateSettingsCache();
+};
+
+const createClientSessionToken = (clientId: string, cpfDigits: string): string => {
+  const payload = Buffer.from(
+    JSON.stringify({
+      role: "client",
+      clientId: String(clientId),
+      cpf: String(cpfDigits),
+      exp: Date.now() + CLIENT_TOKEN_TTL_MS,
+    }),
+    "utf8",
+  ).toString("base64url");
+  const sig = crypto
+    .createHmac("sha256", SESSION_SIGNING_SECRET)
+    .update(payload)
+    .digest("base64url");
+  return `${payload}.${sig}`;
+};
+
+const verifyClientSessionToken = (token: string): { clientId: string; cpf: string } | null => {
+  if (!token || typeof token !== "string") return null;
+  const parts = token.split(".");
+  if (parts.length !== 2) return null;
+  const [payloadB64, sigB64] = parts;
+  if (!payloadB64 || !sigB64) return null;
+  const expectedSig = crypto
+    .createHmac("sha256", SESSION_SIGNING_SECRET)
+    .update(payloadB64)
+    .digest("base64url");
+  if (!safeEqualStrings(sigB64, expectedSig)) return null;
+  try {
+    const parsed = JSON.parse(Buffer.from(payloadB64, "base64url").toString("utf8"));
+    if (
+      parsed?.role !== "client" ||
+      typeof parsed?.clientId !== "string" ||
+      !parsed.clientId ||
+      typeof parsed?.cpf !== "string" ||
+      typeof parsed?.exp !== "number" ||
+      parsed.exp <= Date.now()
+    ) {
+      return null;
+    }
+    return { clientId: parsed.clientId, cpf: parsed.cpf };
+  } catch {
+    return null;
+  }
+};
+
+const extractBearerToken = (req: any): string => {
+  const authHeader = req.headers?.authorization || req.headers?.Authorization;
+  if (typeof authHeader !== "string") return "";
+  const match = authHeader.match(/^Bearer\s+(.+)$/i);
+  return match ? match[1].trim() : "";
+};
+
+const isAdminRequest = (req: any): boolean => {
+  const token = extractBearerToken(req);
+  if (!token) return false;
+  return safeEqualStrings(token, ADMIN_TOKEN);
+};
+
+const isAuthorizedClientRequest = (
+  req: any,
+  expectedClientId?: string,
+): { clientId: string; cpf: string } | null => {
+  const token = extractBearerToken(req);
+  const session = verifyClientSessionToken(token);
+  if (!session) return null;
+  if (expectedClientId && session.clientId !== expectedClientId) return null;
+  return session;
+};
 
 const requireAdmin = (req: any, res: any, next: any) => {
-  const authHeader = req.headers.authorization || req.headers.Authorization;
-  if (authHeader === `Bearer ${ADMIN_TOKEN}` || authHeader === `Bearer ${ADMIN_PASSWORD}`) {
+  if (isAdminRequest(req)) {
     next();
   } else {
     res.status(403).json({ error: 'Acesso negado' });
   }
+};
+
+const escapeHtml = (value: unknown): string => {
+  return String(value ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+};
+
+const isPrivateOrLocalIPv4 = (ip: string): boolean => {
+  const parts = ip.split(".").map((p) => Number(p));
+  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
+    return true;
+  }
+  const [a, b] = parts;
+  if (a === 0) return true; // 0.0.0.0/8
+  if (a === 10) return true; // 10.0.0.0/8
+  if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10
+  if (a === 127) return true; // 127.0.0.0/8 loopback
+  if (a === 169 && b === 254) return true; // 169.254.0.0/16 link-local / metadata
+  if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12
+  if (a === 192 && b === 0 && parts[2] === 0) return true; // 192.0.0.0/24
+  if (a === 192 && b === 168) return true; // 192.168.0.0/16
+  if (a >= 224) return true; // multicast / reserved
+  return false;
+};
+
+const isDisallowedIpAddress = (ipRaw: string): boolean => {
+  const ip = String(ipRaw || "").trim().toLowerCase();
+  if (!ip) return true;
+  if (net.isIPv4(ip)) {
+    return isPrivateOrLocalIPv4(ip);
+  }
+  if (net.isIPv6(ip)) {
+    const cleanIp = ip.split("%")[0];
+    if (cleanIp === "::" || cleanIp === "::1") return true;
+    if (cleanIp.startsWith("::ffff:")) {
+      const mappedV4 = cleanIp.slice(7);
+      if (net.isIPv4(mappedV4)) return isPrivateOrLocalIPv4(mappedV4);
+    }
+    if (/^(fc|fd)[0-9a-f]{2}:/i.test(cleanIp)) return true; // ULA fc00::/7
+    if (/^fe[89ab][0-9a-f]:/i.test(cleanIp)) return true; // Link-local fe80::/10
+    if (/^ff[0-9a-f]{2}:/i.test(cleanIp)) return true; // Multicast ff00::/8
+    return false;
+  }
+  return true;
+};
+
+const validateExternalWebhookUrl = async (
+  rawUrl: string,
+): Promise<{ ok: boolean; parsedUrl?: URL; error?: string }> => {
+  if (!rawUrl || typeof rawUrl !== "string") {
+    return { ok: false, error: "URL do Webhook/API inválida ou não configurada." };
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl.trim());
+  } catch {
+    return { ok: false, error: "Formato de URL inválido para o Webhook." };
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return { ok: false, error: "O Webhook deve utilizar protocolo HTTP ou HTTPS." };
+  }
+  if (parsed.username || parsed.password) {
+    return { ok: false, error: "A URL do Webhook não pode conter credenciais embutidas." };
+  }
+  const hostname = parsed.hostname.replace(/^\[|\]$/g, "").toLowerCase();
+  if (
+    !hostname ||
+    hostname === "localhost" ||
+    hostname.endsWith(".localhost") ||
+    hostname.endsWith(".local") ||
+    hostname.endsWith(".internal") ||
+    hostname === "metadata.google.internal"
+  ) {
+    return { ok: false, error: "Endereços locais ou internos não são permitidos como Webhook." };
+  }
+  if (net.isIP(hostname)) {
+    if (isDisallowedIpAddress(hostname)) {
+      return { ok: false, error: "Endereços IP privados, locais ou reservados não são permitidos." };
+    }
+    return { ok: true, parsedUrl: parsed };
+  }
+  try {
+    const records = await dns.lookup(hostname, { all: true });
+    if (!records || records.length === 0) {
+      return { ok: false, error: "Não foi possível resolver o domínio do Webhook." };
+    }
+    if (records.some((r) => isDisallowedIpAddress(r.address))) {
+      return { ok: false, error: "O domínio do Webhook resolve para um endereço interno não permitido." };
+    }
+  } catch {
+    return { ok: false, error: "Domínio do Webhook inacessível ou inválido." };
+  }
+  return { ok: true, parsedUrl: parsed };
 };
 
 
@@ -367,17 +590,60 @@ app.delete("/api/produtos/:id", requireAdmin, async (req, res) => {
     res.status(500).json({ error: "Falha ao excluir produto" });
   }
 });
- // Server-Sent Events for Real-time Updates
-const sseClients = new Set<express.Response>();
+// Server-Sent Events for Real-time Updates (scoped by role)
+type SseClientEntry = {
+  res: express.Response;
+  role: "admin" | "client" | "public";
+  clientId?: string;
+};
+const sseClients = new Set<SseClientEntry>();
+const sseTickets = new Map<string, { role: "admin" | "client"; clientId?: string; expiresAt: number }>();
+
+app.get("/api/sse-ticket", (req, res) => {
+  const now = Date.now();
+  for (const [k, v] of sseTickets.entries()) {
+    if (v.expiresAt <= now) sseTickets.delete(k);
+  }
+  if (isAdminRequest(req)) {
+    const ticket = crypto.randomBytes(24).toString("hex");
+    sseTickets.set(ticket, { role: "admin", expiresAt: now + 60 * 1000 });
+    return res.json({ ticket });
+  }
+  const clientSession = isAuthorizedClientRequest(req);
+  if (clientSession) {
+    const ticket = crypto.randomBytes(24).toString("hex");
+    sseTickets.set(ticket, {
+      role: "client",
+      clientId: clientSession.clientId,
+      expiresAt: now + 60 * 1000,
+    });
+    return res.json({ ticket });
+  }
+  return res.status(403).json({ error: "Acesso negado" });
+});
 
 app.get('/api/events', (req, res) => {
+  let role: "admin" | "client" | "public" = "public";
+  let clientId: string | undefined;
+
+  const ticketParam = typeof req.query.ticket === "string" ? req.query.ticket.trim() : "";
+  if (ticketParam && sseTickets.has(ticketParam)) {
+    const entry = sseTickets.get(ticketParam)!;
+    sseTickets.delete(ticketParam);
+    if (entry.expiresAt > Date.now()) {
+      role = entry.role;
+      clientId = entry.clientId;
+    }
+  }
+
   res.setHeader('Content-Type', 'text/event-stream');
   res.setHeader('Cache-Control', 'no-cache');
   res.setHeader('Connection', 'keep-alive');
   res.setHeader('X-Accel-Buffering', 'no'); // Prevent proxy buffering
   res.flushHeaders();
 
-  sseClients.add(res);
+  const sseEntry: SseClientEntry = { res, role, clientId };
+  sseClients.add(sseEntry);
 
   // Send a ping every 15 seconds to keep the connection alive
   const pingInterval = setInterval(() => {
@@ -386,24 +652,105 @@ app.get('/api/events', (req, res) => {
 
   req.on('close', () => {
     clearInterval(pingInterval);
-    sseClients.delete(res);
+    sseClients.delete(sseEntry);
   });
 });
 
 function broadcastUpdate(type: string, payload?: any) {
+  const adminOnlyEvents = new Set([
+    "NEW_CLIENT",
+    "NEW_LOAN_REQUEST",
+    "CLIENT_DATA_UPDATED",
+    "AUTO_SCHEDULE_RUN",
+    "AUTO_SCHEDULE_BULK_UPDATE",
+  ]);
   const message = `data: ${JSON.stringify({ type, payload })}\n\n`;
   for (const client of sseClients) {
-    client.write(message);
+    if (adminOnlyEvents.has(type)) {
+      if (client.role !== "admin") continue;
+    } else if (type === "CHAT_UPDATE" || type === "CHAT_READ") {
+      if (
+        client.role !== "admin" &&
+        !(client.role === "client" && client.clientId && client.clientId === payload?.clientId)
+      ) {
+        continue;
+      }
+    } else if (type === "UPDATE_CLIENTS") {
+      if (client.role !== "admin" && client.role !== "client") continue;
+    }
+    client.res.write(message);
   }
 }
 
-// Admin Login
-app.post("/api/admin/login", (req, res) => {
-  if (req.body.password === ADMIN_PASSWORD) {
-    res.json({ token: ADMIN_TOKEN });
-  } else {
-    res.status(401).json({ error: "Senha incorreta" });
+// Admin Auth Status & First-Run Setup
+app.get("/api/admin/auth-status", async (_req, res) => {
+  if (ENV_ADMIN_PASSWORD) {
+    return res.json({ needsSetup: false, configuredByEnv: true });
   }
+  const storedCred = await loadStoredAdminCredential();
+  res.json({
+    needsSetup: !(storedCred?.salt && storedCred?.hash),
+    configuredByEnv: false,
+  });
+});
+
+app.post("/api/admin/setup", async (req, res) => {
+  if (ENV_ADMIN_PASSWORD) {
+    return res.status(403).json({
+      error: "A senha do administrador já está configurada no ambiente.",
+    });
+  }
+  if (isClaimingAdminSetup) {
+    return res.status(409).json({ error: "Configuração em andamento. Tente novamente." });
+  }
+  isClaimingAdminSetup = true;
+  try {
+    const existingCred = await loadStoredAdminCredential();
+    if (existingCred?.salt && existingCred?.hash) {
+      return res.status(403).json({
+        error: "A senha do administrador já foi configurada.",
+      });
+    }
+    const password = typeof req.body?.password === "string" ? req.body.password : "";
+    if (password.trim().length < 6) {
+      return res.status(400).json({
+        error: "Defina uma senha com pelo menos 6 caracteres.",
+      });
+    }
+    const cred = hashPasswordScrypt(password);
+    await saveStoredAdminCredential(cred);
+    res.status(201).json({ token: ADMIN_TOKEN });
+  } catch (error) {
+    console.error("Error claiming initial admin password:", error);
+    res.status(500).json({ error: "Falha ao configurar a senha inicial do administrador." });
+  } finally {
+    isClaimingAdminSetup = false;
+  }
+});
+
+// Admin Login
+app.post("/api/admin/login", async (req, res) => {
+  const password = typeof req.body?.password === "string" ? req.body.password : "";
+  if (!password) {
+    return res.status(400).json({ error: "Informe a senha." });
+  }
+  if (ENV_ADMIN_PASSWORD) {
+    if (safeEqualStrings(password, ENV_ADMIN_PASSWORD)) {
+      return res.json({ token: ADMIN_TOKEN });
+    }
+    return res.status(401).json({ error: "Senha incorreta" });
+  }
+  const storedCred = await loadStoredAdminCredential();
+  if (!storedCred?.salt || !storedCred?.hash) {
+    return res.status(409).json({
+      error: "Configure a senha do administrador antes de entrar.",
+      needsSetup: true,
+    });
+  }
+  if (verifyPasswordScrypt(password, storedCred)) {
+    return res.json({ token: ADMIN_TOKEN });
+  }
+  return res.status(401).json({ error: "Senha incorreta" });
 });
 
 const isFirestoreQuotaError = (err: any): boolean => {
@@ -487,20 +834,29 @@ app.post("/api/clients/login", async (req, res) => {
       if (!found) {
         return res.status(404).json({ error: "CPF não encontrado em nossa base de dados." });
       }
-      return res.json(found);
+      return res.json({
+        ...found,
+        clientToken: createClientSessionToken(found.id, formattedCpf),
+      });
     }
 
     const now = Date.now();
     const cachedLogin = clientLoginCache.get(formattedCpf);
     if (cachedLogin && now - cachedLogin.ts < CLIENT_LOGIN_CACHE_TTL_MS) {
-      return res.json(cachedLogin.data);
+      return res.json({
+        ...cachedLogin.data,
+        clientToken: createClientSessionToken(cachedLogin.data.id, formattedCpf),
+      });
     }
 
     if (cachedRawClientsList && now - lastClientsFetchTime < CLIENTS_CACHE_TTL_MS) {
       const foundInRaw = findClientInArrayByCpf(cachedRawClientsList, formattedCpf);
       if (foundInRaw) {
         clientLoginCache.set(formattedCpf, { data: foundInRaw, ts: now });
-        return res.json(foundInRaw);
+        return res.json({
+          ...foundInRaw,
+          clientToken: createClientSessionToken(foundInRaw.id, formattedCpf),
+        });
       }
     }
 
@@ -519,7 +875,10 @@ app.post("/api/clients/login", async (req, res) => {
       const docSnap = querySnapshot.docs[0];
       const merged = mergeClientDocData(docSnap.id, docSnap.data());
       clientLoginCache.set(formattedCpf, { data: merged, ts: now });
-      return res.json(merged);
+      return res.json({
+        ...merged,
+        clientToken: createClientSessionToken(merged.id, formattedCpf),
+      });
     }
 
     // Fallback: check full client list in case cpf was stored with extra spaces or nested only in dados.cpf
@@ -527,7 +886,10 @@ app.post("/api/clients/login", async (req, res) => {
     const fallbackMatch = findClientInArrayByCpf(allClients, formattedCpf);
     if (fallbackMatch) {
       clientLoginCache.set(formattedCpf, { data: fallbackMatch, ts: now });
-      return res.json(fallbackMatch);
+      return res.json({
+        ...fallbackMatch,
+        clientToken: createClientSessionToken(fallbackMatch.id, formattedCpf),
+      });
     }
 
     return res.status(404).json({ error: "CPF não encontrado em nossa base de dados." });
@@ -536,11 +898,17 @@ app.post("/api/clients/login", async (req, res) => {
 
     const staleLogin = clientLoginCache.get(formattedCpf)?.data;
     if (staleLogin) {
-      return res.json(staleLogin);
+      return res.json({
+        ...staleLogin,
+        clientToken: createClientSessionToken(staleLogin.id, formattedCpf),
+      });
     }
     const staleRaw = findClientInArrayByCpf(lastKnownRawClientsList, formattedCpf);
     if (staleRaw) {
-      return res.json(staleRaw);
+      return res.json({
+        ...staleRaw,
+        clientToken: createClientSessionToken(staleRaw.id, formattedCpf),
+      });
     }
 
     if (isFirestoreQuotaError(error)) {
@@ -573,6 +941,7 @@ const buildDefaultSettings = () => ({
 const normalizeLoadedSettings = (raw: any) => {
   const defaultSettings = buildDefaultSettings();
   const data = { ...defaultSettings, ...(raw || {}) };
+  delete data.adminCredential;
   const legacyFrozenDefaults = [
     'Olá {cliente}, a GM-Empréstimo informa que {referencia} está com juros congelados para pagamento até {data} no valor de {valor}. Nossa chave Pix para quitação: 31972323040 (Silmara).',
     'Olá {cliente}, a GM-Empréstimo informa que {referencia} está com juros congelados para pagamento até {data} no valor de {valor}.\n\n{abatimentos}\n\nNossa chave Pix para quitação: 31972323040 (Silmara).',
@@ -610,6 +979,14 @@ const normalizeLoadedSettings = (raw: any) => {
   return data;
 };
 
+const pickPublicSettings = (data: any) => ({
+  taxaJuros: data?.taxaJuros ?? '40',
+  taxaAtrasoDia: data?.taxaAtrasoDia ?? '8',
+  tipoTaxa: data?.tipoTaxa ?? 'mensal',
+  diasLembreteAntecipado: data?.diasLembreteAntecipado ?? '3',
+  feriadosConfig: normalizeFeriadosConfig(data?.feriadosConfig),
+});
+
 const SETTINGS_CACHE_TTL_MS = 5 * 60 * 1000;
 let cachedServerSettings: any = null;
 let lastSettingsFetchTime = 0;
@@ -629,9 +1006,15 @@ const loadServerSettings = async (forceRefresh = false) => {
   try {
     const docRef = doc(db, "admin_settings", "1");
     const docSnap = await getDoc(docRef);
-    const normalized = !docSnap.exists()
+    const rawDoc = docSnap.exists() ? docSnap.data() : null;
+    if (rawDoc?.adminCredential?.salt && rawDoc?.adminCredential?.hash) {
+      cachedAdminCredential = rawDoc.adminCredential;
+    } else {
+      cachedAdminCredential = null;
+    }
+    const normalized = !rawDoc
       ? normalizeLoadedSettings(null)
-      : normalizeLoadedSettings(docSnap.data());
+      : normalizeLoadedSettings(rawDoc);
     cachedServerSettings = normalized;
     lastSettingsFetchTime = now;
     return normalized;
@@ -643,14 +1026,18 @@ const loadServerSettings = async (forceRefresh = false) => {
   }
 };
 
-// Get Admin Settings (Public, needed for simulation)
+// Get Settings (Public receives simulation/holiday parameters only; Admin receives full configuration)
 app.get("/api/settings", async (req, res) => {
   try {
     const data = await loadServerSettings();
-    res.json(data);
+    if (isAdminRequest(req)) {
+      return res.json(data);
+    }
+    return res.json(pickPublicSettings(data));
   } catch (error) {
     console.error("Error fetching settings (returning defaults):", error);
-    res.json(cachedServerSettings || buildDefaultSettings());
+    const fallback = cachedServerSettings || buildDefaultSettings();
+    return res.json(isAdminRequest(req) ? fallback : pickPublicSettings(fallback));
   }
 });
 
@@ -694,6 +1081,13 @@ app.put("/api/settings", requireAdmin, async (req, res) => {
               : currentSettings.autoScheduleConfig?.lastRunAt || "",
         })
       : currentSettings.autoScheduleConfig;
+
+    if (mergedAutoConfig.webhookUrl) {
+      const webhookValidation = await validateExternalWebhookUrl(mergedAutoConfig.webhookUrl);
+      if (!webhookValidation.ok) {
+        return res.status(400).json({ error: webhookValidation.error || "URL do Webhook inválida." });
+      }
+    }
 
     const mergedPushConfig = pushConfig
       ? normalizePushConfig({
@@ -798,7 +1192,10 @@ app.put("/api/settings", requireAdmin, async (req, res) => {
       JSON.stringify(currentSettings.customWhatsAppTemplates || []) !== JSON.stringify(mergedSettings.customWhatsAppTemplates || []);
 
     if (!db) {
-      mockSettings = mergedSettings;
+      mockSettings = {
+        ...mergedSettings,
+        ...(mockSettings?.adminCredential ? { adminCredential: mockSettings.adminCredential } : {}),
+      };
       syncData();
     } else {
       await setDoc(doc(db, "admin_settings", "1"), sanitizeForFirestore(payloadToSave), { merge: true });
@@ -884,7 +1281,7 @@ app.put("/api/settings", requireAdmin, async (req, res) => {
   }
 });
 
-app.get("/api/sysinfo", (req, res) => { res.json({ hasDb: !!db, firebaseConfig: !!process.env.FIREBASE_SERVICE_ACCOUNT_KEY || process.env.FIREBASE_SERVICE_ACCOUNT }); });
+app.get("/api/sysinfo", (_req, res) => { res.json({ hasDb: !!db }); });
 
 function sanitizeClientForList(c: any) {
   const shallow = { ...c };
@@ -953,11 +1350,21 @@ app.get("/api/clients", requireAdmin, async (req, res) => {
   }
 });
 
-// Get Single Client
+// Get Single Client (Admin or owning client session)
 app.get("/api/clients/:id", async (req, res) => {
   try {
+    const { id } = req.params;
+    if (!id || typeof id !== "string" || id.includes("/") || id.length > 128) {
+      return res.status(400).json({ error: "ID de cliente inválido" });
+    }
+    const isAdmin = isAdminRequest(req);
+    const clientSession = isAdmin ? null : isAuthorizedClientRequest(req, id);
+    if (!isAdmin && !clientSession) {
+      return res.status(403).json({ error: "Acesso negado" });
+    }
+
     if (!db) {
-      const client = mockClients.find((c) => c.id === req.params.id);
+      const client = mockClients.find((c) => c.id === id);
       if (client) {
         let merged = { ...client };
         if (merged.dados) {
@@ -965,12 +1372,15 @@ app.get("/api/clients/:id", async (req, res) => {
             merged = { ...merged, ...dados };
             delete merged.dados;
         }
+        if (!isAdmin && normalizeCpfDigits(merged.cpf) !== normalizeCpfDigits(clientSession!.cpf)) {
+          return res.status(403).json({ error: "Acesso negado" });
+        }
         return res.json(merged);
       }
       return res.status(404).json({ error: "Cliente não encontrado" });
     }
 
-    const docRef = doc(db, "clients", req.params.id);
+    const docRef = doc(db, "clients", id);
     const docSnap = await getDoc(docRef);
     if (!docSnap.exists()) {
       return res.status(404).json({ error: "Cliente não encontrado" });
@@ -979,6 +1389,10 @@ app.get("/api/clients/:id", async (req, res) => {
     const clientData = typeof data.dados === 'string' ? JSON.parse(data.dados) : (data.dados || {});
     let merged = { ...data, ...clientData, id: docSnap.id };
     delete merged.dados;
+
+    if (!isAdmin && normalizeCpfDigits(merged.cpf) !== normalizeCpfDigits(clientSession!.cpf)) {
+      return res.status(403).json({ error: "Acesso negado" });
+    }
     
     // Explicitly check for arquivos at root if missing from merged
     if (!merged.arquivos && data.arquivos) {
@@ -1003,7 +1417,8 @@ async function processClientFiles(client: any) {
       if (arquivo.url && arquivo.url.startsWith('data:')) {
         try {
           if (storage) {
-             const fileRef = ref(storage, `clients/${client.id}/${Date.now()}_${arquivo.name}`);
+             const safeFileName = String(arquivo.name || 'file').replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 120);
+             const fileRef = ref(storage, `clients/${client.id}/${Date.now()}_${safeFileName}`);
              await uploadString(fileRef, arquivo.url, 'data_url');
              const downloadURL = await getDownloadURL(fileRef);
              arquivo.url = downloadURL;
@@ -1017,42 +1432,82 @@ async function processClientFiles(client: any) {
   return client;
 }
 
-// Add New Client (Public, for registration)
+const sanitizePublicSubmittedSimulations = (clientObj: any) => {
+  const sanitizeSim = (sim: any) => {
+    if (!sim || typeof sim !== "object") return sim;
+    const copy = { ...sim, status: "pendente" };
+    delete copy.clientAccepted;
+    delete copy.observacoesAdmin;
+    if (Array.isArray(copy.parcelas)) {
+      copy.parcelas = copy.parcelas.map((p: any) => ({ ...p, paga: false, status: "pendente" }));
+    }
+    return copy;
+  };
+  if (Array.isArray(clientObj.simulacoes)) {
+    clientObj.simulacoes = clientObj.simulacoes.map(sanitizeSim);
+  }
+  if (clientObj.simulacao && typeof clientObj.simulacao === "object") {
+    clientObj.simulacao = sanitizeSim(clientObj.simulacao);
+  }
+};
+
+// Add New Client (Public, for registration; admin requests may pre-approve)
 app.post("/api/clients", async (req, res) => {
   try {
+    const isAdmin = isAdminRequest(req);
+    const client = { ...(req.body || {}) };
+    if (!client || typeof client.cpf !== "string" || !client.cpf.trim()) {
+      return res.status(400).json({ error: "CPF é obrigatório" });
+    }
+    const formattedCpf = normalizeCpfDigits(client.cpf);
+    if (formattedCpf.length !== 11) {
+      return res.status(400).json({ error: "CPF inválido" });
+    }
+    const safeId =
+      typeof client.id === "string" && /^[a-zA-Z0-9_-]{1,128}$/.test(client.id)
+        ? client.id
+        : crypto.randomUUID();
+    client.id = safeId;
+
+    if (!isAdmin) {
+      sanitizePublicSubmittedSimulations(client);
+    }
+
     if (!db) {
-      const client = { id: Date.now().toString(), ...req.body };
-      mockClients.push(client);
+      const duplicate = findClientInArrayByCpf(mockClients, formattedCpf);
+      if (duplicate) {
+        return res.status(400).json({ error: "CPF já cadastrado" });
+      }
+      const savedClient = { ...client, id: safeId, cpf: formattedCpf };
+      mockClients.push(savedClient);
       syncData();
       invalidateClientsCache();
       const valorSol =
-        client.simulacoes?.[0]?.valorSolicitado ||
-        client.simulacao?.valorSolicitado ||
-        client.valorSolicitado ||
+        savedClient.simulacoes?.[0]?.valorSolicitado ||
+        savedClient.simulacao?.valorSolicitado ||
+        savedClient.valorSolicitado ||
         null;
       broadcastUpdate('UPDATE_CLIENTS');
       broadcastUpdate('NEW_CLIENT', {
-        id: client.id,
-        nomeCompleto: client.nomeCompleto,
-        cpf: client.cpf,
-        telefone: client.telefone,
+        id: savedClient.id,
+        nomeCompleto: savedClient.nomeCompleto,
+        cpf: savedClient.cpf,
+        telefone: savedClient.telefone,
         valorSolicitado: valorSol,
-        dataCadastro: client.dataCadastro || new Date().toISOString(),
+        dataCadastro: savedClient.dataCadastro || new Date().toISOString(),
         timestamp: new Date().toISOString(),
       });
       void notifyNewClientPush({
-        id: client.id,
-        nomeCompleto: client.nomeCompleto,
-        cpf: client.cpf,
+        id: savedClient.id,
+        nomeCompleto: savedClient.nomeCompleto,
+        cpf: savedClient.cpf,
         valorSolicitado: valorSol,
       });
-      return res.json(client);
+      return res.status(201).json({
+        ...savedClient,
+        clientToken: createClientSessionToken(savedClient.id, formattedCpf),
+      });
     }
-    const client = req.body;
-    if (!client || !client.cpf) {
-      return res.status(400).json({ error: "CPF é obrigatório" });
-    }
-    const formattedCpf = client.cpf.replace(/[^\d]+/g, '');
     
     // Check if CPF already exists
     const q = query(collection(db, "clients"), where("cpf", "==", formattedCpf));
@@ -1077,8 +1532,8 @@ app.post("/api/clients", async (req, res) => {
     // Process files (upload to Firebase Storage)
     const processedClient = await processClientFiles(client);
     
-    await setDoc(doc(db, "clients", client.id), sanitizeForFirestore({
-      id: client.id,
+    await setDoc(doc(db, "clients", safeId), sanitizeForFirestore({
+      id: safeId,
       nomeCompleto: client.nomeCompleto,
       cpf: formattedCpf,
       dataCadastro: pgDate,
@@ -1093,7 +1548,7 @@ app.post("/api/clients", async (req, res) => {
       null;
     broadcastUpdate('UPDATE_CLIENTS');
     broadcastUpdate('NEW_CLIENT', {
-      id: client.id,
+      id: safeId,
       nomeCompleto: client.nomeCompleto,
       cpf: formattedCpf,
       telefone: client.telefone,
@@ -1102,52 +1557,126 @@ app.post("/api/clients", async (req, res) => {
       timestamp: new Date().toISOString(),
     });
     void notifyNewClientPush({
-      id: client.id,
+      id: safeId,
       nomeCompleto: client.nomeCompleto,
       cpf: formattedCpf,
       valorSolicitado: valorSol,
     });
-    res.status(201).json({ success: true });
+    res.status(201).json({
+      success: true,
+      id: safeId,
+      clientToken: createClientSessionToken(safeId, formattedCpf),
+    });
   } catch (error: any) {
     console.error("Error saving client:", error);
     res.status(500).json({ error: "Falha ao salvar cliente", details: error.message || error });
   }
 });
 
-// Update Client (Public for now, but requires CPF validation to prevent unauthorized updates)
+const enforceNonAdminClientUpdateBoundaries = (prevClientData: any, nextClientData: any) => {
+  const prevSims: any[] = Array.isArray(prevClientData?.simulacoes)
+    ? prevClientData.simulacoes
+    : prevClientData?.simulacao
+      ? [prevClientData.simulacao]
+      : [];
+  const nextSims: any[] = Array.isArray(nextClientData?.simulacoes) ? nextClientData.simulacoes : [];
+
+  const prevBySignature = new Map<string, any>();
+  for (const s of prevSims) {
+    const key = `${String(s?.dataCriacao || "")}::${String(s?.valorSolicitado || "")}`;
+    prevBySignature.set(key, s);
+  }
+
+  for (const sim of nextSims) {
+    const key = `${String(sim?.dataCriacao || "")}::${String(sim?.valorSolicitado || "")}`;
+    const prevMatch = prevBySignature.get(key);
+    // Clients cannot self-approve a simulation or mark unpaid installments as paid
+    if (!prevMatch) {
+      if (sim?.status === "aprovado") {
+        sim.status = "pendente";
+        delete sim.clientAccepted;
+      }
+      if (Array.isArray(sim?.parcelas)) {
+        sim.parcelas = sim.parcelas.map((p: any) => ({ ...p, paga: false, status: "pendente" }));
+      }
+    } else {
+      if (prevMatch.status !== "aprovado" && sim.status === "aprovado") {
+        sim.status = prevMatch.status || "pendente";
+      }
+      if (Array.isArray(sim?.parcelas) && Array.isArray(prevMatch?.parcelas)) {
+        sim.parcelas = sim.parcelas.map((p: any, idx: number) => {
+          const prevP = prevMatch.parcelas[idx];
+          if (!prevP?.paga && p?.paga) {
+            return { ...p, paga: false, status: prevP?.status || "pendente" };
+          }
+          return p;
+        });
+      }
+    }
+  }
+};
+
+// Update Client (Admin or authenticated owning client session)
 app.put("/api/clients/:id", async (req, res) => {
   try {
-    if (!db) {
-      const idx = mockClients.findIndex(c => c.id === req.params.id);
-      if (idx !== -1) {
-         mockClients[idx] = { ...mockClients[idx], ...req.body };
-         syncData();
-         invalidateClientsCache();
-         return res.json({ success: true });
-      }
-      return res.status(404).json({ error: "Cliente não encontrado" });
-    }
     const { id } = req.params;
-    let client = req.body;
-    
-    if (client.cpf) {
-      client.cpf = client.cpf.replace(/[^\d]+/g, '');
+    if (!id || typeof id !== "string" || id.includes("/") || id.length > 128) {
+      return res.status(400).json({ error: "ID de cliente inválido" });
+    }
+    const isAdmin = isAdminRequest(req);
+    const clientSession = isAdmin ? null : isAuthorizedClientRequest(req, id);
+    if (!isAdmin && !clientSession) {
+      return res.status(403).json({ error: "Não autorizado" });
     }
 
-    const authHeader = req.headers.authorization;
-    const isAdmin = authHeader === `Bearer ${ADMIN_TOKEN}`;
-    
-    if (!isAdmin) {
-      const docRef = doc(db, "clients", id);
-      const docSnap = await getDoc(docRef);
-      if (!docSnap.exists() || docSnap.data().cpf !== client.cpf) {
-        return res.status(403).json({ error: "Não autorizado" });
+    if (!db) {
+      const idx = mockClients.findIndex(c => c.id === id);
+      if (idx === -1) {
+        return res.status(404).json({ error: "Cliente não encontrado" });
       }
+      const existing = mergeClientDocData(id, mockClients[idx]);
+      let nextBody = { ...(req.body || {}) };
+      if (!isAdmin) {
+        if (normalizeCpfDigits(existing.cpf) !== normalizeCpfDigits(clientSession!.cpf)) {
+          return res.status(403).json({ error: "Não autorizado" });
+        }
+        nextBody.cpf = existing.cpf;
+        enforceNonAdminClientUpdateBoundaries(existing, nextBody);
+      }
+      mockClients[idx] = { ...mockClients[idx], ...nextBody, id };
+      syncData();
+      invalidateClientsCache();
+      broadcastUpdate('UPDATE_CLIENTS');
+      if (!isAdmin) {
+        broadcastUpdate('CLIENT_DATA_UPDATED', {
+          id,
+          nomeCompleto: nextBody.nomeCompleto || existing.nomeCompleto || "Cliente",
+          cpf: existing.cpf || "",
+          dataAtualizacaoDados: nextBody.dataAtualizacaoDados || new Date().toISOString(),
+          timestamp: new Date().toISOString(),
+        });
+      }
+      return res.json({ success: true });
     }
 
-    // Explicitly merge existing arquivos if they were sent, or keep them if they were deleted by accident in the client
+    let client = { ...(req.body || {}) };
+    if (client.cpf) {
+      client.cpf = normalizeCpfDigits(client.cpf);
+    }
+
     const docRef = doc(db, "clients", id);
     const docSnap = await getDoc(docRef);
+    if (!isAdmin) {
+      if (!docSnap.exists()) {
+        return res.status(404).json({ error: "Cliente não encontrado" });
+      }
+      const existingMerged = mergeClientDocData(docSnap.id, docSnap.data());
+      if (normalizeCpfDigits(existingMerged.cpf) !== normalizeCpfDigits(clientSession!.cpf)) {
+        return res.status(403).json({ error: "Não autorizado" });
+      }
+      client.cpf = normalizeCpfDigits(existingMerged.cpf);
+      enforceNonAdminClientUpdateBoundaries(existingMerged, client);
+    }
     let existingArquivos = [];
     if (docSnap.exists()) {
         const d = docSnap.data();
@@ -1415,13 +1944,21 @@ app.post("/api/admin/restore-deleted-simulations", requireAdmin, async (req, res
   }
 });
 
-// Get Chat Messages
+// Get Chat Messages (Admin or owning client session)
 app.get("/api/chat/:clientId", async (req, res) => {
   try {
+    const { clientId } = req.params;
+    if (!clientId || typeof clientId !== "string" || clientId.includes("/") || clientId.length > 128) {
+      return res.status(400).json({ error: "ID de cliente inválido" });
+    }
+    const isAdmin = isAdminRequest(req);
+    const clientSession = isAdmin ? null : isAuthorizedClientRequest(req, clientId);
+    if (!isAdmin && !clientSession) {
+      return res.status(403).json({ error: "Acesso negado" });
+    }
     if (!db) {
       return res.json([]);
     }
-    const { clientId } = req.params;
     const q = query(collection(db, "chats", clientId, "messages"), orderBy("timestamp", "asc"));
     const querySnapshot = await getDocs(q);
     const messages = querySnapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
@@ -1432,17 +1969,31 @@ app.get("/api/chat/:clientId", async (req, res) => {
   }
 });
 
-// Send Chat Message
+// Send Chat Message (Admin or owning client session; sender enforced server-side)
 app.post("/api/chat/:clientId", async (req, res) => {
   try {
-    if (!db) {
-      return res.json({ success: true });
-    }
     const { clientId } = req.params;
-    const { text, sender, clientName } = req.body; // sender: 'admin' | 'client'
+    if (!clientId || typeof clientId !== "string" || clientId.includes("/") || clientId.length > 128) {
+      return res.status(400).json({ error: "ID de cliente inválido" });
+    }
+    const isAdmin = isAdminRequest(req);
+    const clientSession = isAdmin ? null : isAuthorizedClientRequest(req, clientId);
+    if (!isAdmin && !clientSession) {
+      return res.status(403).json({ error: "Acesso negado" });
+    }
+    const rawText = typeof req.body?.text === "string" ? req.body.text.trim() : "";
+    if (!rawText || rawText.length > 5000) {
+      return res.status(400).json({ error: "Mensagem inválida ou muito longa." });
+    }
+    const effectiveSender = isAdmin ? "admin" : "client";
+    const clientName = typeof req.body?.clientName === "string" ? req.body.clientName.slice(0, 120) : "";
+
+    if (!db) {
+      return res.json({ success: true, sender: effectiveSender });
+    }
     const message = {
-      text,
-      sender,
+      text: rawText,
+      sender: effectiveSender,
       timestamp: new Date().toISOString(),
       read: false
     };
@@ -1452,14 +2003,13 @@ app.post("/api/chat/:clientId", async (req, res) => {
     
     // Also update a summary document for the admin to see unread counts
     const chatDocRef = doc(db, "chats", clientId);
-    const chatDoc = await getDoc(chatDocRef);
     
     const updateData: any = {
-      lastMessage: text,
+      lastMessage: rawText,
       lastMessageTimestamp: message.timestamp,
-      lastSender: sender,
-      unreadAdmin: sender === 'client' ? increment(1) : 0,
-      unreadClient: sender === 'admin' ? increment(1) : 0,
+      lastSender: effectiveSender,
+      unreadAdmin: effectiveSender === 'client' ? increment(1) : 0,
+      unreadClient: effectiveSender === 'admin' ? increment(1) : 0,
     };
     
     if (clientName) {
@@ -1469,7 +2019,7 @@ app.post("/api/chat/:clientId", async (req, res) => {
     await setDoc(chatDocRef, updateData, { merge: true });
     invalidateChatsCache();
 
-    broadcastUpdate('CHAT_UPDATE', { clientId, newMessage: true, sender });
+    broadcastUpdate('CHAT_UPDATE', { clientId, newMessage: true, sender: effectiveSender });
     res.json({ id: docRef.id, ...message });
   } catch (error) {
     console.error("Error sending message:", error);
@@ -1477,22 +2027,31 @@ app.post("/api/chat/:clientId", async (req, res) => {
   }
 });
 
-// Mark messages as read
+// Mark messages as read (Admin or owning client session; reader enforced server-side)
 app.put("/api/chat/:clientId/read", async (req, res) => {
   try {
+    const { clientId } = req.params;
+    if (!clientId || typeof clientId !== "string" || clientId.includes("/") || clientId.length > 128) {
+      return res.status(400).json({ error: "ID de cliente inválido" });
+    }
+    const isAdmin = isAdminRequest(req);
+    const clientSession = isAdmin ? null : isAuthorizedClientRequest(req, clientId);
+    if (!isAdmin && !clientSession) {
+      return res.status(403).json({ error: "Acesso negado" });
+    }
+    const effectiveReader = isAdmin ? "admin" : "client";
+
     if (!db) {
       return res.json({ success: true });
     }
-    const { clientId } = req.params;
-    const { reader } = req.body; // 'admin' | 'client'
     
     // Reset unread count
-    const updateData = reader === 'admin' ? { unreadAdmin: 0 } : { unreadClient: 0 };
+    const updateData = effectiveReader === 'admin' ? { unreadAdmin: 0 } : { unreadClient: 0 };
     await setDoc(doc(db, "chats", clientId), updateData, { merge: true });
     
     // Update individual messages
     const messagesRef = collection(db, "chats", clientId, "messages");
-    const q = query(messagesRef, where("sender", "==", reader === 'admin' ? 'client' : 'admin'), where("read", "==", false));
+    const q = query(messagesRef, where("sender", "==", effectiveReader === 'admin' ? 'client' : 'admin'), where("read", "==", false));
     const querySnapshot = await getDocs(q);
     
     if (!querySnapshot.empty) {
@@ -1504,7 +2063,7 @@ app.put("/api/chat/:clientId/read", async (req, res) => {
     }
     invalidateChatsCache();
     
-    broadcastUpdate('CHAT_READ', { clientId, reader });
+    broadcastUpdate('CHAT_READ', { clientId, reader: effectiveReader });
     res.json({ success: true });
   } catch (error) {
     console.error("Error marking as read:", error);
@@ -1688,13 +2247,13 @@ function generateHtmlReport(dbData: any): string {
       <div class="client-card">
         <table>
           <tr class="client-header">
-            <td colspan="4">👤 Cliente: ${client.nomeCompleto || 'Sem Nome'} (CPF: ${client.cpf || '-'})</td>
+            <td colspan="4">👤 Cliente: ${escapeHtml(client.nomeCompleto || 'Sem Nome')} (CPF: ${escapeHtml(client.cpf || '-')})</td>
           </tr>
           <tr>
-            <td><strong>Celular:</strong> ${client.celular || '-'}</td>
-            <td><strong>Cidade/UF:</strong> ${client.cidade || '-'} - ${client.estado || '-'}</td>
-            <td><strong>Banco:</strong> ${client.banco || '-'}</td>
-            <td><strong>Chave PIX:</strong> ${client.chavePix || '-'}</td>
+            <td><strong>Celular:</strong> ${escapeHtml(client.celular || '-')}</td>
+            <td><strong>Cidade/UF:</strong> ${escapeHtml(client.cidade || '-')} - ${escapeHtml(client.estado || '-')}</td>
+            <td><strong>Banco:</strong> ${escapeHtml(client.banco || '-')}</td>
+            <td><strong>Chave PIX:</strong> ${escapeHtml(client.chavePix || '-')}</td>
           </tr>
         </table>
       `;
@@ -1712,12 +2271,13 @@ function generateHtmlReport(dbData: any): string {
             </tr>
         `;
         client.emprestimos.forEach((emp: any) => {
+          const dataFmt = emp.dataEmprestimo ? new Date(emp.dataEmprestimo).toLocaleDateString('pt-BR') : '-';
           html += `
             <tr>
-              <td>${emp.dataEmprestimo ? new Date(emp.dataEmprestimo).toLocaleDateString('pt-BR') : '-'}</td>
+              <td>${escapeHtml(dataFmt)}</td>
               <td>R$ ${Number(emp.valorSolicitado || 0).toFixed(2)}</td>
-              <td>${emp.parcelas ? emp.parcelas.length : 0} parcelas</td>
-              <td>${emp.status || '-'}</td>
+              <td>${emp.parcelas ? Number(emp.parcelas.length) : 0} parcelas</td>
+              <td>${escapeHtml(emp.status || '-')}</td>
             </tr>
           `;
         });
@@ -1944,8 +2504,9 @@ const sendNotificationViaWebhook = async (
   webhookUrl: string,
   webhookToken: string,
 ): Promise<{ ok: boolean; error?: string }> => {
-  if (!webhookUrl || !/^https?:\/\//i.test(webhookUrl)) {
-    return { ok: false, error: "URL do Webhook/API inválida ou não configurada." };
+  const webhookValidation = await validateExternalWebhookUrl(webhookUrl);
+  if (!webhookValidation.ok || !webhookValidation.parsedUrl) {
+    return { ok: false, error: webhookValidation.error || "URL do Webhook/API inválida ou não configurada." };
   }
   if (!item.phoneDigits || item.phoneDigits.length < 10) {
     return { ok: false, error: "Telefone do destinatário inválido ou ausente." };
@@ -1961,9 +2522,10 @@ const sendNotificationViaWebhook = async (
     }
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 15000);
-    const resp = await fetch(webhookUrl, {
+    const resp = await fetch(webhookValidation.parsedUrl.toString(), {
       method: "POST",
       headers,
+      redirect: "error",
       signal: controller.signal,
       body: JSON.stringify({
         id: item.id,
