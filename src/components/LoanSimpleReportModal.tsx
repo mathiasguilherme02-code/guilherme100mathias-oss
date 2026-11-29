@@ -150,7 +150,7 @@ export const LoanSimpleReportModal: React.FC<LoanSimpleReportModalProps> = ({
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="bg-white rounded-2xl shadow-2xl border border-slate-200 w-full max-w-3xl max-h-[92vh] flex flex-col overflow-hidden print:max-w-none print:max-h-none print:shadow-none print:border-0 print:rounded-none print:overflow-visible">
+      <div className="simple-report-sheet bg-white rounded-2xl shadow-2xl border border-slate-200 w-full max-w-3xl max-h-[92vh] flex flex-col overflow-hidden print:max-w-none print:max-h-none print:shadow-none print:border-0 print:rounded-none print:overflow-visible">
         {/* Barra de Ações (oculta na impressão) */}
         <div className="bg-slate-900 text-white px-5 py-3.5 flex flex-wrap items-center justify-between gap-3 shrink-0 print:hidden">
           <div className="flex items-center gap-2.5 min-w-0">
@@ -245,10 +245,10 @@ export const LoanSimpleReportModal: React.FC<LoanSimpleReportModalProps> = ({
         {/* Documento Simplificado (Visível na tela e na impressão) */}
         <div
           data-testid="simple-report-document"
-          className="p-5 sm:p-8 overflow-y-auto space-y-6 text-slate-800 print:p-0 print:overflow-visible"
+          className="p-5 sm:p-8 overflow-y-auto space-y-6 text-slate-800 print:p-0 print:space-y-4 print:overflow-visible print:text-slate-900"
         >
           {/* Cabeçalho do Relatório */}
-          <div className="border-b border-slate-200 pb-4">
+          <div className="border-b border-slate-200 pb-4 print:border-slate-300 print:pb-3">
             <div className="flex flex-wrap items-start justify-between gap-4">
               <div>
                 <p className="text-xs font-semibold text-amber-600 tracking-wide">
@@ -275,25 +275,25 @@ export const LoanSimpleReportModal: React.FC<LoanSimpleReportModalProps> = ({
           </div>
 
           {/* Resumo Consolidado */}
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-            <div className="border border-emerald-200 rounded-xl p-3.5 bg-emerald-50/60">
-              <p className="text-xs text-emerald-700">Total Já Pago</p>
+          <div className="grid grid-cols-1 sm:grid-cols-3 print:grid-cols-3 gap-3 print:gap-2.5">
+            <div className="simple-report-summary-card border border-emerald-200 rounded-xl p-3.5 bg-emerald-50/60 print:rounded-lg print:p-2.5 print:bg-white print:border-slate-300">
+              <p className="text-xs text-emerald-700 print:text-slate-600">Total Já Pago</p>
               <p
                 data-testid="simple-report-total-pago"
-                className="text-base sm:text-lg font-bold text-emerald-700 mt-1 tabular-nums"
+                className="text-base sm:text-lg font-bold text-emerald-700 mt-1 tabular-nums print:text-base print:text-slate-900"
               >
                 {formatCurrency(report.totalPago)}
               </p>
             </div>
             <div
-              className={`border rounded-xl p-3.5 ${
+              className={`simple-report-summary-card border rounded-xl p-3.5 print:rounded-lg print:p-2.5 print:bg-white print:border-slate-300 ${
                 report.totalAPagar > 0
                   ? "border-amber-200 bg-amber-50/60"
                   : "border-emerald-200 bg-emerald-50/60"
               }`}
             >
               <p
-                className={`text-xs ${
+                className={`text-xs print:text-slate-600 ${
                   report.totalAPagar > 0
                     ? "text-amber-800"
                     : "text-emerald-700"
@@ -303,7 +303,7 @@ export const LoanSimpleReportModal: React.FC<LoanSimpleReportModalProps> = ({
               </p>
               <p
                 data-testid="simple-report-total-a-pagar"
-                className={`text-base sm:text-lg font-bold mt-1 tabular-nums ${
+                className={`text-base sm:text-lg font-bold mt-1 tabular-nums print:text-base print:text-slate-900 ${
                   report.totalAPagar > 0
                     ? "text-amber-800"
                     : "text-emerald-700"
@@ -312,7 +312,7 @@ export const LoanSimpleReportModal: React.FC<LoanSimpleReportModalProps> = ({
                 {formatCurrency(report.totalAPagar)}
               </p>
             </div>
-            <div className="border border-slate-200 rounded-xl p-3.5 bg-slate-50/70">
+            <div className="simple-report-summary-card border border-slate-200 rounded-xl p-3.5 bg-slate-50/70 print:rounded-lg print:p-2.5 print:bg-white print:border-slate-300">
               <p className="text-xs text-slate-500">Progresso</p>
               <p className="text-base sm:text-lg font-bold text-slate-900 mt-1 tabular-nums">
                 {report.paidParcelasCount} de {report.totalParcelas}
@@ -341,16 +341,16 @@ export const LoanSimpleReportModal: React.FC<LoanSimpleReportModalProps> = ({
               </span>
             </div>
 
-            <div className="border border-slate-200 rounded-xl overflow-hidden">
-              <table className="w-full text-left border-collapse text-sm">
+            <div className="border border-slate-200 rounded-xl overflow-hidden print:rounded-none print:border-slate-300">
+              <table className="w-full text-left border-collapse text-sm print:text-xs">
                 <thead>
-                  <tr className="bg-emerald-900 text-white text-xs">
-                    <th className="py-2.5 px-3.5 font-semibold">Data Paga</th>
-                    <th className="py-2.5 px-3.5 font-semibold">Referência</th>
-                    <th className="py-2.5 px-3.5 font-semibold hidden sm:table-cell">
+                  <tr className="bg-emerald-900 text-white text-xs print:bg-slate-100 print:text-slate-900 print:border-b print:border-slate-400">
+                    <th className="py-2.5 px-3.5 font-semibold print:py-1.5 print:px-2.5">Data Paga</th>
+                    <th className="py-2.5 px-3.5 font-semibold print:py-1.5 print:px-2.5">Referência</th>
+                    <th className="py-2.5 px-3.5 font-semibold hidden sm:table-cell print:table-cell print:py-1.5 print:px-2.5">
                       Venc. Original
                     </th>
-                    <th className="py-2.5 px-3.5 font-semibold text-right">
+                    <th className="py-2.5 px-3.5 font-semibold text-right print:py-1.5 print:px-2.5">
                       Valor Pago
                     </th>
                   </tr>
@@ -360,21 +360,21 @@ export const LoanSimpleReportModal: React.FC<LoanSimpleReportModalProps> = ({
                     report.paidEntries.map((entry) => (
                       <tr
                         key={entry.id}
-                        className="border-b border-slate-100 last:border-b-0 odd:bg-white even:bg-slate-50/70"
+                        className="border-b border-slate-100 last:border-b-0 odd:bg-white even:bg-slate-50/70 print:border-slate-200 print:even:bg-white"
                       >
-                        <td className="py-2.5 px-3.5 font-semibold text-slate-800 tabular-nums whitespace-nowrap">
+                        <td className="py-2.5 px-3.5 font-semibold text-slate-800 tabular-nums whitespace-nowrap print:py-1.5 print:px-2.5 print:text-slate-900">
                           {entry.dataPagamentoLabel}
                         </td>
-                        <td className="py-2.5 px-3.5 text-slate-700">
+                        <td className="py-2.5 px-3.5 text-slate-700 print:py-1.5 print:px-2.5 print:text-slate-800">
                           {entry.referencia}
-                          <span className="block sm:hidden text-[11px] text-slate-400 tabular-nums">
+                          <span className="block sm:hidden print:hidden text-[11px] text-slate-400 tabular-nums">
                             Venc.: {entry.dataVencimentoLabel}
                           </span>
                         </td>
-                        <td className="py-2.5 px-3.5 text-slate-500 tabular-nums hidden sm:table-cell whitespace-nowrap">
+                        <td className="py-2.5 px-3.5 text-slate-500 tabular-nums hidden sm:table-cell print:table-cell whitespace-nowrap print:py-1.5 print:px-2.5 print:text-slate-700">
                           {entry.dataVencimentoLabel}
                         </td>
-                        <td className="py-2.5 px-3.5 text-right font-semibold text-emerald-700 tabular-nums whitespace-nowrap">
+                        <td className="py-2.5 px-3.5 text-right font-semibold text-emerald-700 tabular-nums whitespace-nowrap print:py-1.5 print:px-2.5 print:text-slate-900">
                           {formatCurrency(entry.valor)}
                         </td>
                       </tr>
@@ -383,7 +383,7 @@ export const LoanSimpleReportModal: React.FC<LoanSimpleReportModalProps> = ({
                     <tr>
                       <td
                         colSpan={4}
-                        className="py-4 px-3.5 text-center text-xs text-slate-500"
+                        className="py-4 px-3.5 text-center text-xs text-slate-500 print:py-2.5"
                       >
                         Nenhum pagamento registrado até o momento.
                       </td>
@@ -392,11 +392,11 @@ export const LoanSimpleReportModal: React.FC<LoanSimpleReportModalProps> = ({
                 </tbody>
                 {report.paidEntries.length > 0 && (
                   <tfoot>
-                    <tr className="bg-emerald-50 border-t border-emerald-200 font-bold text-emerald-900 text-sm">
-                      <td colSpan={3} className="py-2.5 px-3.5">
+                    <tr className="bg-emerald-50 border-t border-emerald-200 font-bold text-emerald-900 text-sm print:bg-slate-50 print:border-t print:border-slate-400 print:text-slate-900 print:text-xs">
+                      <td colSpan={3} className="py-2.5 px-3.5 print:py-1.5 print:px-2.5">
                         Total Pago
                       </td>
-                      <td className="py-2.5 px-3.5 text-right tabular-nums whitespace-nowrap">
+                      <td className="py-2.5 px-3.5 text-right tabular-nums whitespace-nowrap print:py-1.5 print:px-2.5">
                         {formatCurrency(report.totalPago)}
                       </td>
                     </tr>
@@ -418,16 +418,16 @@ export const LoanSimpleReportModal: React.FC<LoanSimpleReportModalProps> = ({
               </span>
             </div>
 
-            <div className="border border-slate-200 rounded-xl overflow-hidden">
-              <table className="w-full text-left border-collapse text-sm">
+            <div className="border border-slate-200 rounded-xl overflow-hidden print:rounded-none print:border-slate-300">
+              <table className="w-full text-left border-collapse text-sm print:text-xs">
                 <thead>
-                  <tr className="bg-slate-800 text-white text-xs">
-                    <th className="py-2.5 px-3.5 font-semibold">
+                  <tr className="bg-slate-800 text-white text-xs print:bg-slate-100 print:text-slate-900 print:border-b print:border-slate-400">
+                    <th className="py-2.5 px-3.5 font-semibold print:py-1.5 print:px-2.5">
                       Data a Pagar
                     </th>
-                    <th className="py-2.5 px-3.5 font-semibold">Referência</th>
-                    <th className="py-2.5 px-3.5 font-semibold">Situação</th>
-                    <th className="py-2.5 px-3.5 font-semibold text-right">
+                    <th className="py-2.5 px-3.5 font-semibold print:py-1.5 print:px-2.5">Referência</th>
+                    <th className="py-2.5 px-3.5 font-semibold print:py-1.5 print:px-2.5">Situação</th>
+                    <th className="py-2.5 px-3.5 font-semibold text-right print:py-1.5 print:px-2.5">
                       Valor a Pagar
                     </th>
                   </tr>
@@ -447,26 +447,26 @@ export const LoanSimpleReportModal: React.FC<LoanSimpleReportModalProps> = ({
                       return (
                         <tr
                           key={entry.id}
-                          className="border-b border-slate-100 last:border-b-0 odd:bg-white even:bg-slate-50/70"
+                          className="border-b border-slate-100 last:border-b-0 odd:bg-white even:bg-slate-50/70 print:border-slate-200 print:even:bg-white"
                         >
-                          <td className="py-2.5 px-3.5 font-semibold text-slate-800 tabular-nums whitespace-nowrap">
+                          <td className="py-2.5 px-3.5 font-semibold text-slate-800 tabular-nums whitespace-nowrap print:py-1.5 print:px-2.5 print:text-slate-900">
                             {entry.dataVencimentoLabel}
                           </td>
-                          <td className="py-2.5 px-3.5 text-slate-700">
+                          <td className="py-2.5 px-3.5 text-slate-700 print:py-1.5 print:px-2.5 print:text-slate-800">
                             <span>{entry.referencia}</span>
                             {entry.abatimentosTotal > 0 && (
-                              <span className="block text-[11px] text-slate-500 tabular-nums">
+                              <span className="block text-[11px] text-slate-500 tabular-nums print:text-slate-600">
                                 Original: {formatCurrency(entry.valorOriginal)} · Abatido:{" "}
                                 {formatCurrency(entry.abatimentosTotal)}
                               </span>
                             )}
                           </td>
                           <td
-                            className={`py-2.5 px-3.5 text-xs tabular-nums ${statusColor}`}
+                            className={`py-2.5 px-3.5 text-xs tabular-nums print:py-1.5 print:px-2.5 ${statusColor}`}
                           >
                             {entry.statusLabel}
                           </td>
-                          <td className="py-2.5 px-3.5 text-right font-bold text-slate-900 tabular-nums whitespace-nowrap">
+                          <td className="py-2.5 px-3.5 text-right font-bold text-slate-900 tabular-nums whitespace-nowrap print:py-1.5 print:px-2.5">
                             {formatCurrency(entry.valorAPagar)}
                           </td>
                         </tr>
@@ -476,7 +476,7 @@ export const LoanSimpleReportModal: React.FC<LoanSimpleReportModalProps> = ({
                     <tr>
                       <td
                         colSpan={4}
-                        className="py-4 px-3.5 text-center text-xs text-emerald-700 font-medium"
+                        className="py-4 px-3.5 text-center text-xs text-emerald-700 font-medium print:py-2.5 print:text-slate-700"
                       >
                         Todas as parcelas deste empréstimo estão quitadas.
                       </td>
@@ -485,11 +485,11 @@ export const LoanSimpleReportModal: React.FC<LoanSimpleReportModalProps> = ({
                 </tbody>
                 {report.unpaidEntries.length > 0 && (
                   <tfoot>
-                    <tr className="bg-amber-50 border-t border-amber-200 font-bold text-amber-900 text-sm">
-                      <td colSpan={3} className="py-2.5 px-3.5">
+                    <tr className="bg-amber-50 border-t border-amber-200 font-bold text-amber-900 text-sm print:bg-slate-50 print:border-t print:border-slate-400 print:text-slate-900 print:text-xs">
+                      <td colSpan={3} className="py-2.5 px-3.5 print:py-1.5 print:px-2.5">
                         Total a Pagar
                       </td>
-                      <td className="py-2.5 px-3.5 text-right tabular-nums whitespace-nowrap">
+                      <td className="py-2.5 px-3.5 text-right tabular-nums whitespace-nowrap print:py-1.5 print:px-2.5">
                         {formatCurrency(report.totalAPagar)}
                       </td>
                     </tr>
@@ -499,7 +499,7 @@ export const LoanSimpleReportModal: React.FC<LoanSimpleReportModalProps> = ({
             </div>
           </section>
 
-          <p className="text-[11px] text-slate-400 text-center pt-2 border-t border-slate-100">
+          <p className="text-[11px] text-slate-400 text-center pt-2 border-t border-slate-100 print:text-slate-600 print:border-slate-300 print:pt-2">
             GM-Empréstimo · Demonstrativo simplificado de pagamentos e vencimentos.
           </p>
         </div>

@@ -1,16 +1,81 @@
 @import "tailwindcss";
 
+@page {
+  size: A4 portrait;
+  margin: 12mm 14mm;
+}
+
 @media print {
+  html,
   body {
-    background-color: white !important;
+    background-color: #ffffff !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
   }
-  .print\:hidden {
+  .print\:hidden,
+  [data-sonner-toaster] {
     display: none !important;
   }
-  .shadow-xl {
+  .shadow-xl,
+  .shadow-2xl {
     box-shadow: none !important;
   }
   .bg-slate-50 {
-    background-color: white !important;
+    background-color: #ffffff !important;
+  }
+
+  [data-testid="loan-simple-report-modal"] {
+    position: static !important;
+    inset: auto !important;
+    display: block !important;
+    width: 100% !important;
+    height: auto !important;
+    padding: 0 !important;
+    margin: 0 !important;
+    background: #ffffff !important;
+    overflow: visible !important;
+  }
+
+  [data-testid="loan-simple-report-modal"] .simple-report-sheet {
+    width: 100% !important;
+    max-width: 100% !important;
+    max-height: none !important;
+    border: none !important;
+    border-radius: 0 !important;
+    box-shadow: none !important;
+    overflow: visible !important;
+  }
+
+  [data-testid="simple-report-document"] {
+    padding: 0 !important;
+    margin: 0 !important;
+    overflow: visible !important;
+  }
+
+  [data-testid="simple-report-document"] .simple-report-summary-card {
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+
+  [data-testid="simple-report-document"] h3 {
+    break-after: avoid;
+    page-break-after: avoid;
+  }
+
+  [data-testid="simple-report-document"] table {
+    width: 100% !important;
+    border-collapse: collapse !important;
+    page-break-inside: auto;
+  }
+
+  [data-testid="simple-report-document"] thead {
+    display: table-header-group;
+  }
+
+  [data-testid="simple-report-document"] tr {
+    break-inside: avoid;
+    page-break-inside: avoid;
   }
 }
