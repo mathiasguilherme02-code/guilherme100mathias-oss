@@ -275,13 +275,7 @@ export const LoanSimpleReportModal: React.FC<LoanSimpleReportModalProps> = ({
           </div>
 
           {/* Resumo Consolidado */}
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-            <div className="border border-slate-200 rounded-xl p-3.5 bg-slate-50/70">
-              <p className="text-xs text-slate-500">Valor do Empréstimo</p>
-              <p className="text-base sm:text-lg font-bold text-slate-900 mt-1 tabular-nums">
-                {formatCurrency(report.valorSolicitado)}
-              </p>
-            </div>
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
             <div className="border border-emerald-200 rounded-xl p-3.5 bg-emerald-50/60">
               <p className="text-xs text-emerald-700">Total Já Pago</p>
               <p

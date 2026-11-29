@@ -141,8 +141,8 @@ export const buildSimplifiedLoanReport = ({
   rawParcelas.forEach((p: any, idx: number) => {
     const parcelaNumero = Number(p?.numero) || idx + 1;
     const baseRef = isAbater
-      ? `Lembrete #${parcelaNumero}`
-      : `Parcela #${parcelaNumero}`;
+      ? `Lembrete ${parcelaNumero}`
+      : `Parcela ${parcelaNumero}`;
     const refWithTag = p?.isCongelamento
       ? `${baseRef} (Apenas Juros)`
       : baseRef;
@@ -316,7 +316,7 @@ export const buildSimplifiedLoanReport = ({
   );
 
   const loanTitle =
-    safeTotalSims > 1 ? `Empréstimo #${loanNumber}` : "Empréstimo";
+    safeTotalSims > 1 ? `Empréstimo ${loanNumber}` : "Empréstimo";
 
   return {
     clientName: String(client?.nomeCompleto || "Cliente"),
@@ -352,7 +352,6 @@ export const buildSimplifiedLoanWhatsAppText = (
   const lines: string[] = [
     `Olá ${firstName}, segue o demonstrativo simplificado do seu ${report.loanTitle} (${report.prazoLabel}) — GM-Empréstimo:`,
     "",
-    `• Valor contratado: ${formatBRLReport(report.valorSolicitado)}`,
     `• Data inicial: ${report.startDateLabel}`,
     `• Total já pago: ${formatBRLReport(report.totalPago)}`,
     `• Total a pagar: ${formatBRLReport(report.totalAPagar)}`,

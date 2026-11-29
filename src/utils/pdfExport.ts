@@ -577,10 +577,9 @@ export const exportEmprestimoSimplificadoPDF = ({
   autoTable(doc, {
     startY: cursorY,
     margin: { left: 14, right: 14 },
-    head: [["Valor do Empréstimo", "Total Já Pago", "Total a Pagar", "Situação"]],
+    head: [["Total Já Pago", "Total a Pagar", "Situação"]],
     body: [
       [
-        formatCurrency(report.valorSolicitado),
         formatCurrency(report.totalPago),
         formatCurrency(report.totalAPagar),
         progressLabel,
@@ -601,13 +600,12 @@ export const exportEmprestimoSimplificadoPDF = ({
       fontSize: 8.5,
     },
     columnStyles: {
-      0: { cellWidth: 45 },
-      1: { cellWidth: 42, textColor: [4, 120, 87] },
-      2: {
-        cellWidth: 42,
+      0: { cellWidth: 55, textColor: [4, 120, 87] },
+      1: {
+        cellWidth: 55,
         textColor: report.totalAPagar > 0 ? [180, 83, 9] : [4, 120, 87],
       },
-      3: { cellWidth: 53 },
+      2: { cellWidth: 72 },
     },
   });
 
