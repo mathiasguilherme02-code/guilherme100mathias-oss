@@ -40,6 +40,12 @@ import {
   DEFAULT_DATA_UPDATE_TEMPLATE,
   evaluateClientsDueForDataUpdate,
 } from './src/utils/clientDataUpdateReminders';
+import {
+  DEFAULT_BUSINESS_HOURS_CONFIG,
+  normalizeBusinessHoursConfig,
+  isWithinBusinessHours,
+  shouldBlockByBusinessHours,
+} from './src/utils/businessHours';
 
 dotenv.config();
 
@@ -936,6 +942,7 @@ const buildDefaultSettings = () => ({
   pushConfig: { ...DEFAULT_PUSH_CONFIG },
   newClientAlertConfig: { ...DEFAULT_NEW_CLIENT_ALERT_CONFIG },
   quietHoursConfig: { ...DEFAULT_QUIET_HOURS_CONFIG },
+  businessHoursConfig: { ...DEFAULT_BUSINESS_HOURS_CONFIG },
 });
 
 const normalizeLoadedSettings = (raw: any) => {
@@ -976,6 +983,7 @@ const normalizeLoadedSettings = (raw: any) => {
   data.pushConfig = normalizePushConfig(data.pushConfig);
   data.newClientAlertConfig = normalizeNewClientAlertConfig(data.newClientAlertConfig);
   data.quietHoursConfig = normalizeQuietHoursConfig(data.quietHoursConfig);
+  data.businessHoursConfig = normalizeBusinessHoursConfig(data.businessHoursConfig);
   return data;
 };
 
@@ -1064,6 +1072,7 @@ app.put("/api/settings", requireAdmin, async (req, res) => {
       pushConfig,
       newClientAlertConfig,
       quietHoursConfig,
+      businessHoursConfig,
     } = req.body;
 
     const currentSettings = await loadServerSettings();
@@ -1172,6 +1181,9 @@ app.put("/api/settings", requireAdmin, async (req, res) => {
         : {}),
       ...(quietHoursConfig !== undefined
         ? { quietHoursConfig: normalizeQuietHoursConfig(quietHoursConfig) }
+        : {}),
+      ...(businessHoursConfig !== undefined
+        ? { businessHoursConfig: normalizeBusinessHoursConfig(businessHoursConfig) }
         : {}),
     };
 
@@ -2565,6 +2577,7 @@ let isSchedulerRunning = false;
 const runAutoWhatsAppSchedule = async (options: {
   trigger: "automatic" | "manual";
   dateISO?: string;
+  bypassBusinessHours?: boolean;
 }) => {
   if (isSchedulerRunning) {
     return { alreadyRunning: true, generated: 0, sent: 0, pending: 0, errors: 0, dateISO: options.dateISO || getBrazilTodayISO() };
@@ -2573,6 +2586,27 @@ const runAutoWhatsAppSchedule = async (options: {
   const targetDateISO = options.dateISO || getBrazilTodayISO();
   try {
     const settings = await loadServerSettings();
+    if (!options.bypassBusinessHours) {
+      const bhCheck = shouldBlockByBusinessHours(
+        normalizeBusinessHoursConfig(settings.businessHoursConfig),
+        "reminder",
+        getBrazilTimeHHMM(),
+        getBrazilDayOfWeek(),
+      );
+      if (bhCheck.blocked) {
+        return {
+          alreadyRunning: false,
+          blockedByBusinessHours: true,
+          businessHoursReason: bhCheck.reason,
+          dateISO: targetDateISO,
+          totalEvaluated: 0,
+          generated: 0,
+          sent: 0,
+          pending: 0,
+          errors: 0,
+        };
+      }
+    }
     const config = normalizeAutoScheduleConfig(settings.autoScheduleConfig);
     const clients = await loadAllClientsForSchedule();
     const existingLogs = await loadScheduleLogsFromStore();
@@ -2920,26 +2954,47 @@ const sendAdminWebPushNotification = async (
     data?: Record<string, any>;
   },
   onlyEndpoint?: string,
-  options?: { bypassQuietHours?: boolean },
+  options?: { bypassQuietHours?: boolean; bypassBusinessHours?: boolean },
 ): Promise<{
   total: number;
   sent: number;
   failed: number;
   removed: number;
   suppressedByQuietHours?: boolean;
+  suppressedByBusinessHours?: boolean;
 }> => {
-  if (!options?.bypassQuietHours) {
+  if (!options?.bypassQuietHours || !options?.bypassBusinessHours) {
     try {
       const settings = await loadServerSettings();
-      const quietCfg = normalizeQuietHoursConfig(settings.quietHoursConfig);
-      if (isTimeInQuietWindow(quietCfg, getBrazilTimeHHMM())) {
-        return {
-          total: 0,
-          sent: 0,
-          failed: 0,
-          removed: 0,
-          suppressedByQuietHours: true,
-        };
+      const nowHHMM = getBrazilTimeHHMM();
+      if (!options?.bypassBusinessHours) {
+        const bhCheck = shouldBlockByBusinessHours(
+          normalizeBusinessHoursConfig(settings.businessHoursConfig),
+          "notification",
+          nowHHMM,
+          getBrazilDayOfWeek(),
+        );
+        if (bhCheck.blocked) {
+          return {
+            total: 0,
+            sent: 0,
+            failed: 0,
+            removed: 0,
+            suppressedByBusinessHours: true,
+          };
+        }
+      }
+      if (!options?.bypassQuietHours) {
+        const quietCfg = normalizeQuietHoursConfig(settings.quietHoursConfig);
+        if (isTimeInQuietWindow(quietCfg, nowHHMM)) {
+          return {
+            total: 0,
+            sent: 0,
+            failed: 0,
+            removed: 0,
+            suppressedByQuietHours: true,
+          };
+        }
       }
     } catch {}
   }
@@ -3034,6 +3089,20 @@ const notifyNewClientPush = async (client: {
     if (!pushCfg.enabled || !newClientPref.enabled) return;
 
     const nowHHMM = getBrazilTimeHHMM();
+    const dayOfWeek = getBrazilDayOfWeek();
+    const bhCheck = shouldBlockByBusinessHours(
+      normalizeBusinessHoursConfig(settings.businessHoursConfig),
+      "notification",
+      nowHHMM,
+      dayOfWeek,
+    );
+    if (bhCheck.blocked) {
+      console.log(
+        `[WebPush] Notificação de novo cadastro bloqueada pelo horário comercial: ${bhCheck.reason}`,
+      );
+      return;
+    }
+
     const quietCfg = normalizeQuietHoursConfig(settings.quietHoursConfig);
     if (isTimeInQuietWindow(quietCfg, nowHHMM)) {
       console.log(
@@ -3044,7 +3113,7 @@ const notifyNewClientPush = async (client: {
 
     if (
       newClientPref.respectPreferredWindow &&
-      !isWithinPushPreferredSchedule(pushCfg, nowHHMM, getBrazilDayOfWeek())
+      !isWithinPushPreferredSchedule(pushCfg, nowHHMM, dayOfWeek)
     ) {
       console.log(
         `[WebPush] Notificação de novo cadastro fora do horário/dia preferencial (${pushCfg.preferredSchedule.startTime} - ${pushCfg.preferredSchedule.endTime}).`,
@@ -3103,6 +3172,7 @@ const runPaymentReminderPushCheck = async (options: {
   trigger: "automatic" | "manual" | "schedule";
   dateISO?: string;
   force?: boolean;
+  bypassBusinessHours?: boolean;
 }) => {
   if (isPushReminderRunning) {
     return { alreadyRunning: true, evaluated: 0, dispatched: 0, sent: 0, dateISO: options.dateISO || getBrazilTodayISO() };
@@ -3112,9 +3182,32 @@ const runPaymentReminderPushCheck = async (options: {
   const nowHHMM = getBrazilTimeHHMM();
   const dayOfWeek = getBrazilDayOfWeek();
   const force = Boolean(options.force);
+  const bypassBusinessHours = Boolean(options.bypassBusinessHours);
 
   try {
     const settings = await loadServerSettings();
+    if (!bypassBusinessHours) {
+      const bhCheck = shouldBlockByBusinessHours(
+        normalizeBusinessHoursConfig(settings.businessHoursConfig),
+        "notification",
+        nowHHMM,
+        dayOfWeek,
+      );
+      if (bhCheck.blocked) {
+        return {
+          alreadyRunning: false,
+          blockedByBusinessHours: true,
+          businessHoursReason: bhCheck.reason,
+          evaluated: 0,
+          dispatched: 0,
+          dataUpdateDispatched: 0,
+          sent: 0,
+          dateISO: targetDateISO,
+          skipped: "outside_business_hours",
+        };
+      }
+    }
+
     const pushCfg = normalizePushConfig(settings.pushConfig);
     const quietCfg = normalizeQuietHoursConfig(settings.quietHoursConfig);
 
@@ -3397,12 +3490,17 @@ app.get("/api/push/status", requireAdmin, async (req, res) => {
     const settings = await loadServerSettings();
     const subs = await loadPushSubscriptionsFromStore();
     const quietHoursConfig = normalizeQuietHoursConfig(settings.quietHoursConfig);
+    const businessHoursConfig = normalizeBusinessHoursConfig(settings.businessHoursConfig);
+    const nowHHMM = getBrazilTimeHHMM();
+    const dayOfWeek = getBrazilDayOfWeek();
     res.json({
       supported: true,
       publicKey: vapid.publicKey,
       config: normalizePushConfig(settings.pushConfig),
       quietHoursConfig,
-      quietHoursActive: isTimeInQuietWindow(quietHoursConfig, getBrazilTimeHHMM()),
+      quietHoursActive: isTimeInQuietWindow(quietHoursConfig, nowHHMM),
+      businessHoursConfig,
+      businessHoursOpen: isWithinBusinessHours(businessHoursConfig, nowHHMM, dayOfWeek),
       subscriptionCount: subs.length,
       subscriptions: subs.map((s) => ({
         id: s.id,
@@ -3538,7 +3636,7 @@ app.post("/api/push/test", requireAdmin, async (req, res) => {
           requireInteraction: true,
         },
         onlyEndpoint,
-        { bypassQuietHours },
+        { bypassQuietHours, bypassBusinessHours: true },
       );
       return res.json({ success: true, scenario, quietHoursActive, ...result });
     }
@@ -3554,7 +3652,7 @@ app.post("/api/push/test", requireAdmin, async (req, res) => {
         requireInteraction: false,
       },
       onlyEndpoint,
-      { bypassQuietHours },
+      { bypassQuietHours, bypassBusinessHours: true },
     );
     res.json({ success: true, scenario, quietHoursActive, ...result });
   } catch (error: any) {
@@ -3566,11 +3664,20 @@ app.post("/api/push/test", requireAdmin, async (req, res) => {
 app.post("/api/push/send-reminders-now", requireAdmin, async (req, res) => {
   try {
     const force = Boolean(req.body?.force);
+    const bypassBusinessHours = Boolean(req.body?.bypassBusinessHours);
     const result = await runPaymentReminderPushCheck({
       trigger: "manual",
       dateISO: getBrazilTodayISO(),
       force,
+      bypassBusinessHours,
     });
+    if ((result as any).blockedByBusinessHours) {
+      return res.status(409).json({
+        success: false,
+        error: (result as any).businessHoursReason || "Disparo bloqueado fora do horário comercial.",
+        ...result,
+      });
+    }
     res.json({ success: true, ...result });
   } catch (error: any) {
     console.error("Error triggering payment reminder push:", error);
@@ -3624,7 +3731,15 @@ app.post("/api/whatsapp-schedule/run", requireAdmin, async (req, res) => {
     const result = await runAutoWhatsAppSchedule({
       trigger: "manual",
       dateISO,
+      bypassBusinessHours: Boolean(req.body?.bypassBusinessHours),
     });
+    if ((result as any).blockedByBusinessHours) {
+      return res.status(409).json({
+        success: false,
+        error: (result as any).businessHoursReason || "Execução bloqueada fora do horário comercial.",
+        ...result,
+      });
+    }
     res.json({ success: true, ...result });
   } catch (error: any) {
     console.error("Error running manual whatsapp schedule:", error);
@@ -3733,6 +3848,21 @@ app.post("/api/whatsapp-schedule/bulk-retry-errors", requireAdmin, async (req, r
     }
 
     const settings = await loadServerSettings();
+    if (!req.body?.bypassBusinessHours) {
+      const bhCheck = shouldBlockByBusinessHours(
+        normalizeBusinessHoursConfig(settings.businessHoursConfig),
+        "reminder",
+        getBrazilTimeHHMM(),
+        getBrazilDayOfWeek(),
+      );
+      if (bhCheck.blocked) {
+        return res.status(409).json({
+          success: false,
+          blockedByBusinessHours: true,
+          error: bhCheck.reason,
+        });
+      }
+    }
     const config = normalizeAutoScheduleConfig(settings.autoScheduleConfig);
     const updatedItems: ScheduledWhatsAppNotification[] = [];
     let sent = 0;
@@ -3855,6 +3985,21 @@ app.post("/api/whatsapp-schedule/:id/resend", requireAdmin, async (req, res) => 
       return res.status(404).json({ error: "Agendamento não encontrado" });
     }
     const settings = await loadServerSettings();
+    if (!req.body?.bypassBusinessHours) {
+      const bhCheck = shouldBlockByBusinessHours(
+        normalizeBusinessHoursConfig(settings.businessHoursConfig),
+        "reminder",
+        getBrazilTimeHHMM(),
+        getBrazilDayOfWeek(),
+      );
+      if (bhCheck.blocked) {
+        return res.status(409).json({
+          success: false,
+          blockedByBusinessHours: true,
+          error: bhCheck.reason,
+        });
+      }
+    }
     const config = normalizeAutoScheduleConfig(settings.autoScheduleConfig);
     if (config.modoEnvio === "webhook_api" && config.webhookUrl) {
       const result = await sendNotificationViaWebhook(
@@ -3918,16 +4063,24 @@ const startAutoScheduleCron = () => {
       const settings = await loadServerSettings();
       const todayISO = getBrazilTodayISO();
       const nowTime = getBrazilTimeHHMM();
+      const dayOfWeek = getBrazilDayOfWeek();
+      const bhCfg = normalizeBusinessHoursConfig(settings.businessHoursConfig);
+      const reminderBhCheck = shouldBlockByBusinessHours(bhCfg, "reminder", nowTime, dayOfWeek);
+      const notificationBhCheck = shouldBlockByBusinessHours(bhCfg, "notification", nowTime, dayOfWeek);
 
       const config = normalizeAutoScheduleConfig(settings.autoScheduleConfig);
-      if (config.enabled && config.lastRunDate !== todayISO && nowTime >= config.horarioExecucao) {
+      if (
+        config.enabled &&
+        config.lastRunDate !== todayISO &&
+        nowTime >= config.horarioExecucao &&
+        !reminderBhCheck.blocked
+      ) {
         console.log(`[AutoSchedule] Executando agendamento automático (${todayISO} ${nowTime} >= ${config.horarioExecucao})`);
         await runAutoWhatsAppSchedule({ trigger: "automatic", dateISO: todayISO });
       }
 
       const pushCfg = normalizePushConfig(settings.pushConfig);
       const nowMs = Date.now();
-      const dayOfWeek = getBrazilDayOfWeek();
       const alreadyAttemptedRecently =
         lastAutoPushAttemptDate === todayISO && nowMs - lastAutoPushAttemptAt < 60 * 1000;
 
@@ -3955,7 +4108,8 @@ const startAutoScheduleCron = () => {
       if (
         pushCfg.enabled &&
         hasAnyScheduledAlertDue &&
-        !alreadyAttemptedRecently
+        !alreadyAttemptedRecently &&
+        !notificationBhCheck.blocked
       ) {
         lastAutoPushAttemptDate = todayISO;
         lastAutoPushAttemptAt = nowMs;

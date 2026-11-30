@@ -118,6 +118,14 @@ import {
   LoanSimpleReportTarget,
 } from "./components/LoanSimpleReportModal";
 import { FeriadosManagementPanel } from "./components/FeriadosManagementPanel";
+import { ReminderLeadTimePanel } from "./components/ReminderLeadTimePanel";
+import { BusinessHoursPanel } from "./components/BusinessHoursPanel";
+import {
+  BusinessHoursConfig,
+  DEFAULT_BUSINESS_HOURS_CONFIG,
+  normalizeBusinessHoursConfig,
+  shouldBlockByBusinessHours,
+} from "./utils/businessHours";
 import {
   DEFAULT_PUSH_CONFIG,
   normalizePushConfig,
@@ -130,6 +138,7 @@ import {
   normalizeQuietHoursConfig,
   QuietHoursConfig,
   isTimeInQuietWindow,
+  getBrazilDayOfWeek,
   PushDeviceSummary,
   isPushSupportedInBrowser,
   getBrowserDeviceLabel,
@@ -431,13 +440,30 @@ const matchesClientSearchQuery = (
     return true;
   }
 
+  if (
+    client.telefone &&
+    normalizeSearchText(client.telefone).includes(normQuery)
+  ) {
+    return true;
+  }
+
   const digitsQuery = query.replace(/\D/g, "");
   if (digitsQuery.length > 0) {
     const cpfDigits = String(client.cpf || "").replace(/\D/g, "");
     if (cpfDigits.includes(digitsQuery)) return true;
+
     const phoneDigits = String(client.telefone || "").replace(/\D/g, "");
-    if (digitsQuery.length >= 4 && phoneDigits.includes(digitsQuery)) {
-      return true;
+    if (phoneDigits) {
+      if (phoneDigits.includes(digitsQuery)) return true;
+      const phoneNoCountry =
+        phoneDigits.length >= 12 && phoneDigits.startsWith("55")
+          ? phoneDigits.slice(2)
+          : phoneDigits;
+      const queryNoCountry =
+        digitsQuery.length >= 12 && digitsQuery.startsWith("55")
+          ? digitsQuery.slice(2)
+          : digitsQuery;
+      if (phoneNoCountry.includes(queryNoCountry)) return true;
     }
   }
 
@@ -1164,6 +1190,9 @@ export default function App() {
     quietHoursConfig: {
       ...DEFAULT_QUIET_HOURS_CONFIG,
     } as QuietHoursConfig,
+    businessHoursConfig: {
+      ...DEFAULT_BUSINESS_HOURS_CONFIG,
+    } as BusinessHoursConfig,
   });
   const adminSettingsRef = useRef(adminSettings);
   useEffect(() => {
@@ -1173,6 +1202,11 @@ export default function App() {
     useState(false);
   const [isSavingQuietHoursConfig, setIsSavingQuietHoursConfig] =
     useState(false);
+  const [isSavingBusinessHoursConfig, setIsSavingBusinessHoursConfig] =
+    useState(false);
+  const [savedBusinessHoursSnapshot, setSavedBusinessHoursSnapshot] = useState(
+    () => JSON.stringify(DEFAULT_BUSINESS_HOURS_CONFIG),
+  );
   setActiveFeriadosConfig(adminSettings.feriadosConfig);
 
   const [holidaysPreviewYear, setHolidaysPreviewYear] = useState(() =>
@@ -1254,6 +1288,7 @@ export default function App() {
   >(null);
   const [confirmBulkMarkSent, setConfirmBulkMarkSent] = useState(false);
   const [isSavingAutoSchedule, setIsSavingAutoSchedule] = useState(false);
+  const [isSavingLeadTime, setIsSavingLeadTime] = useState(false);
   const [showWaSchedulePanel, setShowWaSchedulePanel] = useState(false);
   const [waScheduleStatusFilter, setWaScheduleStatusFilter] = useState<
     "all" | "pendente" | "enviado" | "erro" | "ignorado"
@@ -1297,6 +1332,16 @@ export default function App() {
 
   const handleRunWaSchedule = async (openPanelOnResult = true) => {
     if (!adminToken) return;
+    const bhCheck = shouldBlockByBusinessHours(
+      adminSettingsRef.current.businessHoursConfig,
+      "reminder",
+      getBrazilTimeHHMM(),
+      getBrazilDayOfWeek(),
+    );
+    if (bhCheck.blocked) {
+      toast.warning(bhCheck.reason);
+      return;
+    }
     setIsRunningWaSchedule(true);
     try {
       const res = await fetch("/api/whatsapp-schedule/run", {
@@ -1337,6 +1382,11 @@ export default function App() {
         if (res.status === 404) {
           toast.error(
             "Rota de agendamento não encontrada no servidor publicado. Republique o aplicativo e recarregue a página.",
+          );
+        } else if (res.status === 409 || errData.blockedByBusinessHours) {
+          toast.warning(
+            errData.error ||
+              "Execução bloqueada: fora do horário comercial configurado.",
           );
         } else {
           toast.error(errData.error || "Erro ao executar agendamento automático.");
@@ -1384,6 +1434,16 @@ export default function App() {
 
   const handleResendWaScheduleItem = async (id: string) => {
     if (!adminToken) return;
+    const bhCheck = shouldBlockByBusinessHours(
+      adminSettingsRef.current.businessHoursConfig,
+      "reminder",
+      getBrazilTimeHHMM(),
+      getBrazilDayOfWeek(),
+    );
+    if (bhCheck.blocked) {
+      toast.warning(bhCheck.reason);
+      return;
+    }
     try {
       const res = await fetch(
         `/api/whatsapp-schedule/${encodeURIComponent(id)}/resend`,
@@ -1393,6 +1453,12 @@ export default function App() {
         },
       );
       const data = await res.json().catch(() => ({}));
+      if (res.status === 409 || data.blockedByBusinessHours) {
+        toast.warning(
+          data.error || "Reenvio bloqueado fora do horário comercial.",
+        );
+        return;
+      }
       if (data.item) {
         setWaScheduleLogs((prev) =>
           prev.map((l) => (l.id === id ? data.item : l)),
@@ -1476,6 +1542,16 @@ export default function App() {
     errorItems: ScheduledWhatsAppNotification[],
   ) => {
     if (!adminToken || errorItems.length === 0) return;
+    const bhCheck = shouldBlockByBusinessHours(
+      adminSettingsRef.current.businessHoursConfig,
+      "reminder",
+      getBrazilTimeHHMM(),
+      getBrazilDayOfWeek(),
+    );
+    if (bhCheck.blocked) {
+      toast.warning(bhCheck.reason);
+      return;
+    }
     setIsBulkProcessingWaSchedule("retry_errors");
     try {
       const res = await fetch("/api/whatsapp-schedule/bulk-retry-errors", {
@@ -1526,6 +1602,10 @@ export default function App() {
           );
           setWaScheduleStatusFilter("pendente");
         }
+      } else if (res.status === 409 || data.blockedByBusinessHours) {
+        toast.warning(
+          data.error || "Reprocessamento bloqueado fora do horário comercial.",
+        );
       } else {
         toast.error(data.error || "Falha ao reprocessar erros da fila.");
       }
@@ -1574,6 +1654,61 @@ export default function App() {
       toast.error("Erro de conexão ao salvar agendamento.");
     } finally {
       setIsSavingAutoSchedule(false);
+    }
+  };
+
+  const handleSaveLeadTimeSettings = async () => {
+    if (!adminToken) return;
+    setIsSavingLeadTime(true);
+    try {
+      const normalizedDias = String(
+        Math.min(
+          60,
+          Math.max(
+            1,
+            parseInt(String(adminSettings.diasLembreteAntecipado || "3"), 10) ||
+              3,
+          ),
+        ),
+      );
+      const normalizedPush = normalizePushConfig(pushConfig);
+      const payloadToSave = {
+        ...adminSettings,
+        diasLembreteAntecipado: normalizedDias,
+        pushConfig: normalizedPush,
+      };
+      setAdminSettings(payloadToSave);
+      setPushConfig(normalizedPush);
+
+      const res = await fetch("/api/settings", {
+        method: "PUT",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${adminToken}`,
+        },
+        body: JSON.stringify(payloadToSave),
+      });
+
+      if (res.ok) {
+        const data = await res.json().catch(() => ({}));
+        setLastSavedWaSnapshot(extractWaSettingsSnapshot(payloadToSave));
+        if (data.refreshedQueueCount > 0) {
+          fetchWaSchedule();
+          toast.success(
+            `Antecedência salva (${normalizedDias} ${normalizedDias === "1" ? "dia" : "dias"})! ${data.refreshedQueueCount} lembrete(s) na fila foram atualizados.`,
+          );
+        } else {
+          toast.success(
+            `Antecedência salva: lembretes automáticos serão enviados ${normalizedDias} ${normalizedDias === "1" ? "dia" : "dias"} antes do vencimento.`,
+          );
+        }
+      } else {
+        toast.error("Erro ao salvar antecedência dos lembretes.");
+      }
+    } catch {
+      toast.error("Erro de conexão ao salvar antecedência.");
+    } finally {
+      setIsSavingLeadTime(false);
     }
   };
 
@@ -1893,15 +2028,60 @@ export default function App() {
   };
 
   const playAutomaticNotificationSound = () => {
+    const nowHHMM = getBrazilTimeHHMM();
+    const dow = getBrazilDayOfWeek();
     if (
-      isTimeInQuietWindow(
-        adminSettingsRef.current.quietHoursConfig,
-        getBrazilTimeHHMM(),
-      )
+      isTimeInQuietWindow(adminSettingsRef.current.quietHoursConfig, nowHHMM) ||
+      shouldBlockByBusinessHours(
+        adminSettingsRef.current.businessHoursConfig,
+        "notification",
+        nowHHMM,
+        dow,
+      ).blocked
     ) {
       return;
     }
     playNotificationSound();
+  };
+
+  const handleSaveBusinessHoursConfig = async (
+    overrideConfig?: BusinessHoursConfig,
+    successMessage?: string,
+  ) => {
+    const cfgToSave = normalizeBusinessHoursConfig(
+      overrideConfig || adminSettingsRef.current.businessHoursConfig,
+    );
+    const nextSettings = {
+      ...adminSettingsRef.current,
+      businessHoursConfig: cfgToSave,
+    };
+    setAdminSettings(nextSettings);
+    if (!adminToken) return;
+    setIsSavingBusinessHoursConfig(true);
+    try {
+      const res = await fetch("/api/settings", {
+        method: "PUT",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${adminToken}`,
+        },
+        body: JSON.stringify(nextSettings),
+      });
+      if (res.ok) {
+        setLastSavedWaSnapshot(extractWaSettingsSnapshot(nextSettings));
+        setSavedBusinessHoursSnapshot(JSON.stringify(cfgToSave));
+        toast.success(
+          successMessage ||
+            "Configurações de Horário Comercial salvas com sucesso!",
+        );
+      } else {
+        toast.error("Não foi possível salvar o Horário Comercial.");
+      }
+    } catch {
+      toast.error("Erro de conexão ao salvar o Horário Comercial.");
+    } finally {
+      setIsSavingBusinessHoursConfig(false);
+    }
   };
 
   const handleSaveQuietHoursConfig = async (
@@ -2105,6 +2285,16 @@ export default function App() {
 
   const handleSendPushRemindersNow = async () => {
     if (!adminToken) return;
+    const bhCheck = shouldBlockByBusinessHours(
+      adminSettingsRef.current.businessHoursConfig,
+      "notification",
+      getBrazilTimeHHMM(),
+      getBrazilDayOfWeek(),
+    );
+    if (bhCheck.blocked) {
+      toast.warning(bhCheck.reason);
+      return;
+    }
     setIsSendingPushReminders(true);
     try {
       const res = await fetch("/api/push/send-reminders-now", {
@@ -2132,6 +2322,11 @@ export default function App() {
           toast.warning(
             "Nenhum dispositivo inscrito para receber notificações push. Ative o Push neste dispositivo primeiro.",
           );
+        } else if (data.skipped === "outside_business_hours") {
+          toast.warning(
+            data.businessHoursReason ||
+              "Disparo bloqueado fora do horário comercial configurado.",
+          );
         } else {
           toast.info(
             "Nenhum lembrete de pagamento ou atualização cadastral pendente para hoje.",
@@ -2141,6 +2336,11 @@ export default function App() {
       } else if (res.status === 404) {
         toast.error(
           "Rota de disparo de lembretes não encontrada neste servidor. Republique/atualize o aplicativo em produção e recarregue a página.",
+        );
+      } else if (res.status === 409 || data.blockedByBusinessHours) {
+        toast.warning(
+          data.error ||
+            "Disparo de notificações bloqueado fora do horário comercial.",
         );
       } else {
         toast.error(data.error || "Falha ao disparar lembretes push.");
@@ -2165,6 +2365,16 @@ export default function App() {
     if (!adminToken) return;
     if (!pushConfig.notifyClientDataUpdateReminders) return;
     if (dueDataUpdateClients.length === 0) return;
+    if (
+      shouldBlockByBusinessHours(
+        adminSettingsRef.current.businessHoursConfig,
+        "notification",
+        getBrazilTimeHHMM(),
+        getBrazilDayOfWeek(),
+      ).blocked
+    ) {
+      return;
+    }
 
     let notifiedMap: Record<string, string> = {};
     try {
@@ -2613,7 +2823,13 @@ export default function App() {
             quietHoursConfig: normalizeQuietHoursConfig(
               settings.quietHoursConfig,
             ),
+            businessHoursConfig: normalizeBusinessHoursConfig(
+              settings.businessHoursConfig,
+            ),
           };
+          setSavedBusinessHoursSnapshot(
+            JSON.stringify(mergedServerSettings.businessHoursConfig),
+          );
           setAdminSettings((prev) => {
             if (hasUnsavedWaChangesRef.current) {
               return {
@@ -2691,8 +2907,17 @@ export default function App() {
                 pushConfigRef.current.notifyNewClients,
             );
 
+            const notificationAllowedByBusinessHours =
+              !shouldBlockByBusinessHours(
+                adminSettingsRef.current.businessHoursConfig,
+                "notification",
+                getBrazilTimeHHMM(),
+                getBrazilDayOfWeek(),
+              ).blocked;
+
             // Alerta visual nativo do navegador (quando habilitado nas Configurações)
             if (
+              notificationAllowedByBusinessHours &&
               alertCfg.nativeNotificationEnabled &&
               !swPushHandlingNewClient &&
               typeof window !== "undefined" &&
@@ -2835,6 +3060,12 @@ export default function App() {
                   ? `${sCount} lembrete(s) enviado(s) automaticamente via API${eCount > 0 ? ` (${eCount} erro(s))` : ""}.`
                   : `${pCount} lembrete(s) de vencimento agendado(s) pronto(s) para envio no WhatsApp.`;
               if (
+                !shouldBlockByBusinessHours(
+                  adminSettingsRef.current.businessHoursConfig,
+                  "notification",
+                  getBrazilTimeHHMM(),
+                  getBrazilDayOfWeek(),
+                ).blocked &&
                 !currentPushEndpointRef.current &&
                 typeof window !== "undefined" &&
                 "Notification" in window &&
@@ -10813,6 +11044,82 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
               </div>
 
               {(() => {
+                const autoCfg = normalizeAutoScheduleConfig(
+                  adminSettings.autoScheduleConfig,
+                );
+                const normalizedPush = normalizePushConfig(pushConfig);
+                return (
+                  <ReminderLeadTimePanel
+                    diasAntecipado={adminSettings.diasLembreteAntecipado ?? "3"}
+                    preVencimentoModo={autoCfg.preVencimentoModo}
+                    whatsappPreVencimentoEnabled={autoCfg.enviarPreVencimento}
+                    pushPreVencimentoEnabled={
+                      normalizedPush.alertPreferences.pre_vencimento.enabled
+                    }
+                    clients={clients}
+                    taxaAtrasoDia={adminSettings.taxaAtrasoDia}
+                    isSaving={isSavingLeadTime}
+                    hasUnsavedChanges={hasUnsavedWaChanges}
+                    onChangeDias={(dias) =>
+                      setAdminSettings((prev) => ({
+                        ...prev,
+                        diasLembreteAntecipado: dias,
+                      }))
+                    }
+                    onBlurDias={() =>
+                      setAdminSettings((prev) => ({
+                        ...prev,
+                        diasLembreteAntecipado: String(
+                          Math.min(
+                            60,
+                            Math.max(
+                              1,
+                              parseInt(
+                                String(prev.diasLembreteAntecipado || "3"),
+                                10,
+                              ) || 3,
+                            ),
+                          ),
+                        ),
+                      }))
+                    }
+                    onChangeModo={(modo) =>
+                      setAdminSettings((prev) => ({
+                        ...prev,
+                        autoScheduleConfig: {
+                          ...normalizeAutoScheduleConfig(
+                            prev.autoScheduleConfig,
+                          ),
+                          preVencimentoModo: modo,
+                        },
+                      }))
+                    }
+                    onToggleWhatsAppPreVencimento={(enabled) =>
+                      setAdminSettings((prev) => ({
+                        ...prev,
+                        autoScheduleConfig: {
+                          ...normalizeAutoScheduleConfig(
+                            prev.autoScheduleConfig,
+                          ),
+                          enviarPreVencimento: enabled,
+                        },
+                      }))
+                    }
+                    onTogglePushPreVencimento={(enabled) =>
+                      setPushConfig((prev) =>
+                        updatePushAlertPreference(
+                          normalizePushConfig(prev),
+                          "pre_vencimento",
+                          { enabled },
+                        ),
+                      )
+                    }
+                    onSave={handleSaveLeadTimeSettings}
+                  />
+                );
+              })()}
+
+              {(() => {
                 const customTemplates =
                   adminSettings.customWhatsAppTemplates || [];
                 const builtInOption = WA_TEMPLATE_OPTIONS.find(
@@ -12110,6 +12417,27 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                 );
               })()}
 
+              <BusinessHoursPanel
+                config={normalizeBusinessHoursConfig(
+                  adminSettings.businessHoursConfig,
+                )}
+                isSaving={isSavingBusinessHoursConfig}
+                hasUnsavedChanges={
+                  JSON.stringify(
+                    normalizeBusinessHoursConfig(
+                      adminSettings.businessHoursConfig,
+                    ),
+                  ) !== savedBusinessHoursSnapshot
+                }
+                onChange={(nextCfg) =>
+                  setAdminSettings((prev) => ({
+                    ...prev,
+                    businessHoursConfig: normalizeBusinessHoursConfig(nextCfg),
+                  }))
+                }
+                onSave={handleSaveBusinessHoursConfig}
+              />
+
               {/* Seção: Janela de Silêncio (Push e Alertas Sonoros) */}
               {(() => {
                 const quietCfg = normalizeQuietHoursConfig(
@@ -12357,6 +12685,7 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                 lastNewClientTestResult={lastNewClientPushTestResult}
                 pushConfig={pushConfig}
                 quietHoursConfig={adminSettings.quietHoursConfig}
+                businessHoursConfig={adminSettings.businessHoursConfig}
                 devices={pushDevices}
                 currentEndpoint={currentPushEndpoint}
                 onUpdateConfig={(patch) =>
@@ -15724,14 +16053,22 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                     />
                     <input
                       type="text"
-                      placeholder="Buscar clientes por nome ou CPF..."
+                      data-testid="clients-search-input"
+                      aria-label="Buscar clientes por nome, CPF ou telefone"
+                      placeholder="Buscar clientes por nome, CPF ou telefone..."
                       value={searchTerm}
                       onChange={(e) => setSearchTerm(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Escape" && searchTerm) {
+                          setSearchTerm("");
+                        }
+                      }}
                       className="w-full pl-10 pr-9 py-2 border border-slate-300 rounded-lg focus:ring-2 focus:ring-yellow-500 outline-none transition-all"
                     />
                     {searchTerm && (
                       <button
                         type="button"
+                        data-testid="clients-search-clear-btn"
                         onClick={() => setSearchTerm("")}
                         title="Limpar busca"
                         aria-label="Limpar busca"
@@ -16014,7 +16351,10 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                       </div>
                     )}
                     <div className="px-6 py-3 bg-slate-50/80 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
-                      <div className="text-xs font-medium text-slate-600">
+                      <div
+                        data-testid="clients-search-count"
+                        className="text-xs font-medium text-slate-600"
+                      >
                         {displayedClients.length === registeredClientsCount ? (
                           <span>
                             <strong className="text-slate-800">
@@ -16269,17 +16609,28 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                             searchMatchedClients.length > 0 &&
                             hasActiveDropdownFilters
                           ? `Encontramos ${searchMatchedClients.length} cliente(s) com essa busca, mas os filtros de Status/Mês/Ano estão ocultando o resultado.`
-                          : "Tente buscar por outro nome ou CPF."}
+                          : "Tente buscar por outro nome, CPF ou telefone."}
                     </p>
-                    {hasActiveDropdownFilters && (
-                      <button
-                        type="button"
-                        onClick={resetClientesDropdownFilters}
-                        className="mt-4 px-4 py-2 rounded-lg bg-yellow-500 hover:bg-yellow-600 text-slate-900 font-semibold text-sm transition-colors"
-                      >
-                        Limpar filtros (Status / Mês / Ano)
-                      </button>
-                    )}
+                    <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
+                      {searchTerm.trim() && (
+                        <button
+                          type="button"
+                          onClick={() => setSearchTerm("")}
+                          className="px-4 py-2 rounded-lg bg-slate-200 hover:bg-slate-300 text-slate-800 font-semibold text-sm transition-colors"
+                        >
+                          Limpar busca
+                        </button>
+                      )}
+                      {hasActiveDropdownFilters && (
+                        <button
+                          type="button"
+                          onClick={resetClientesDropdownFilters}
+                          className="px-4 py-2 rounded-lg bg-yellow-500 hover:bg-yellow-600 text-slate-900 font-semibold text-sm transition-colors"
+                        >
+                          Limpar filtros (Status / Mês / Ano)
+                        </button>
+                      )}
+                    </div>
                   </div>
                 )}
                   </>
@@ -16958,6 +17309,24 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                                 ? "Envio Automático via API/Webhook"
                                 : "Fila WhatsApp Business"}
                             </span>
+                            {(() => {
+                              const bhCheck = shouldBlockByBusinessHours(
+                                adminSettings.businessHoursConfig,
+                                "reminder",
+                                getBrazilTimeHHMM(),
+                                getBrazilDayOfWeek(),
+                              );
+                              if (!bhCheck.blocked) return null;
+                              return (
+                                <span
+                                  data-testid="lembretes-business-hours-blocked-badge"
+                                  className="px-2 py-0.5 rounded-md text-[11px] font-bold bg-amber-100 text-amber-900 border border-amber-300"
+                                  title={bhCheck.reason}
+                                >
+                                  Fora do Horário Comercial ({bhCheck.status.windowLabel})
+                                </span>
+                              );
+                            })()}
                           </div>
                           <div className="flex flex-wrap items-center gap-3 text-xs text-slate-600 mt-1 tabular-nums">
                             <span>
@@ -17291,7 +17660,20 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                                             )}
                                             target="_blank"
                                             rel="noopener noreferrer"
-                                            onClick={() => {
+                                            onClick={(e) => {
+                                              const bhCheck =
+                                                shouldBlockByBusinessHours(
+                                                  adminSettingsRef.current
+                                                    .businessHoursConfig,
+                                                  "reminder",
+                                                  getBrazilTimeHHMM(),
+                                                  getBrazilDayOfWeek(),
+                                                );
+                                              if (bhCheck.blocked) {
+                                                e.preventDefault();
+                                                toast.warning(bhCheck.reason);
+                                                return;
+                                              }
                                               if (log.status !== "enviado") {
                                                 handleUpdateWaScheduleItem(
                                                   log.id,

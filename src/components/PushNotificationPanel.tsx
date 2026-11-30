@@ -34,6 +34,10 @@ import {
   normalizePushConfig,
   updatePushAlertPreference,
 } from "../utils/pushNotifications";
+import {
+  BusinessHoursConfig,
+  shouldBlockByBusinessHours,
+} from "../utils/businessHours";
 import { getBrazilTimeHHMM } from "../utils/whatsappReminders";
 
 interface PushNotificationPanelProps {
@@ -55,6 +59,7 @@ interface PushNotificationPanelProps {
   } | null;
   pushConfig: PushNotificationConfig;
   quietHoursConfig?: QuietHoursConfig;
+  businessHoursConfig?: BusinessHoursConfig;
   devices: PushDeviceSummary[];
   currentEndpoint: string | null;
   onUpdateConfig: (patch: Partial<PushNotificationConfig>) => void;
@@ -97,6 +102,7 @@ export const PushNotificationPanel: React.FC<PushNotificationPanelProps> = ({
   lastNewClientTestResult,
   pushConfig,
   quietHoursConfig,
+  businessHoursConfig,
   devices,
   currentEndpoint,
   onUpdateConfig,
@@ -278,6 +284,27 @@ export const PushNotificationPanel: React.FC<PushNotificationPanelProps> = ({
               </div>
             </div>
           )}
+
+        {(() => {
+          const bhCheck = shouldBlockByBusinessHours(
+            businessHoursConfig,
+            "notification",
+            nowHHMM,
+            todayDow,
+          );
+          if (!bhCheck.blocked) return null;
+          return (
+            <div className="flex items-start gap-2.5 px-3.5 py-2.5 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900">
+              <Clock size={16} className="text-amber-600 shrink-0 mt-0.5" />
+              <div>
+                <span className="font-bold">
+                  Fora do Horário Comercial ({bhCheck.status.windowLabel} · {bhCheck.status.daysSummary}):
+                </span>{" "}
+                o disparo de notificações push e lembretes está bloqueado fora do expediente configurado. Os testes manuais de diagnóstico permanecem liberados.
+              </div>
+            </div>
+          );
+        })()}
 
         {/* Diagnóstico e Verificação de Permissões do Navegador */}
         <div className="bg-white border border-slate-200 rounded-xl p-4 space-y-4">
