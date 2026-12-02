@@ -120,6 +120,12 @@ import {
 import { FeriadosManagementPanel } from "./components/FeriadosManagementPanel";
 import { ReminderLeadTimePanel } from "./components/ReminderLeadTimePanel";
 import { BusinessHoursPanel } from "./components/BusinessHoursPanel";
+import { PaymentPromiseReminderPanel } from "./components/PaymentPromiseReminderPanel";
+import {
+  DEFAULT_PROMISE_REMINDER_TEMPLATE,
+  normalizePaymentPromiseReminders,
+  PaymentPromiseReminder,
+} from "./utils/paymentPromiseReminders";
 import {
   BusinessHoursConfig,
   DEFAULT_BUSINESS_HOURS_CONFIG,
@@ -1193,6 +1199,8 @@ export default function App() {
     businessHoursConfig: {
       ...DEFAULT_BUSINESS_HOURS_CONFIG,
     } as BusinessHoursConfig,
+    msgLembretePromessaPagamento: DEFAULT_PROMISE_REMINDER_TEMPLATE,
+    paymentPromiseReminders: [] as PaymentPromiseReminder[],
   });
   const adminSettingsRef = useRef(adminSettings);
   useEffect(() => {
@@ -1207,6 +1215,17 @@ export default function App() {
   const [savedBusinessHoursSnapshot, setSavedBusinessHoursSnapshot] = useState(
     () => JSON.stringify(DEFAULT_BUSINESS_HOURS_CONFIG),
   );
+  const [isSavingPromiseReminder, setIsSavingPromiseReminder] = useState(false);
+  const [savedPromiseTemplateSnapshot, setSavedPromiseTemplateSnapshot] =
+    useState<string>(DEFAULT_PROMISE_REMINDER_TEMPLATE);
+  const hasUnsavedPromiseTemplateChanges =
+    String(adminSettings.msgLembretePromessaPagamento ?? "") !==
+    savedPromiseTemplateSnapshot;
+  const hasUnsavedPromiseTemplateChangesRef = useRef(false);
+  useEffect(() => {
+    hasUnsavedPromiseTemplateChangesRef.current =
+      hasUnsavedPromiseTemplateChanges;
+  }, [hasUnsavedPromiseTemplateChanges]);
   setActiveFeriadosConfig(adminSettings.feriadosConfig);
 
   const [holidaysPreviewYear, setHolidaysPreviewYear] = useState(() =>
@@ -2084,6 +2103,139 @@ export default function App() {
     }
   };
 
+  const handleSavePromiseTemplate = async () => {
+    const templateToSave =
+      String(adminSettingsRef.current.msgLembretePromessaPagamento || "").trim() ||
+      DEFAULT_PROMISE_REMINDER_TEMPLATE;
+    const nextSettings = {
+      ...adminSettingsRef.current,
+      msgLembretePromessaPagamento: templateToSave,
+    };
+    setAdminSettings(nextSettings);
+    if (!adminToken) return;
+    setIsSavingPromiseReminder(true);
+    try {
+      const res = await fetch("/api/settings", {
+        method: "PUT",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${adminToken}`,
+        },
+        body: JSON.stringify(nextSettings),
+      });
+      if (res.ok) {
+        setSavedPromiseTemplateSnapshot(templateToSave);
+        toast.success("Modelo de lembrete de promessa salvo com sucesso!");
+      } else {
+        toast.error("Não foi possível salvar o modelo de promessa.");
+      }
+    } catch {
+      toast.error("Erro de conexão ao salvar o modelo de promessa.");
+    } finally {
+      setIsSavingPromiseReminder(false);
+    }
+  };
+
+  const handleSavePromiseRemindersList = async (
+    nextList: PaymentPromiseReminder[],
+    successMessage?: string,
+  ): Promise<boolean> => {
+    const normalizedList = normalizePaymentPromiseReminders(nextList);
+    const nextSettings = {
+      ...adminSettingsRef.current,
+      paymentPromiseReminders: normalizedList,
+    };
+    setAdminSettings(nextSettings);
+    if (!adminToken) return false;
+    setIsSavingPromiseReminder(true);
+    try {
+      const res = await fetch("/api/settings", {
+        method: "PUT",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${adminToken}`,
+        },
+        body: JSON.stringify(nextSettings),
+      });
+      if (res.ok) {
+        toast.success(
+          successMessage || "Lembretes de promessa atualizados com sucesso!",
+        );
+        return true;
+      } else {
+        toast.error("Não foi possível salvar o lembrete de promessa.");
+        return false;
+      }
+    } catch {
+      toast.error("Erro de conexão ao salvar o lembrete de promessa.");
+      return false;
+    } finally {
+      setIsSavingPromiseReminder(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!adminToken) return;
+    const promises = adminSettings.paymentPromiseReminders || [];
+    if (promises.length === 0) return;
+
+    const bhCheck = shouldBlockByBusinessHours(
+      adminSettingsRef.current.businessHoursConfig,
+      "notification",
+      getBrazilTimeHHMM(),
+      getBrazilDayOfWeek(),
+    );
+    if (bhCheck.blocked) return;
+
+    const todayISO = getBrazilTodayISO();
+    const duePromises = promises.filter(
+      (p) => p.status === "pendente" && p.promisedDateISO <= todayISO,
+    );
+    if (duePromises.length === 0) return;
+
+    let notifiedMap: Record<string, string> = {};
+    try {
+      const raw = localStorage.getItem("gm_promise_reminder_notified_ids");
+      if (raw) notifiedMap = JSON.parse(raw) || {};
+    } catch {}
+
+    const newlyDue = duePromises.filter((p) => notifiedMap[p.id] !== todayISO);
+    if (newlyDue.length === 0) return;
+
+    newlyDue.forEach((p) => {
+      notifiedMap[p.id] = todayISO;
+    });
+    try {
+      localStorage.setItem(
+        "gm_promise_reminder_notified_ids",
+        JSON.stringify(notifiedMap),
+      );
+    } catch {}
+
+    const nowIso = new Date().toISOString();
+    const newNotifs: AdminNotification[] = newlyDue.slice(0, 5).map((p) => ({
+      id: `promise-due-${p.id}-${todayISO}`,
+      type: "info",
+      title: `Promessa de Pagamento: ${p.clientName}`,
+      message: `${p.referencia} combinada para ${p.promisedDateISO.split("-").reverse().join("/")} (${p.diasAtraso} dia(s) × ${p.dailyRatePercent}% = R$ ${p.valorFinalPromessa.toFixed(2).replace(".", ",")}).`,
+      clientId: p.clientId,
+      clientName: p.clientName,
+      timestamp: nowIso,
+      read: false,
+    }));
+
+    setAdminNotifications((prev) => {
+      const existingIds = new Set(prev.map((n) => n.id));
+      const uniqueNew = newNotifs.filter((n) => !existingIds.has(n.id));
+      if (uniqueNew.length === 0) return prev;
+      const merged = [...uniqueNew, ...prev].slice(0, 50);
+      try {
+        localStorage.setItem("gm_admin_notifications", JSON.stringify(merged));
+      } catch {}
+      return merged;
+    });
+  }, [adminToken, adminSettings.paymentPromiseReminders]);
+
   const handleSaveQuietHoursConfig = async (
     overrideConfig?: QuietHoursConfig,
     successMessage?: string,
@@ -2826,9 +2978,20 @@ export default function App() {
             businessHoursConfig: normalizeBusinessHoursConfig(
               settings.businessHoursConfig,
             ),
+            msgLembretePromessaPagamento:
+              typeof settings.msgLembretePromessaPagamento === "string" &&
+              settings.msgLembretePromessaPagamento.trim()
+                ? settings.msgLembretePromessaPagamento
+                : DEFAULT_PROMISE_REMINDER_TEMPLATE,
+            paymentPromiseReminders: normalizePaymentPromiseReminders(
+              settings.paymentPromiseReminders,
+            ),
           };
           setSavedBusinessHoursSnapshot(
             JSON.stringify(mergedServerSettings.businessHoursConfig),
+          );
+          setSavedPromiseTemplateSnapshot(
+            mergedServerSettings.msgLembretePromessaPagamento,
           );
           setAdminSettings((prev) => {
             if (hasUnsavedWaChangesRef.current) {
@@ -2846,11 +3009,23 @@ export default function App() {
                 msgLembreteRecadastro: prev.msgLembreteRecadastro,
                 msgTelefones: prev.msgTelefones,
                 customWhatsAppTemplates: prev.customWhatsAppTemplates,
+                ...(hasUnsavedPromiseTemplateChangesRef.current
+                  ? {
+                      msgLembretePromessaPagamento:
+                        prev.msgLembretePromessaPagamento,
+                    }
+                  : {}),
               };
             }
             return {
               ...prev,
               ...mergedServerSettings,
+              ...(hasUnsavedPromiseTemplateChangesRef.current
+                ? {
+                    msgLembretePromessaPagamento:
+                      prev.msgLembretePromessaPagamento,
+                  }
+                : {}),
             };
           });
           setLastSavedWaSnapshot(extractWaSettingsSnapshot(mergedServerSettings));
@@ -11118,6 +11293,50 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                   />
                 );
               })()}
+
+              <PaymentPromiseReminderPanel
+                clients={clients}
+                templateText={
+                  adminSettings.msgLembretePromessaPagamento ||
+                  DEFAULT_PROMISE_REMINDER_TEMPLATE
+                }
+                reminders={adminSettings.paymentPromiseReminders || []}
+                hasUnsavedTemplateChanges={hasUnsavedPromiseTemplateChanges}
+                isSaving={isSavingPromiseReminder}
+                onChangeTemplate={(text) =>
+                  setAdminSettings((prev) => ({
+                    ...prev,
+                    msgLembretePromessaPagamento: text,
+                  }))
+                }
+                onSaveTemplate={handleSavePromiseTemplate}
+                onSaveRemindersList={handleSavePromiseRemindersList}
+                onSendWhatsApp={(phone, message, clientName) => {
+                  const bhCheck = shouldBlockByBusinessHours(
+                    adminSettingsRef.current.businessHoursConfig,
+                    "reminder",
+                    getBrazilTimeHHMM(),
+                    getBrazilDayOfWeek(),
+                  );
+                  if (bhCheck.blocked) {
+                    toast.warning(
+                      bhCheck.reason ||
+                        "Envio bloqueado pelo Horário Comercial configurado.",
+                    );
+                    return false;
+                  }
+                  const digits = String(phone || "").replace(/\D/g, "");
+                  if (digits.length >= 10) {
+                    return launchWhatsAppBusiness(phone, message);
+                  }
+                  openManualWhatsAppSend(
+                    clientName || "Cliente",
+                    message,
+                    phone || "",
+                  );
+                  return false;
+                }}
+              />
 
               {(() => {
                 const customTemplates =

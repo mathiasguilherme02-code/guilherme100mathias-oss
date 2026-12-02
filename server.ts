@@ -46,6 +46,10 @@ import {
   isWithinBusinessHours,
   shouldBlockByBusinessHours,
 } from './src/utils/businessHours';
+import {
+  DEFAULT_PROMISE_REMINDER_TEMPLATE,
+  normalizePaymentPromiseReminders,
+} from './src/utils/paymentPromiseReminders';
 
 dotenv.config();
 
@@ -934,6 +938,8 @@ const buildDefaultSettings = () => ({
   diasLembreteAntecipado: '3',
   ...DEFAULT_WHATSAPP_TEMPLATES,
   msgLembreteRecadastro: DEFAULT_DATA_UPDATE_TEMPLATE,
+  msgLembretePromessaPagamento: DEFAULT_PROMISE_REMINDER_TEMPLATE,
+  paymentPromiseReminders: [] as any[],
   msgTelefones: {} as Record<string, string>,
   customWhatsAppTemplates: [] as any[],
   whatsappAppMode: 'business',
@@ -984,6 +990,14 @@ const normalizeLoadedSettings = (raw: any) => {
   data.newClientAlertConfig = normalizeNewClientAlertConfig(data.newClientAlertConfig);
   data.quietHoursConfig = normalizeQuietHoursConfig(data.quietHoursConfig);
   data.businessHoursConfig = normalizeBusinessHoursConfig(data.businessHoursConfig);
+  data.msgLembretePromessaPagamento =
+    typeof data.msgLembretePromessaPagamento === 'string' &&
+    data.msgLembretePromessaPagamento.trim()
+      ? data.msgLembretePromessaPagamento
+      : DEFAULT_PROMISE_REMINDER_TEMPLATE;
+  data.paymentPromiseReminders = normalizePaymentPromiseReminders(
+    data.paymentPromiseReminders,
+  );
   return data;
 };
 
@@ -1064,6 +1078,8 @@ app.put("/api/settings", requireAdmin, async (req, res) => {
       msgLembreteConfirmacao,
       msgLembreteVencido,
       msgLembreteRecadastro,
+      msgLembretePromessaPagamento,
+      paymentPromiseReminders,
       msgTelefones,
       customWhatsAppTemplates,
       whatsappAppMode,
@@ -1153,6 +1169,22 @@ app.put("/api/settings", requireAdmin, async (req, res) => {
       ...(msgLembreteConfirmacao !== undefined ? { msgLembreteConfirmacao } : {}),
       ...(msgLembreteVencido !== undefined ? { msgLembreteVencido } : {}),
       ...(msgLembreteRecadastro !== undefined ? { msgLembreteRecadastro } : {}),
+      ...(msgLembretePromessaPagamento !== undefined
+        ? {
+            msgLembretePromessaPagamento:
+              typeof msgLembretePromessaPagamento === 'string' &&
+              msgLembretePromessaPagamento.trim()
+                ? msgLembretePromessaPagamento
+                : DEFAULT_PROMISE_REMINDER_TEMPLATE,
+          }
+        : {}),
+      ...(paymentPromiseReminders !== undefined
+        ? {
+            paymentPromiseReminders: normalizePaymentPromiseReminders(
+              paymentPromiseReminders,
+            ),
+          }
+        : {}),
       ...(msgTelefones && typeof msgTelefones === 'object' && !Array.isArray(msgTelefones)
         ? {
             msgTelefones: Object.fromEntries(
