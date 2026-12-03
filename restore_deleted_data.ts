@@ -2,21 +2,22 @@ import admin from 'firebase-admin';
 import fs from 'fs';
 import path from 'path';
 
-function getFirestoreDb() {
-  if (!admin.apps.length) {
-    let serviceAccount: any = null;
-    const keyPath = path.join(process.cwd(), 'serviceAccountKey.json');
-    if (fs.existsSync(keyPath)) {
-      serviceAccount = JSON.parse(fs.readFileSync(keyPath, 'utf8'));
-    } else if (process.env.FIREBASE_SERVICE_ACCOUNT_KEY || process.env.FIREBASE_SERVICE_ACCOUNT) {
-      const rawEnvSa = process.env.FIREBASE_SERVICE_ACCOUNT_KEY || process.env.FIREBASE_SERVICE_ACCOUNT;
-      serviceAccount = typeof rawEnvSa === 'string' ? JSON.parse(rawEnvSa) : rawEnvSa;
-    }
-    if (!serviceAccount) {
-      throw new Error("Credenciais do Firebase não configuradas. Configure FIREBASE_SERVICE_ACCOUNT ou forneça serviceAccountKey.json.");
-    }
-    admin.initializeApp({ credential: admin.credential.cert(serviceAccount) });
+function getOptionalFirestoreDb(): FirebaseFirestore.Firestore | null {
+  if (admin.apps.length) {
+    return admin.firestore();
   }
+  let serviceAccount: any = null;
+  const keyPath = path.join(process.cwd(), 'serviceAccountKey.json');
+  if (fs.existsSync(keyPath)) {
+    serviceAccount = JSON.parse(fs.readFileSync(keyPath, 'utf8'));
+  } else if (process.env.FIREBASE_SERVICE_ACCOUNT_KEY || process.env.FIREBASE_SERVICE_ACCOUNT) {
+    const rawEnvSa = process.env.FIREBASE_SERVICE_ACCOUNT_KEY || process.env.FIREBASE_SERVICE_ACCOUNT;
+    serviceAccount = typeof rawEnvSa === 'string' ? JSON.parse(rawEnvSa) : rawEnvSa;
+  }
+  if (!serviceAccount) {
+    return null;
+  }
+  admin.initializeApp({ credential: admin.credential.cert(serviceAccount) });
   return admin.firestore();
 }
 
@@ -30,12 +31,12 @@ export async function restoreDeletedSimulations(
   dryRun = false,
   options: RestoreOptions = {}
 ) {
-  const db = getFirestoreDb();
+  const db = getOptionalFirestoreDb();
   const targetDate = options.data || "2026-11-07";
   const horaInicio = options.horaInicio || "16:00";
   const horaFim = options.horaFim || "16:43";
 
-  console.log(`=== RESTORE SCRIPT (dryRun: ${dryRun}) for Date: ${targetDate}, Range: ${horaInicio} to ${horaFim} ===`);
+  console.log(`=== RESTORE SCRIPT (dryRun: ${dryRun}, mode: ${db ? 'firestore' : 'local'}) for Date: ${targetDate}, Range: ${horaInicio} to ${horaFim} ===`);
 
   const details: string[] = [];
   let restoredCount = 0;
@@ -53,6 +54,16 @@ export async function restoreDeletedSimulations(
     isHistoricalTarget &&
     startMinutes <= histEndMinutes &&
     endMinutes >= histStartMinutes;
+
+  const dataJsonPath = path.join(process.cwd(), 'data.json');
+  let localStore: any = null;
+  if (!db && fs.existsSync(dataJsonPath)) {
+    try {
+      localStore = JSON.parse(fs.readFileSync(dataJsonPath, 'utf8'));
+    } catch {
+      localStore = null;
+    }
+  }
 
   if (overlapsHistorical) {
     let historicalData: any = null;
@@ -88,11 +99,23 @@ export async function restoreDeletedSimulations(
         const backupClient = historicalData[t.id];
         if (!backupClient) continue;
 
-        const currentDocRef = db.collection('clients').doc(t.id);
-        const currentDocSnap = await currentDocRef.get();
-        if (!currentDocSnap.exists) continue;
+        let currentData: any = null;
+        let currentDocRef: FirebaseFirestore.DocumentReference | null = null;
+        let localIdx = -1;
 
-        const currentData = currentDocSnap.data() || {};
+        if (db) {
+          currentDocRef = db.collection('clients').doc(t.id);
+          const currentDocSnap = await currentDocRef.get();
+          if (!currentDocSnap.exists) continue;
+          currentData = currentDocSnap.data() || {};
+        } else if (Array.isArray(localStore?.mockClients)) {
+          localIdx = localStore.mockClients.findIndex((c: any) => c.id === t.id);
+          if (localIdx === -1) continue;
+          currentData = localStore.mockClients[localIdx] || {};
+        } else {
+          continue;
+        }
+
         let curDados = currentData.dados;
         if (typeof curDados === 'string') {
           try { curDados = JSON.parse(curDados); } catch (e) {}
@@ -106,7 +129,17 @@ export async function restoreDeletedSimulations(
             if (curSims[1]) {
               curSims[1].anotacoes = expectedNote;
               if (!dryRun) {
-                await currentDocRef.update({ 'dados.simulacoes': curSims });
+                if (db && currentDocRef) {
+                  await currentDocRef.update({ 'dados.simulacoes': curSims });
+                } else if (localStore && localIdx !== -1) {
+                  localStore.mockClients[localIdx] = {
+                    ...localStore.mockClients[localIdx],
+                    simulacoes: curSims,
+                  };
+                  if (localStore.mockClients[localIdx].dados && typeof localStore.mockClients[localIdx].dados === 'object') {
+                    localStore.mockClients[localIdx].dados.simulacoes = curSims;
+                  }
+                }
               }
               restoredCount++;
               details.push(`Anotação de Fernando da Silva Alves Monteiro restaurada com sucesso.`);
@@ -121,7 +154,6 @@ export async function restoreDeletedSimulations(
         const expectedSims = backupClient.simulacoes || [];
         if (expectedSims.length > 0) {
           const simToRestore = expectedSims[0];
-          // Check if this simulation already exists in current
           const alreadyPresent = curSims.some(
             (s: any) =>
               s.prazo === simToRestore.prazo &&
@@ -132,7 +164,17 @@ export async function restoreDeletedSimulations(
           if (!alreadyPresent) {
             const newSims = [simToRestore, ...curSims];
             if (!dryRun) {
-              await currentDocRef.update({ 'dados.simulacoes': newSims });
+              if (db && currentDocRef) {
+                await currentDocRef.update({ 'dados.simulacoes': newSims });
+              } else if (localStore && localIdx !== -1) {
+                localStore.mockClients[localIdx] = {
+                  ...localStore.mockClients[localIdx],
+                  simulacoes: newSims,
+                };
+                if (localStore.mockClients[localIdx].dados && typeof localStore.mockClients[localIdx].dados === 'object') {
+                  localStore.mockClients[localIdx].dados.simulacoes = newSims;
+                }
+              }
             }
             restoredCount++;
             details.push(`Empréstimo de ${t.name} (R$ ${simToRestore.valorSolicitado || simToRestore.valorEmprestimo}, ${simToRestore.prazo}) restaurado com sucesso.`);
@@ -144,54 +186,62 @@ export async function restoreDeletedSimulations(
     }
   }
 
-  // 2. Query dynamic audit_history collection for any deletions/changes matching target window
-  try {
-    const auditSnap = await db.collection('audit_history').get();
-    for (const doc of auditSnap.docs) {
-      const entry = doc.data();
-      const entryDate = entry.data || (entry.timestamp ? entry.timestamp.split('T')[0] : '');
-      const entryHora = entry.hora || (entry.timestamp ? entry.timestamp.split('T')[1]?.slice(0, 5) : '');
+  if (!db && localStore && restoredCount > 0 && !dryRun) {
+    fs.writeFileSync(dataJsonPath, JSON.stringify(localStore, null, 2));
+  }
 
-      if (entryDate === targetDate && entryHora) {
-        const entryMinutes = parseMinutes(entryHora);
-        if (entryMinutes >= startMinutes && entryMinutes <= endMinutes) {
-          if (entry.type === 'client_deleted' && entry.clientId && entry.clientData) {
-            if (!dryRun) {
-              await db.collection('clients').doc(entry.clientId).set(entry.clientData);
-            }
-            restoredCount++;
-            details.push(`Cliente ${entry.clientData?.nomeCompleto || entry.clientId} restaurado.`);
-          } else if (entry.type === 'simulation_or_note_modified' && entry.clientId && entry.previousSimulacoes) {
-            if (!dryRun) {
-              const cRef = db.collection('clients').doc(entry.clientId);
-              const cSnap = await cRef.get();
-              if (cSnap.exists) {
-                await cRef.update({ 'dados.simulacoes': entry.previousSimulacoes });
+  // 2. Query dynamic audit_history collection for any deletions/changes matching target window
+  if (db) {
+    try {
+      const auditSnap = await db.collection('audit_history').get();
+      for (const doc of auditSnap.docs) {
+        const entry = doc.data();
+        const entryDate = entry.data || (entry.timestamp ? entry.timestamp.split('T')[0] : '');
+        const entryHora = entry.hora || (entry.timestamp ? entry.timestamp.split('T')[1]?.slice(0, 5) : '');
+
+        if (entryDate === targetDate && entryHora) {
+          const entryMinutes = parseMinutes(entryHora);
+          if (entryMinutes >= startMinutes && entryMinutes <= endMinutes) {
+            if (entry.type === 'client_deleted' && entry.clientId && entry.clientData) {
+              if (!dryRun) {
+                await db.collection('clients').doc(entry.clientId).set(entry.clientData);
               }
+              restoredCount++;
+              details.push(`Cliente ${entry.clientData?.nomeCompleto || entry.clientId} restaurado.`);
+            } else if (entry.type === 'simulation_or_note_modified' && entry.clientId && entry.previousSimulacoes) {
+              if (!dryRun) {
+                const cRef = db.collection('clients').doc(entry.clientId);
+                const cSnap = await cRef.get();
+                if (cSnap.exists) {
+                  await cRef.update({ 'dados.simulacoes': entry.previousSimulacoes });
+                }
+              }
+              restoredCount++;
+              details.push(`Simulações/anotações de ${entry.clientName || entry.clientId} restauradas ao estado anterior.`);
             }
-            restoredCount++;
-            details.push(`Simulações/anotações de ${entry.clientName || entry.clientId} restauradas ao estado anterior.`);
           }
         }
       }
+    } catch (e) {
+      console.warn("Could not query audit_history:", e);
     }
-  } catch (e) {
-    console.warn("Could not query audit_history:", e);
-  }
 
-  // 3. Save log in restoration_logs collection
-  if (!dryRun) {
-    try {
-      await db.collection('restoration_logs').add({
-        data: targetDate,
-        horaInicio,
-        horaFim,
-        timestamp: new Date().toISOString(),
-        restoredCount,
-        details,
-        status: "concluido"
-      });
-    } catch (e) {}
+    // 3. Save log in restoration_logs collection
+    if (!dryRun) {
+      try {
+        await db.collection('restoration_logs').add({
+          data: targetDate,
+          horaInicio,
+          horaFim,
+          timestamp: new Date().toISOString(),
+          restoredCount,
+          details,
+          status: "concluido"
+        });
+      } catch (e) {}
+    }
+  } else if (details.length === 0) {
+    details.push("Armazenamento local ativo: nenhum registro pendente de restauração encontrado para o período informado.");
   }
 
   const message =

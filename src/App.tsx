@@ -1226,7 +1226,9 @@ export default function App() {
     hasUnsavedPromiseTemplateChangesRef.current =
       hasUnsavedPromiseTemplateChanges;
   }, [hasUnsavedPromiseTemplateChanges]);
-  setActiveFeriadosConfig(adminSettings.feriadosConfig);
+  useEffect(() => {
+    setActiveFeriadosConfig(adminSettings.feriadosConfig);
+  }, [adminSettings.feriadosConfig]);
 
   const [holidaysPreviewYear, setHolidaysPreviewYear] = useState(() =>
     new Date().getFullYear(),
@@ -2845,7 +2847,9 @@ export default function App() {
   const deleteChat = async (clientId: string) => {
     if (!adminToken) return;
 
-    const chatToRestore = adminChats.find((c) => c.clientId === clientId);
+    const chatToRestore = adminChats.find(
+      (c) => c.clientId === clientId || c.id === clientId,
+    );
     const messagesToRestore = [...chatMessages];
 
     try {
@@ -3520,6 +3524,13 @@ export default function App() {
         // Revert on failure
         setChatMessages((prev) => prev.filter((m) => m.id !== tempId));
         console.error("Failed to send message");
+      } else {
+        const saved = await res.json().catch(() => null);
+        if (saved?.id) {
+          setChatMessages((prev) =>
+            prev.map((m) => (m.id === tempId ? { ...m, ...saved } : m)),
+          );
+        }
       }
     } catch (error) {
       console.error("Error sending message:", error);
@@ -8570,7 +8581,9 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
             body: JSON.stringify(clientToDeleteData),
           });
           if (revertRes.ok) {
-            setClients([...clients, clientToDeleteData]);
+            setClients((prev) =>
+              prev.some((c) => c.id === id) ? prev : [...prev, clientToDeleteData],
+            );
           }
         });
       } else {
@@ -8600,7 +8613,26 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
       }
       if (settingsRes.ok) {
         const fullSettings = await settingsRes.json();
-        setAdminSettings((prev) => ({ ...prev, ...fullSettings }));
+        const normalizedBusinessHours = normalizeBusinessHoursConfig(
+          fullSettings.businessHoursConfig,
+        );
+        const normalizedPromiseTemplate =
+          typeof fullSettings.msgLembretePromessaPagamento === "string" &&
+          fullSettings.msgLembretePromessaPagamento.trim()
+            ? fullSettings.msgLembretePromessaPagamento
+            : DEFAULT_PROMISE_REMINDER_TEMPLATE;
+        setSavedBusinessHoursSnapshot(JSON.stringify(normalizedBusinessHours));
+        setSavedPromiseTemplateSnapshot(normalizedPromiseTemplate);
+        setAdminSettings((prev) => ({
+          ...prev,
+          ...fullSettings,
+          businessHoursConfig: normalizedBusinessHours,
+          msgLembretePromessaPagamento: normalizedPromiseTemplate,
+          paymentPromiseReminders: normalizePaymentPromiseReminders(
+            fullSettings.paymentPromiseReminders,
+          ),
+          feriadosConfig: normalizeFeriadosConfig(fullSettings.feriadosConfig),
+        }));
       }
       setView("admin");
       setAdminPassword("");
@@ -9660,7 +9692,7 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
           if (updatedClient.dados) {
             updatedClient.dados.retiradas = updatedClient.retiradas;
           }
-          await fetch(`/api/clients/${adminClient.id}`, {
+          const putRes = await fetch(`/api/clients/${adminClient.id}`, {
             method: "PUT",
             headers: {
               "Content-Type": "application/json",
@@ -9668,6 +9700,9 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
             },
             body: JSON.stringify(updatedClient),
           });
+          if (!putRes.ok) {
+            throw new Error("Falha ao atualizar movimentação");
+          }
           setClients((prev) =>
             prev.map((c) => (c.id === adminClient.id ? updatedClient : c)),
           );
@@ -9677,9 +9712,9 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
             nomeCompleto: "Admin Transactions",
             cpf: "00000000000",
             dataCadastro: getLocalISODateTime(),
-            dados: { retiradas: [transaction] },
+            retiradas: [transaction],
           };
-          await fetch("/api/clients", {
+          const postRes = await fetch("/api/clients", {
             method: "POST",
             headers: {
               "Content-Type": "application/json",
@@ -9687,7 +9722,13 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
             },
             body: JSON.stringify(newAdminClient),
           });
-          setClients([...clients, newAdminClient]);
+          if (!postRes.ok) {
+            throw new Error("Falha ao salvar movimentação");
+          }
+          setClients((prev) => [
+            ...prev.filter((c) => c.id !== newAdminClient.id),
+            newAdminClient,
+          ]);
         }
         setNewRetirada({
           valor: "",
@@ -16139,30 +16180,38 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                                     value={sim.anotacoes || ""}
                                     onChange={(e) => {
                                       const newValue = e.target.value;
+                                      const targetId = selectedClient.id;
+                                      const applyNotesUpdate = (clientItem: any) => {
+                                        const clientSimulacoes =
+                                          clientItem.simulacoes ||
+                                          (clientItem.simulacao
+                                            ? [clientItem.simulacao]
+                                            : []);
+                                        const updatedSimulacoes = [
+                                          ...clientSimulacoes,
+                                        ];
+                                        if (updatedSimulacoes[simIndex]) {
+                                          updatedSimulacoes[simIndex] = {
+                                            ...updatedSimulacoes[simIndex],
+                                            anotacoes: newValue,
+                                          };
+                                        }
+                                        return {
+                                          ...clientItem,
+                                          simulacoes: updatedSimulacoes,
+                                        };
+                                      };
+                                      setSelectedClient((prev: any) =>
+                                        prev && prev.id === targetId
+                                          ? applyNotesUpdate(prev)
+                                          : prev,
+                                      );
                                       setClients((prev) =>
-                                        prev.map((c) => {
-                                          if (c.id === selectedClient.id) {
-                                            const clientSimulacoes =
-                                              c.simulacoes ||
-                                              (c.simulacao
-                                                ? [c.simulacao]
-                                                : []);
-                                            const updatedSimulacoes = [
-                                              ...clientSimulacoes,
-                                            ];
-                                            updatedSimulacoes[simIndex] = {
-                                              ...updatedSimulacoes[simIndex],
-                                              anotacoes: newValue,
-                                            };
-                                            const updatedClient = {
-                                              ...c,
-                                              simulacoes: updatedSimulacoes,
-                                            };
-                                            setSelectedClient(updatedClient);
-                                            return updatedClient;
-                                          }
-                                          return c;
-                                        }),
+                                        prev.map((c) =>
+                                          c.id === targetId
+                                            ? applyNotesUpdate(c)
+                                            : c,
+                                        ),
                                       );
                                     }}
                                     onBlur={async () => {
@@ -19837,11 +19886,19 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                     <div className="bg-white border-b border-slate-200 p-4 flex justify-between items-center">
                       <div className="flex items-center gap-3">
                         <div className="w-10 h-10 rounded-full bg-yellow-100 flex items-center justify-center text-yellow-700 font-bold">
-                          {selectedClient.nomeCompleto.charAt(0).toUpperCase()}
+                          {(
+                            selectedClient.nomeCompleto ||
+                            selectedClient.nome ||
+                            "C"
+                          )
+                            .charAt(0)
+                            .toUpperCase()}
                         </div>
                         <div>
                           <h3 className="font-bold text-slate-800">
-                            {selectedClient.nomeCompleto}
+                            {selectedClient.nomeCompleto ||
+                              selectedClient.nome ||
+                              "Cliente"}
                           </h3>
                           <p className="text-xs text-slate-500">
                             CPF: {selectedClient.cpf}

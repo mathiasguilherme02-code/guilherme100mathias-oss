@@ -98,7 +98,8 @@ const loadData = () => {
     mockScheduleLogs: [],
     mockPushSubscriptions: [],
     mockPushSentKeys: [],
-    mockVapidKeys: null
+    mockVapidKeys: null,
+    mockChats: {}
   };
 };
 
@@ -121,6 +122,10 @@ let mockPushSentKeys: Array<{ id: string; dateISO: string; sentAt: string }> = A
   : [];
 let mockVapidKeys: { publicKey: string; privateKey: string; subject: string } | null =
   appData.mockVapidKeys || null;
+let mockChats: Record<string, { summary: any; messages: any[] }> =
+  appData.mockChats && typeof appData.mockChats === "object" && !Array.isArray(appData.mockChats)
+    ? appData.mockChats
+    : {};
 
 const syncData = () => {
   saveData({
@@ -131,6 +136,7 @@ const syncData = () => {
     mockPushSubscriptions,
     mockPushSentKeys,
     mockVapidKeys,
+    mockChats,
   });
 };
 
@@ -145,7 +151,7 @@ try {
     storage = admin.storage().bucket();
     console.log("Firebase Admin initialized successfully");
   } else {
-    console.error("No service account found, Firebase Admin not initialized");
+    console.info("Firebase Admin not initialized; running with local JSON storage.");
   }
 } catch (e) {
   console.error("Firebase Admin initialization error:", e);
@@ -526,11 +532,13 @@ app.get("/api/produtos", async (req, res) => {
 
 app.post("/api/produtos", requireAdmin, async (req, res) => {
   try {
-    const produto = req.body;
+    const produto = { ...(req.body || {}) };
     
     if (!db) {
       const p = { id: Date.now().toString(), ...produto };
-      mockProdutos.push(p); syncData();
+      mockProdutos.push(p);
+      syncData();
+      invalidateProdutosCache();
       return res.json(p);
     }
     
@@ -557,12 +565,20 @@ app.post("/api/produtos", requireAdmin, async (req, res) => {
 app.put("/api/produtos/:id", requireAdmin, async (req, res) => {
   try {
     const { id } = req.params;
-    const produto = req.body;
+    if (!id || typeof id !== "string" || id.includes("/") || id.length > 128) {
+      return res.status(400).json({ error: "ID de produto inválido" });
+    }
+    const produto = { ...(req.body || {}) };
     
     if (!db) {
       const idx = mockProdutos.findIndex(p => p.id === id);
-      if (idx !== -1) mockProdutos[idx] = { ...mockProdutos[idx], ...produto, id }; syncData();
-      return res.json({ id, ...produto });
+      if (idx === -1) {
+        return res.status(404).json({ error: "Produto não encontrado" });
+      }
+      mockProdutos[idx] = { ...mockProdutos[idx], ...produto, id };
+      syncData();
+      invalidateProdutosCache();
+      return res.json(mockProdutos[idx]);
     }
     
     if (produto.imagemUrl && produto.imagemUrl.startsWith('data:')) {
@@ -588,8 +604,13 @@ app.put("/api/produtos/:id", requireAdmin, async (req, res) => {
 app.delete("/api/produtos/:id", requireAdmin, async (req, res) => {
   try {
     const { id } = req.params;
+    if (!id || typeof id !== "string" || id.includes("/") || id.length > 128) {
+      return res.status(400).json({ error: "ID de produto inválido" });
+    }
     if (!db) {
-      mockProdutos = mockProdutos.filter(p => p.id !== id); syncData();
+      mockProdutos = mockProdutos.filter(p => p.id !== id);
+      syncData();
+      invalidateProdutosCache();
       return res.json({ success: true });
     }
     await db.collection("produtos").doc(id).delete();
@@ -789,6 +810,9 @@ const mergeClientDocData = (docId: string, data: any) => {
     clientData = data.dados;
   }
   const merged = { ...(data || {}), ...clientData, id: docId };
+  if (!merged.nomeCompleto && merged.nome) {
+    merged.nomeCompleto = merged.nome;
+  }
   if (!merged.arquivos && data?.arquivos) {
     merged.arquivos = data.arquivos;
   }
@@ -1155,9 +1179,9 @@ app.put("/api/settings", requireAdmin, async (req, res) => {
     );
 
     const payloadToSave: any = {
-      taxaJuros,
-      taxaAtrasoDia,
-      tipoTaxa,
+      ...(taxaJuros !== undefined ? { taxaJuros: String(taxaJuros) } : {}),
+      ...(taxaAtrasoDia !== undefined ? { taxaAtrasoDia: String(taxaAtrasoDia) } : {}),
+      ...(tipoTaxa !== undefined ? { tipoTaxa: String(tipoTaxa) } : {}),
       diasLembreteAntecipado: normalizedDiasAntecipado,
       ...(whatsappAppMode === 'business' || whatsappAppMode === 'padrao'
         ? { whatsappAppMode }
@@ -1410,12 +1434,7 @@ app.get("/api/clients/:id", async (req, res) => {
     if (!db) {
       const client = mockClients.find((c) => c.id === id);
       if (client) {
-        let merged = { ...client };
-        if (merged.dados) {
-            const dados = typeof merged.dados === 'string' ? JSON.parse(merged.dados) : merged.dados;
-            merged = { ...merged, ...dados };
-            delete merged.dados;
-        }
+        const merged = mergeClientDocData(client.id, client);
         if (!isAdmin && normalizeCpfDigits(merged.cpf) !== normalizeCpfDigits(clientSession!.cpf)) {
           return res.status(403).json({ error: "Acesso negado" });
         }
@@ -1429,18 +1448,10 @@ app.get("/api/clients/:id", async (req, res) => {
     if (!docSnap.exists()) {
       return res.status(404).json({ error: "Cliente não encontrado" });
     }
-    const data = docSnap.data();
-    const clientData = typeof data.dados === 'string' ? JSON.parse(data.dados) : (data.dados || {});
-    let merged = { ...data, ...clientData, id: docSnap.id };
-    delete merged.dados;
+    const merged = mergeClientDocData(docSnap.id, docSnap.data());
 
     if (!isAdmin && normalizeCpfDigits(merged.cpf) !== normalizeCpfDigits(clientSession!.cpf)) {
       return res.status(403).json({ error: "Acesso negado" });
-    }
-    
-    // Explicitly check for arquivos at root if missing from merged
-    if (!merged.arquivos && data.arquivos) {
-        merged.arquivos = data.arquivos;
     }
     
     res.json(merged);
@@ -1508,7 +1519,7 @@ app.post("/api/clients", async (req, res) => {
       return res.status(400).json({ error: "CPF inválido" });
     }
     const safeId =
-      typeof client.id === "string" && /^[a-zA-Z0-9_-]{1,128}$/.test(client.id)
+      isAdmin && typeof client.id === "string" && /^[a-zA-Z0-9_-]{1,128}$/.test(client.id)
         ? client.id
         : crypto.randomUUID();
     client.id = safeId;
@@ -1518,11 +1529,14 @@ app.post("/api/clients", async (req, res) => {
     }
 
     if (!db) {
+      if (mockClients.some((c) => c.id === safeId)) {
+        return res.status(409).json({ error: "ID de cliente já cadastrado" });
+      }
       const duplicate = findClientInArrayByCpf(mockClients, formattedCpf);
       if (duplicate) {
         return res.status(400).json({ error: "CPF já cadastrado" });
       }
-      const savedClient = { ...client, id: safeId, cpf: formattedCpf };
+      const savedClient = { ...mergeClientDocData(safeId, client), id: safeId, cpf: formattedCpf };
       mockClients.push(savedClient);
       syncData();
       invalidateClientsCache();
@@ -1686,8 +1700,15 @@ app.put("/api/clients/:id", async (req, res) => {
         }
         nextBody.cpf = existing.cpf;
         enforceNonAdminClientUpdateBoundaries(existing, nextBody);
+      } else if (nextBody.cpf) {
+        nextBody.cpf = normalizeCpfDigits(nextBody.cpf);
       }
-      mockClients[idx] = { ...mockClients[idx], ...nextBody, id };
+      if ((!Array.isArray(nextBody.arquivos) || nextBody.arquivos.length === 0) && Array.isArray(existing.arquivos) && existing.arquivos.length > 0) {
+        nextBody.arquivos = existing.arquivos;
+      }
+      const mergedUpdated = { ...existing, ...nextBody, id };
+      delete mergedUpdated.dados;
+      mockClients[idx] = mergedUpdated;
       syncData();
       invalidateClientsCache();
       broadcastUpdate('UPDATE_CLIENTS');
@@ -1897,6 +1918,9 @@ app.post("/api/clients/:id/confirm-data-update", requireAdmin, async (req, res) 
 app.post("/api/clients/:id/view-ficha", requireAdmin, async (req, res) => {
   try {
     const { id } = req.params;
+    if (!id || typeof id !== "string" || id.includes("/") || id.length > 128) {
+      return res.status(400).json({ error: "ID de cliente inválido" });
+    }
     if (!db) {
       const idx = mockClients.findIndex((c) => c.id === id);
       if (idx !== -1) {
@@ -1919,10 +1943,21 @@ app.post("/api/clients/:id/view-ficha", requireAdmin, async (req, res) => {
 // Delete Client (Protected)
 app.delete("/api/clients/:id", requireAdmin, async (req, res) => {
   try {
+    const { id } = req.params;
+    if (!id || typeof id !== "string" || id.includes("/") || id.length > 128) {
+      return res.status(400).json({ error: "ID de cliente inválido" });
+    }
     if (!db) {
+      const idx = mockClients.findIndex((c) => c.id === id);
+      if (idx === -1) {
+        return res.status(404).json({ error: "Cliente não encontrado" });
+      }
+      mockClients = mockClients.filter((c) => c.id !== id);
+      syncData();
+      invalidateClientsCache();
+      broadcastUpdate('UPDATE_CLIENTS');
       return res.json({ success: true });
     }
-    const { id } = req.params;
 
     const clientSnap = await getDoc(doc(db, "clients", id));
     if (clientSnap.exists()) {
@@ -1953,11 +1988,27 @@ app.delete("/api/clients/:id", requireAdmin, async (req, res) => {
 // Restore Client (Protected)
 app.post("/api/clients/:id/restore", requireAdmin, async (req, res) => {
   try {
+    const { id } = req.params;
+    if (!id || typeof id !== "string" || id.includes("/") || id.length > 128) {
+      return res.status(400).json({ error: "ID de cliente inválido" });
+    }
+    const clientData = req.body;
+    if (!clientData || typeof clientData !== "object") {
+      return res.status(400).json({ error: "Dados do cliente inválidos" });
+    }
     if (!db) {
+      const normalizedClient = mergeClientDocData(id, clientData);
+      const idx = mockClients.findIndex((c) => c.id === id);
+      if (idx !== -1) {
+        mockClients[idx] = normalizedClient;
+      } else {
+        mockClients.push(normalizedClient);
+      }
+      syncData();
+      invalidateClientsCache();
+      broadcastUpdate('UPDATE_CLIENTS');
       return res.json({ success: true });
     }
-    const { id } = req.params;
-    const clientData = req.body;
     await setDoc(doc(db, "clients", id), sanitizeForFirestore(clientData));
     invalidateClientsCache();
     broadcastUpdate('UPDATE_CLIENTS');
@@ -1974,6 +2025,12 @@ app.post("/api/admin/restore-deleted-simulations", requireAdmin, async (req, res
     const { data, horaInicio, horaFim } = req.body || {};
     const { restoreDeletedSimulations } = await import("./restore_deleted_data");
     const result = await restoreDeletedSimulations(false, { data, horaInicio, horaFim });
+    if (!db && result.restoredCount > 0) {
+      const reloaded = loadData();
+      if (Array.isArray(reloaded?.mockClients)) {
+        mockClients = reloaded.mockClients;
+      }
+    }
     invalidateClientsCache();
     broadcastUpdate('UPDATE_CLIENTS');
     res.json({
@@ -2001,7 +2058,10 @@ app.get("/api/chat/:clientId", async (req, res) => {
       return res.status(403).json({ error: "Acesso negado" });
     }
     if (!db) {
-      return res.json([]);
+      const entry = mockChats[clientId];
+      const msgs = Array.isArray(entry?.messages) ? [...entry.messages] : [];
+      msgs.sort((a, b) => String(a.timestamp || "").localeCompare(String(b.timestamp || "")));
+      return res.json(msgs);
     }
     const q = query(collection(db, "chats", clientId, "messages"), orderBy("timestamp", "asc"));
     const querySnapshot = await getDocs(q);
@@ -2032,15 +2092,38 @@ app.post("/api/chat/:clientId", async (req, res) => {
     const effectiveSender = isAdmin ? "admin" : "client";
     const clientName = typeof req.body?.clientName === "string" ? req.body.clientName.slice(0, 120) : "";
 
-    if (!db) {
-      return res.json({ success: true, sender: effectiveSender });
-    }
     const message = {
       text: rawText,
       sender: effectiveSender,
       timestamp: new Date().toISOString(),
       read: false
     };
+
+    if (!db) {
+      const id = crypto.randomUUID();
+      const savedMessage = { id, ...message };
+      const existingEntry = mockChats[clientId] || { summary: { id: clientId, clientId }, messages: [] };
+      const prevSummary = existingEntry.summary || { id: clientId, clientId };
+      const updatedSummary = {
+        ...prevSummary,
+        id: clientId,
+        clientId,
+        lastMessage: rawText,
+        lastMessageTimestamp: message.timestamp,
+        lastSender: effectiveSender,
+        unreadAdmin: effectiveSender === "client" ? (Number(prevSummary.unreadAdmin) || 0) + 1 : 0,
+        unreadClient: effectiveSender === "admin" ? (Number(prevSummary.unreadClient) || 0) + 1 : 0,
+        ...(clientName ? { clientName } : {}),
+      };
+      mockChats[clientId] = {
+        summary: updatedSummary,
+        messages: [...(Array.isArray(existingEntry.messages) ? existingEntry.messages : []), savedMessage],
+      };
+      syncData();
+      invalidateChatsCache();
+      broadcastUpdate('CHAT_UPDATE', { clientId, newMessage: true, sender: effectiveSender });
+      return res.json(savedMessage);
+    }
     
     // Add to subcollection
     const docRef = await addDoc(collection(db, "chats", clientId, "messages"), message);
@@ -2086,6 +2169,20 @@ app.put("/api/chat/:clientId/read", async (req, res) => {
     const effectiveReader = isAdmin ? "admin" : "client";
 
     if (!db) {
+      const entry = mockChats[clientId];
+      if (entry) {
+        const targetSender = effectiveReader === "admin" ? "client" : "admin";
+        entry.messages = (entry.messages || []).map((m) =>
+          m.sender === targetSender && !m.read ? { ...m, read: true } : m,
+        );
+        entry.summary = {
+          ...(entry.summary || { id: clientId, clientId }),
+          ...(effectiveReader === "admin" ? { unreadAdmin: 0 } : { unreadClient: 0 }),
+        };
+        syncData();
+        invalidateChatsCache();
+      }
+      broadcastUpdate('CHAT_READ', { clientId, reader: effectiveReader });
       return res.json({ success: true });
     }
     
@@ -2129,7 +2226,12 @@ function invalidateChatsCache() {
 app.get("/api/chats", requireAdmin, async (req, res) => {
   try {
     if (!db) {
-      return res.json([]);
+      const chats = Object.entries(mockChats)
+        .map(([id, entry]) => ({ id, clientId: id, ...(entry?.summary || {}) }))
+        .sort((a: any, b: any) =>
+          String(b.lastMessageTimestamp || "").localeCompare(String(a.lastMessageTimestamp || "")),
+        );
+      return res.json(chats);
     }
     const now = Date.now();
     if (cachedChatsList && now - lastChatsFetchTime < CHATS_CACHE_TTL_MS) {
@@ -2154,10 +2256,38 @@ app.get("/api/chats", requireAdmin, async (req, res) => {
 // Delete Chat Message
 app.delete("/api/chat/:clientId/messages/:messageId", requireAdmin, async (req, res) => {
   try {
+    const { clientId, messageId } = req.params;
+    if (
+      !clientId || typeof clientId !== "string" || clientId.includes("/") || clientId.length > 128 ||
+      !messageId || typeof messageId !== "string" || messageId.includes("/") || messageId.length > 128
+    ) {
+      return res.status(400).json({ error: "Identificador inválido" });
+    }
     if (!db) {
+      const entry = mockChats[clientId];
+      if (entry) {
+        entry.messages = (entry.messages || []).filter((m) => m.id !== messageId);
+        const lastMsg = entry.messages[entry.messages.length - 1];
+        if (lastMsg) {
+          entry.summary = {
+            ...(entry.summary || { id: clientId, clientId }),
+            lastMessage: lastMsg.text,
+            lastMessageTimestamp: lastMsg.timestamp,
+            lastSender: lastMsg.sender,
+          };
+        } else {
+          entry.summary = {
+            ...(entry.summary || { id: clientId, clientId }),
+            lastMessage: "",
+            lastMessageTimestamp: "",
+          };
+        }
+        syncData();
+        invalidateChatsCache();
+      }
+      broadcastUpdate('CHAT_UPDATE', { clientId });
       return res.json({ success: true });
     }
-    const { clientId, messageId } = req.params;
     
     await deleteDoc(doc(db, "chats", clientId, "messages", messageId));
     invalidateChatsCache();
@@ -2173,10 +2303,17 @@ app.delete("/api/chat/:clientId/messages/:messageId", requireAdmin, async (req, 
 // Delete Chat
 app.delete("/api/chat/:clientId", requireAdmin, async (req, res) => {
   try {
+    const { clientId } = req.params;
+    if (!clientId || typeof clientId !== "string" || clientId.includes("/") || clientId.length > 128) {
+      return res.status(400).json({ error: "ID de cliente inválido" });
+    }
     if (!db) {
+      delete mockChats[clientId];
+      syncData();
+      invalidateChatsCache();
+      broadcastUpdate('CHAT_UPDATE', { clientId });
       return res.json({ success: true });
     }
-    const { clientId } = req.params;
     
     // Delete all messages in the subcollection
     const messagesRef = collection(db, "chats", clientId, "messages");
@@ -2205,11 +2342,21 @@ app.delete("/api/chat/:clientId", requireAdmin, async (req, res) => {
 // Restore Chat
 app.post("/api/chat/:clientId/restore", requireAdmin, async (req, res) => {
   try {
+    const { clientId } = req.params;
+    if (!clientId || typeof clientId !== "string" || clientId.includes("/") || clientId.length > 128) {
+      return res.status(400).json({ error: "ID de cliente inválido" });
+    }
+    const { chatData, messages } = req.body || {};
     if (!db) {
+      mockChats[clientId] = {
+        summary: { id: clientId, clientId, ...(chatData || {}) },
+        messages: Array.isArray(messages) ? messages : [],
+      };
+      syncData();
+      invalidateChatsCache();
+      broadcastUpdate('CHAT_UPDATE', { clientId });
       return res.json({ success: true });
     }
-    const { clientId } = req.params;
-    const { chatData, messages } = req.body;
     
     if (chatData) {
       await setDoc(doc(db, "chats", clientId), chatData);
@@ -2224,6 +2371,7 @@ app.post("/api/chat/:clientId/restore", requireAdmin, async (req, res) => {
       await batch.commit();
     }
     
+    invalidateChatsCache();
     broadcastUpdate('CHAT_UPDATE', { clientId });
     res.json({ success: true });
   } catch (error) {
@@ -2235,11 +2383,34 @@ app.post("/api/chat/:clientId/restore", requireAdmin, async (req, res) => {
 // Restore Message
 app.post("/api/chat/:clientId/messages/:messageId/restore", requireAdmin, async (req, res) => {
   try {
+    const { clientId, messageId } = req.params;
+    if (
+      !clientId || typeof clientId !== "string" || clientId.includes("/") || clientId.length > 128 ||
+      !messageId || typeof messageId !== "string" || messageId.includes("/") || messageId.length > 128
+    ) {
+      return res.status(400).json({ error: "Identificador inválido" });
+    }
+    const messageData = req.body || {};
     if (!db) {
+      const entry = mockChats[clientId] || { summary: { id: clientId, clientId }, messages: [] };
+      const msgs = Array.isArray(entry.messages) ? [...entry.messages] : [];
+      if (!msgs.some((m) => m.id === messageId)) {
+        msgs.push({ ...messageData, id: messageId });
+        msgs.sort((a, b) => String(a.timestamp || "").localeCompare(String(b.timestamp || "")));
+      }
+      entry.messages = msgs;
+      entry.summary = {
+        ...(entry.summary || { id: clientId, clientId }),
+        lastMessage: messageData.text || entry.summary?.lastMessage || "",
+        lastMessageTimestamp: messageData.timestamp || entry.summary?.lastMessageTimestamp || new Date().toISOString(),
+        clientId,
+      };
+      mockChats[clientId] = entry;
+      syncData();
+      invalidateChatsCache();
+      broadcastUpdate('CHAT_UPDATE', { clientId });
       return res.json({ success: true });
     }
-    const { clientId, messageId } = req.params;
-    const messageData = req.body;
     await setDoc(doc(db, "chats", clientId, "messages", messageId), messageData);
     
     const chatRef = doc(db, "chats", clientId);
@@ -2249,6 +2420,7 @@ app.post("/api/chat/:clientId/messages/:messageId/restore", requireAdmin, async 
       clientId: clientId
     }, { merge: true });
 
+    invalidateChatsCache();
     broadcastUpdate('CHAT_UPDATE', { clientId });
     res.json({ success: true });
   } catch (error) {
@@ -2287,14 +2459,15 @@ function generateHtmlReport(dbData: any): string {
 
   if (dbData.clients && dbData.clients.length > 0) {
     dbData.clients.forEach((client: any) => {
+      if (client.id === 'admin-transactions') return;
       html += `
       <div class="client-card">
         <table>
           <tr class="client-header">
-            <td colspan="4">👤 Cliente: ${escapeHtml(client.nomeCompleto || 'Sem Nome')} (CPF: ${escapeHtml(client.cpf || '-')})</td>
+            <td colspan="4">👤 Cliente: ${escapeHtml(client.nomeCompleto || client.nome || 'Sem Nome')} (CPF: ${escapeHtml(client.cpf || '-')})</td>
           </tr>
           <tr>
-            <td><strong>Celular:</strong> ${escapeHtml(client.celular || '-')}</td>
+            <td><strong>Celular:</strong> ${escapeHtml(client.telefone || client.celular || '-')}</td>
             <td><strong>Cidade/UF:</strong> ${escapeHtml(client.cidade || '-')} - ${escapeHtml(client.estado || '-')}</td>
             <td><strong>Banco:</strong> ${escapeHtml(client.banco || '-')}</td>
             <td><strong>Chave PIX:</strong> ${escapeHtml(client.chavePix || '-')}</td>
@@ -2302,7 +2475,16 @@ function generateHtmlReport(dbData: any): string {
         </table>
       `;
 
-      if (client.emprestimos && client.emprestimos.length > 0) {
+      const loansList =
+        Array.isArray(client.emprestimos) && client.emprestimos.length > 0
+          ? client.emprestimos
+          : Array.isArray(client.simulacoes) && client.simulacoes.length > 0
+            ? client.simulacoes
+            : client.simulacao
+              ? [client.simulacao]
+              : [];
+
+      if (loansList.length > 0) {
         html += `
         <div style="padding: 15px; background-color: #f8fafc; border-top: 1px solid #d1d5db;">
           <h4 style="margin-top: 0; color: #475569;">Empréstimos</h4>
@@ -2314,12 +2496,14 @@ function generateHtmlReport(dbData: any): string {
               <th>Status</th>
             </tr>
         `;
-        client.emprestimos.forEach((emp: any) => {
-          const dataFmt = emp.dataEmprestimo ? new Date(emp.dataEmprestimo).toLocaleDateString('pt-BR') : '-';
+        loansList.forEach((emp: any) => {
+          const rawDate = emp.dataEmprestimo || emp.dataCriacao;
+          const dataFmt = rawDate ? new Date(rawDate).toLocaleDateString('pt-BR') : '-';
+          const valNum = Number(emp.valorSolicitado || emp.valorEmprestimo || 0);
           html += `
             <tr>
               <td>${escapeHtml(dataFmt)}</td>
-              <td>R$ ${Number(emp.valorSolicitado || 0).toFixed(2)}</td>
+              <td>R$ ${valNum.toFixed(2)}</td>
               <td>${emp.parcelas ? Number(emp.parcelas.length) : 0} parcelas</td>
               <td>${escapeHtml(emp.status || '-')}</td>
             </tr>
@@ -2350,9 +2534,6 @@ function generateHtmlReport(dbData: any): string {
 // Backup route for admin
 app.get("/api/backup", requireAdmin, async (req, res) => {
   try {
-    if (!db) {
-      return res.json({ error: "Database not initialized" });
-    }
     const archive = new ZipArchive({ zlib: { level: 9 } });
     
     res.attachment(`backup_gm_${new Date().toISOString().slice(0, 10)}.zip`);
@@ -2364,44 +2545,58 @@ app.get("/api/backup", requireAdmin, async (req, res) => {
 
     // 1. Export Database
     const dbData: any = {};
-    if (db) {
-      const collectionsToBackup = ['clients', 'chats', 'admin'];
-      for (const colName of collectionsToBackup) {
-        try {
-          const snapshot = await db.collection(colName).get();
-          dbData[colName] = [];
-          snapshot.forEach((doc: any) => {
-            let data = doc.data();
-            if (colName === 'clients' && typeof data.dados === 'string') {
-               try {
-                  const parsed = JSON.parse(data.dados);
-                  data = { ...parsed, ...data };
-                  delete data.dados;
-               } catch(e) {}
-            }
-            dbData[colName].push({ id: doc.id, ...data });
-          });
-          
-          if (colName === 'chats') {
-             // Fetch messages subcollections
-             for (const doc of snapshot.docs) {
-                const msgsSnap = await db.collection('chats').doc(doc.id).collection('messages').get();
-                const msgs: any[] = [];
-                msgsSnap.forEach((m: any) => msgs.push({ id: m.id, ...m.data() }));
-                const idx = dbData['chats'].findIndex((c: any) => c.id === doc.id);
-                if (idx !== -1) dbData['chats'][idx].messages = msgs;
-             }
-          }
-        } catch (e) {
-          console.error(`Error backing up collection ${colName}:`, e);
-        }
-      }
+    if (!db) {
+      dbData.clients = mockClients.map((c) => mergeClientDocData(c.id, c));
+      dbData.produtos = mockProdutos;
+      dbData.chats = Object.entries(mockChats).map(([id, entry]) => ({
+        id,
+        ...(entry?.summary || {}),
+        messages: Array.isArray(entry?.messages) ? entry.messages : [],
+      }));
+      dbData.settings = normalizeLoadedSettings(mockSettings);
+      dbData.whatsapp_schedule_logs = mockScheduleLogs;
       archive.append(JSON.stringify(dbData, null, 2), { name: 'database_backup.json' });
-      
-      // Generate readable HTML report
       const htmlReport = generateHtmlReport(dbData);
       archive.append(htmlReport, { name: 'relatorio_leitura.html' });
+      await archive.finalize();
+      return;
     }
+
+    const collectionsToBackup = ['clients', 'chats', 'admin'];
+    for (const colName of collectionsToBackup) {
+      try {
+        const snapshot = await db.collection(colName).get();
+        dbData[colName] = [];
+        snapshot.forEach((doc: any) => {
+          let data = doc.data();
+          if (colName === 'clients') {
+            data = mergeClientDocData(doc.id, data);
+          } else if (data?.adminCredential) {
+            const { adminCredential: _ignored, ...rest } = data;
+            data = rest;
+          }
+          dbData[colName].push({ id: doc.id, ...data });
+        });
+        
+        if (colName === 'chats') {
+           // Fetch messages subcollections
+           for (const doc of snapshot.docs) {
+              const msgsSnap = await db.collection('chats').doc(doc.id).collection('messages').get();
+              const msgs: any[] = [];
+              msgsSnap.forEach((m: any) => msgs.push({ id: m.id, ...m.data() }));
+              const idx = dbData['chats'].findIndex((c: any) => c.id === doc.id);
+              if (idx !== -1) dbData['chats'][idx].messages = msgs;
+           }
+        }
+      } catch (e) {
+        console.error(`Error backing up collection ${colName}:`, e);
+      }
+    }
+    archive.append(JSON.stringify(dbData, null, 2), { name: 'database_backup.json' });
+    
+    // Generate readable HTML report
+    const htmlReport = generateHtmlReport(dbData);
+    archive.append(htmlReport, { name: 'relatorio_leitura.html' });
 
     // 2. Export Storage Files
     if (storage) {
@@ -3551,10 +3746,18 @@ app.get("/api/push/status", requireAdmin, async (req, res) => {
 app.post("/api/push/subscribe", requireAdmin, async (req, res) => {
   try {
     const { subscription, deviceLabel } = req.body || {};
+    let isValidEndpoint = false;
+    if (subscription && typeof subscription.endpoint === "string") {
+      try {
+        const parsedEndpoint = new URL(subscription.endpoint);
+        isValidEndpoint = parsedEndpoint.protocol === "https:" || parsedEndpoint.protocol === "http:";
+      } catch {
+        isValidEndpoint = false;
+      }
+    }
     if (
       !subscription ||
-      typeof subscription.endpoint !== "string" ||
-      !subscription.endpoint.startsWith("http") ||
+      !isValidEndpoint ||
       !subscription.keys?.p256dh ||
       !subscription.keys?.auth
     ) {
