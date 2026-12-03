@@ -168,21 +168,54 @@ const syncData = () => {
 };
 
 
-try {
-  if (serviceAccount && !admin.apps.length) {
-    admin.initializeApp({
-      credential: admin.credential.cert(serviceAccount),
-      storageBucket: process.env.FIREBASE_STORAGE_BUCKET || "gmemprestimo-69965.firebasestorage.app"
-    });
-    db = admin.firestore();
-    storage = admin.storage().bucket();
-    console.log("Firebase Admin initialized successfully");
-  } else {
+const firebaseProjectId =
+  (process.env.FIREBASE_PROJECT_ID || "").trim() || "gmemprestimo-69965";
+const firebaseStorageBucket =
+  (process.env.FIREBASE_STORAGE_BUCKET || "").trim() || `${firebaseProjectId}.firebasestorage.app`;
+
+const initFirebaseAdmin = async (): Promise<void> => {
+  try {
+    if (serviceAccount && !admin.apps.length) {
+      admin.initializeApp({
+        credential: admin.credential.cert(serviceAccount),
+        storageBucket: firebaseStorageBucket,
+      });
+      db = admin.firestore();
+      storage = admin.storage().bucket();
+      console.log("Firebase Admin initialized successfully");
+      return;
+    }
+
+    if (!admin.apps.length) {
+      const adcApp = admin.initializeApp({
+        credential: admin.credential.applicationDefault(),
+        projectId: firebaseProjectId,
+        storageBucket: firebaseStorageBucket,
+      });
+      try {
+        const candidateDb = adcApp.firestore();
+        await Promise.race([
+          candidateDb.collection("produtos").limit(1).get(),
+          new Promise((_, reject) =>
+            setTimeout(() => reject(new Error("Firestore ADC probe timeout")), 3000),
+          ),
+        ]);
+        db = candidateDb;
+        storage = adcApp.storage().bucket();
+        console.log("Firebase Admin initialized via Application Default Credentials");
+        return;
+      } catch {
+        await adcApp.delete().catch(() => {});
+      }
+    }
+
     console.info("Firebase Admin not initialized; running with local JSON storage.");
+  } catch (e) {
+    console.error("Firebase Admin initialization error:", e);
   }
-} catch (e) {
-  console.error("Firebase Admin initialization error:", e);
-}
+};
+
+const firebaseInitPromise = initFirebaseAdmin();
 
 // --- Firebase Client SDK Mock Wrappers ---
 const collection = (db: any, ...pathSegments: string[]) => {
@@ -508,13 +541,12 @@ app.use(express.urlencoded({ limit: '100mb', extended: true }));
 
 // --- API ROUTES ---
 
-const checkFirebaseConfig = (req: any, res: any, next: any) => {
-  // Config is now hardcoded as fallback, so it's always available
+const ensureFirebaseInitMiddleware = async (_req: any, _res: any, next: any) => {
+  await firebaseInitPromise;
   next();
 };
 
-app.use('/api/clients', checkFirebaseConfig);
-app.use('/api/settings', checkFirebaseConfig);
+app.use('/api', ensureFirebaseInitMiddleware);
 
 //
 
