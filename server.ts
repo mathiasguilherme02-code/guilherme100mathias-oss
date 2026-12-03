@@ -4411,8 +4411,17 @@ app.use((err: any, req: any, res: any, next: any) => {
   res.status(500).json({ error: "Erro interno do servidor", details: err.message });
 });
 
-// Vite middleware for development
-if (process.env.NODE_ENV !== "production" && !process.env.VERCEL) {
+// Vite middleware for development; static dist serving for production / compiled bundle
+const isCompiledBundle =
+  (typeof __filename === "string" && __filename.endsWith(".cjs")) ||
+  (typeof process !== "undefined" &&
+    Array.isArray(process.argv) &&
+    String(process.argv[1] || "").endsWith(".cjs"));
+const useProductionStaticServer =
+  process.env.NODE_ENV === "production" ||
+  (isCompiledBundle && fs.existsSync(path.join(process.cwd(), "dist", "index.html")));
+
+if (!useProductionStaticServer && !process.env.VERCEL) {
   async function startVite() {
     if (!process.env.DISABLE_HMR) {
       process.env.DISABLE_HMR = "true";
