@@ -12,7 +12,21 @@ function getOptionalFirestoreDb(): FirebaseFirestore.Firestore | null {
     serviceAccount = JSON.parse(fs.readFileSync(keyPath, 'utf8'));
   } else if (process.env.FIREBASE_SERVICE_ACCOUNT_KEY || process.env.FIREBASE_SERVICE_ACCOUNT) {
     const rawEnvSa = process.env.FIREBASE_SERVICE_ACCOUNT_KEY || process.env.FIREBASE_SERVICE_ACCOUNT;
-    serviceAccount = typeof rawEnvSa === 'string' ? JSON.parse(rawEnvSa) : rawEnvSa;
+    if (typeof rawEnvSa === 'object') {
+      serviceAccount = rawEnvSa;
+    } else if (typeof rawEnvSa === 'string') {
+      let str = rawEnvSa.trim();
+      if (!str.startsWith('{')) {
+        try {
+          const decoded = Buffer.from(str, 'base64').toString('utf8').trim();
+          if (decoded.startsWith('{')) str = decoded;
+        } catch {}
+      }
+      serviceAccount = JSON.parse(str);
+    }
+    if (serviceAccount && typeof serviceAccount.private_key === 'string') {
+      serviceAccount.private_key = serviceAccount.private_key.replace(/\\n/g, '\n');
+    }
   }
   if (!serviceAccount) {
     return null;

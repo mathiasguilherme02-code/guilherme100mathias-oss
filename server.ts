@@ -55,15 +55,42 @@ dotenv.config();
 
 
 // Load Firebase service account from local file or environment variable (never hardcoded)
+const parseServiceAccountInput = (raw: unknown): any => {
+  if (!raw) return null;
+  if (typeof raw === 'object') return raw;
+  let str = String(raw).trim();
+  if (!str) return null;
+  if ((str.startsWith('"') && str.endsWith('"')) || (str.startsWith("'") && str.endsWith("'"))) {
+    try {
+      const unwrapped = JSON.parse(str);
+      if (typeof unwrapped === 'object' && unwrapped !== null) return unwrapped;
+      if (typeof unwrapped === 'string') str = unwrapped.trim();
+    } catch {
+      str = str.slice(1, -1).trim();
+    }
+  }
+  if (!str.startsWith('{')) {
+    try {
+      const decoded = Buffer.from(str, 'base64').toString('utf8').trim();
+      if (decoded.startsWith('{')) str = decoded;
+    } catch {}
+  }
+  const parsed = JSON.parse(str);
+  if (parsed && typeof parsed.private_key === 'string') {
+    parsed.private_key = parsed.private_key.replace(/\\n/g, '\n');
+  }
+  return parsed;
+};
+
 const serviceAccountPath = path.join(process.cwd(), 'serviceAccountKey.json');
 let serviceAccount: any = null;
 
 try {
   if (existsSync(serviceAccountPath)) {
-    serviceAccount = JSON.parse(readFileSync(serviceAccountPath, 'utf8'));
+    serviceAccount = parseServiceAccountInput(readFileSync(serviceAccountPath, 'utf8'));
   } else if (process.env.FIREBASE_SERVICE_ACCOUNT_KEY || process.env.FIREBASE_SERVICE_ACCOUNT) {
     const rawEnvSa = process.env.FIREBASE_SERVICE_ACCOUNT_KEY || process.env.FIREBASE_SERVICE_ACCOUNT;
-    serviceAccount = typeof rawEnvSa === 'string' ? JSON.parse(rawEnvSa) : rawEnvSa;
+    serviceAccount = parseServiceAccountInput(rawEnvSa);
   } else {
     console.warn("Firebase service account not configured; using local JSON fallback store.");
   }
@@ -1391,10 +1418,11 @@ app.get("/api/clients", requireAdmin, async (req, res) => {
       return res.json(parsedMock);
     }
 
-    const q = query(collection(db, "clients"), orderBy("dataCadastro", "desc"));
-    const querySnapshot = await getDocs(q);
+    const querySnapshot = await getDocs(collection(db, "clients"));
 
-    const rawClients = querySnapshot.docs.map(doc => mergeClientDocData(doc.id, doc.data()));
+    const rawClients = querySnapshot.docs
+      .map((doc: any) => mergeClientDocData(doc.id, doc.data()))
+      .sort((a: any, b: any) => new Date(b.dataCadastro || 0).getTime() - new Date(a.dataCadastro || 0).getTime());
     const parsedClients = rawClients.map(sanitizeClientForList);
 
     cachedRawClientsList = rawClients;
@@ -2237,9 +2265,12 @@ app.get("/api/chats", requireAdmin, async (req, res) => {
     if (cachedChatsList && now - lastChatsFetchTime < CHATS_CACHE_TTL_MS) {
       return res.json(cachedChatsList);
     }
-    const q = query(collection(db, "chats"), orderBy("lastMessageTimestamp", "desc"));
-    const querySnapshot = await getDocs(q);
-    const chats = querySnapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+    const querySnapshot = await getDocs(collection(db, "chats"));
+    const chats = querySnapshot.docs
+      .map((doc: any) => ({ id: doc.id, clientId: doc.id, ...doc.data() }))
+      .sort((a: any, b: any) =>
+        String(b.lastMessageTimestamp || "").localeCompare(String(a.lastMessageTimestamp || "")),
+      );
     cachedChatsList = chats;
     lastKnownChatsList = chats;
     lastChatsFetchTime = now;
