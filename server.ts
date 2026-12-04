@@ -1326,6 +1326,14 @@ app.put("/api/settings", requireAdmin, async (req, res) => {
       syncData();
     } else {
       await setDoc(doc(db, "admin_settings", "1"), sanitizeForFirestore(payloadToSave), { merge: true });
+      await setDoc(
+        doc(db, "public_settings", "1"),
+        sanitizeForFirestore({
+          ...pickPublicSettings(mergedSettings),
+          updatedAt: new Date().toISOString(),
+        }),
+        { merge: true },
+      );
       invalidateSettingsCache();
       cachedServerSettings = mergedSettings;
       lastSettingsFetchTime = Date.now();

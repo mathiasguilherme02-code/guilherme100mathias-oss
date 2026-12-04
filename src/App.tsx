@@ -1,5 +1,13 @@
 import React, { useState, useEffect, useRef, useMemo } from "react";
 import { toast } from "sonner";
+import { onAuthStateChanged } from "firebase/auth";
+import {
+  ADMIN_GOOGLE_EMAIL,
+  firebaseAuth,
+  isAuthorizedAdminUser,
+  signInAdminWithGoogle,
+  signOutAdminFromFirebase,
+} from "./firebase";
 import {
   User,
   MapPin,
@@ -768,6 +776,13 @@ export default function App() {
   const [adminToken, setAdminToken] = useState("");
   const [clientToken, setClientToken] = useState("");
   const [needsAdminSetup, setNeedsAdminSetup] = useState<boolean | null>(null);
+  const [isClientFirestoreMode, setIsClientFirestoreMode] = useState(false);
+  const [isGoogleSigningIn, setIsGoogleSigningIn] = useState(false);
+  const [firebaseAdminEmail, setFirebaseAdminEmail] = useState<string | null>(() =>
+    isAuthorizedAdminUser(firebaseAuth.currentUser)
+      ? firebaseAuth.currentUser?.email || ADMIN_GOOGLE_EMAIL
+      : null,
+  );
   const [loginError, setLoginError] = useState("");
   const [undoState, setUndoState] = useState<{
     message: string;
@@ -901,10 +916,24 @@ export default function App() {
   };
 
   useEffect(() => {
+    const unsubscribe = onAuthStateChanged(firebaseAuth, (user) => {
+      if (isAuthorizedAdminUser(user)) {
+        setFirebaseAdminEmail(user?.email || ADMIN_GOOGLE_EMAIL);
+      } else {
+        setFirebaseAdminEmail(null);
+      }
+    });
+    return () => unsubscribe();
+  }, []);
+
+  useEffect(() => {
     if (view === "admin_login" || (view === "admin" && !adminToken)) {
       fetch("/api/admin/auth-status")
         .then((r) => (r.ok ? r.json() : { needsSetup: false }))
-        .then((data) => setNeedsAdminSetup(Boolean(data?.needsSetup)))
+        .then((data) => {
+          setNeedsAdminSetup(Boolean(data?.needsSetup));
+          setIsClientFirestoreMode(Boolean(data?.clientSdkMode));
+        })
         .catch(() => setNeedsAdminSetup(false));
     }
   }, [view, adminToken]);
@@ -3357,6 +3386,9 @@ export default function App() {
           });
           if (ticketRes.ok) {
             const ticketData = await ticketRes.json();
+            if (ticketData?.disabled) {
+              return;
+            }
             if (ticketData?.ticket) {
               eventsUrl = `/api/events?ticket=${encodeURIComponent(ticketData.ticket)}`;
             }
@@ -8649,16 +8681,68 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
               className="mx-auto text-yellow-500 mb-4"
             />
             <h2 className="text-2xl font-bold text-slate-800">
-              {needsAdminSetup
-                ? "Configurar Acesso Administrador"
-                : "Acesso Restrito"}
+              {isClientFirestoreMode
+                ? "Acesso Administrador (Firebase)"
+                : needsAdminSetup
+                  ? "Configurar Acesso Administrador"
+                  : "Acesso Restrito"}
             </h2>
-            <p className="text-slate-500 mt-2">
-              {needsAdminSetup
-                ? "Primeiro acesso: defina uma senha forte (mínimo 6 caracteres) para proteger o painel administrativo."
-                : "Digite a senha para acessar o painel do administrador."}
+            <p className="text-slate-500 mt-2 text-sm">
+              {isClientFirestoreMode
+                ? `Entre com a conta Google administradora (${ADMIN_GOOGLE_EMAIL}) para carregar e gerenciar os dados do banco.`
+                : needsAdminSetup
+                  ? "Primeiro acesso: defina uma senha forte (mínimo 6 caracteres) para proteger o painel administrativo."
+                  : "Digite a senha para acessar o painel do administrador."}
             </p>
           </div>
+
+          {isClientFirestoreMode ? (
+            <div className="space-y-4">
+              {firebaseAdminEmail && (
+                <button
+                  type="button"
+                  onClick={() => void completeAdminEntry("__FIREBASE_ADMIN__")}
+                  className="w-full bg-emerald-600 hover:bg-emerald-700 text-white font-semibold py-3 px-4 rounded-xl transition-colors shadow-sm"
+                >
+                  Continuar como {firebaseAdminEmail}
+                </button>
+              )}
+              <button
+                type="button"
+                disabled={isGoogleSigningIn}
+                onClick={async () => {
+                  setIsGoogleSigningIn(true);
+                  setLoginError("");
+                  try {
+                    await signInAdminWithGoogle();
+                    await completeAdminEntry("__FIREBASE_ADMIN__");
+                  } catch (err: any) {
+                    setLoginError(
+                      err?.message || "Não foi possível entrar com a conta Google.",
+                    );
+                  } finally {
+                    setIsGoogleSigningIn(false);
+                  }
+                }}
+                className="w-full flex items-center justify-center gap-3 bg-slate-900 hover:bg-slate-800 disabled:opacity-60 text-white font-semibold py-3 px-4 rounded-xl transition-colors shadow-sm"
+              >
+                {isGoogleSigningIn ? "Conectando..." : "Entrar com Google (Admin)"}
+              </button>
+              {loginError && (
+                <p className="text-red-500 text-xs text-center">{loginError}</p>
+              )}
+              <button
+                type="button"
+                onClick={() => {
+                  setView("welcome");
+                  setLoginError("");
+                }}
+                className="w-full bg-slate-100 hover:bg-slate-200 text-slate-700 font-medium py-2.5 px-4 rounded-xl transition-colors"
+              >
+                Voltar
+              </button>
+            </div>
+          ) : (
 
           <form
             onSubmit={async (e) => {
@@ -8774,6 +8858,7 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
               </button>
             </div>
           </form>
+          )}
         </div>
       </div>
     );
@@ -10852,6 +10937,7 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
               <button
                 onClick={() => {
                   setAdminToken("");
+                  void signOutAdminFromFirebase().catch(() => {});
                   setView("welcome");
                 }}
                 className="flex items-center gap-2 bg-slate-800 text-white px-4 py-2 rounded-lg hover:bg-slate-900 transition-colors shadow-sm font-medium"
@@ -11081,7 +11167,9 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                         const url = window.URL.createObjectURL(blob);
                         const a = document.createElement("a");
                         a.href = url;
-                        a.download = `backup_gm_${new Date().toISOString().slice(0, 10)}.zip`;
+                        const contentType = res.headers.get("content-type") || "";
+                        const ext = contentType.includes("application/json") ? "json" : "zip";
+                        a.download = `backup_gm_${new Date().toISOString().slice(0, 10)}.${ext}`;
                         document.body.appendChild(a);
                         a.click();
                         document.body.removeChild(a);

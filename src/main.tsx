@@ -3,6 +3,9 @@ import { createRoot } from 'react-dom/client';
 import { Toaster } from 'sonner';
 import App from './App.tsx';
 import './index.css';
+import { installFirestoreApiBridge } from './utils/firestoreBridge';
+
+installFirestoreApiBridge();
 
 // Proactively check for Service Worker updates on boot so users don't see stale cached UI
 if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {

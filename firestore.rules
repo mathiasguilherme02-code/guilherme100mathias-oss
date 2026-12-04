@@ -1,0 +1,282 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() > 0 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-\\.]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isAdmin() {
+      return isSignedIn() && (
+        (request.auth.token.email == 'gmprestadoradeservicos.10@gmail.com' &&
+          request.auth.token.email_verified == true) ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isValidProduto(data) {
+      return data.keys().hasAll(['nome']) &&
+        data.keys().hasOnly(['id', 'nome', 'descricao', 'preco', 'precoOferta', 'imagemUrl']) &&
+        data.nome is string && data.nome.size() >= 1 && data.nome.size() <= 200 &&
+        (!('id' in data) || (data.id is string && data.id.size() <= 128)) &&
+        (!('descricao' in data) || (data.descricao is string && data.descricao.size() <= 2000)) &&
+        (!('preco' in data) || (data.preco is string && data.preco.size() <= 64)) &&
+        (!('precoOferta' in data) || (data.precoOferta is string && data.precoOferta.size() <= 64)) &&
+        (!('imagemUrl' in data) || (data.imagemUrl is string && data.imagemUrl.size() <= 2000000));
+    }
+
+    function isValidPublicSettings(data) {
+      return data.keys().hasOnly([
+        'taxaJuros',
+        'taxaAtrasoDia',
+        'tipoTaxa',
+        'diasLembreteAntecipado',
+        'feriadosConfig',
+        'updatedAt'
+      ]) &&
+        (!('taxaJuros' in data) || (data.taxaJuros is string && data.taxaJuros.size() <= 32)) &&
+        (!('taxaAtrasoDia' in data) || (data.taxaAtrasoDia is string && data.taxaAtrasoDia.size() <= 32)) &&
+        (!('tipoTaxa' in data) || (data.tipoTaxa is string && data.tipoTaxa.size() <= 32)) &&
+        (!('diasLembreteAntecipado' in data) || (data.diasLembreteAntecipado is string && data.diasLembreteAntecipado.size() <= 16)) &&
+        (!('feriadosConfig' in data) || data.feriadosConfig is map) &&
+        (!('updatedAt' in data) || (data.updatedAt is string && data.updatedAt.size() <= 64));
+    }
+
+    function isValidAdminSettings(data) {
+      return data.keys().size() <= 64 &&
+        (!('taxaJuros' in data) || (data.taxaJuros is string && data.taxaJuros.size() <= 32)) &&
+        (!('taxaAtrasoDia' in data) || (data.taxaAtrasoDia is string && data.taxaAtrasoDia.size() <= 32)) &&
+        (!('tipoTaxa' in data) || (data.tipoTaxa is string && data.tipoTaxa.size() <= 32)) &&
+        (!('diasLembreteAntecipado' in data) || (data.diasLembreteAntecipado is string && data.diasLembreteAntecipado.size() <= 16));
+    }
+
+    function isValidClient(data) {
+      return data.keys().hasAll(['nomeCompleto', 'cpf']) &&
+        data.keys().hasOnly([
+          'id',
+          'nomeCompleto',
+          'cpf',
+          'dataCadastro',
+          'dataAtualizacaoDados',
+          'fichaVisualizada',
+          'arquivos',
+          'dados'
+        ]) &&
+        data.nomeCompleto is string && data.nomeCompleto.size() >= 1 && data.nomeCompleto.size() <= 300 &&
+        data.cpf is string && data.cpf.size() >= 1 && data.cpf.size() <= 32 &&
+        (!('id' in data) || (data.id is string && data.id.size() <= 128)) &&
+        (!('dataCadastro' in data) || (data.dataCadastro is string && data.dataCadastro.size() <= 64)) &&
+        (!('dataAtualizacaoDados' in data) || (data.dataAtualizacaoDados is string && data.dataAtualizacaoDados.size() <= 64)) &&
+        (!('fichaVisualizada' in data) || data.fichaVisualizada is bool) &&
+        (!('arquivos' in data) || (data.arquivos is list && data.arquivos.size() <= 50)) &&
+        (!('dados' in data) || data.dados is map || (data.dados is string && data.dados.size() <= 900000));
+    }
+
+    function isValidChat(data) {
+      return data.keys().hasOnly([
+        'clientName',
+        'lastMessage',
+        'lastMessageTimestamp',
+        'lastSender',
+        'unreadAdmin',
+        'unreadClient'
+      ]) &&
+        (!('clientName' in data) || (data.clientName is string && data.clientName.size() <= 300)) &&
+        (!('lastMessage' in data) || (data.lastMessage is string && data.lastMessage.size() <= 4000)) &&
+        (!('lastMessageTimestamp' in data) || (data.lastMessageTimestamp is string && data.lastMessageTimestamp.size() <= 64)) &&
+        (!('lastSender' in data) || (data.lastSender is string && data.lastSender in ['admin', 'client'])) &&
+        (!('unreadAdmin' in data) || (data.unreadAdmin is number && data.unreadAdmin >= 0)) &&
+        (!('unreadClient' in data) || (data.unreadClient is number && data.unreadClient >= 0));
+    }
+
+    function isValidChatMessage(data) {
+      return data.keys().hasAll(['sender', 'text', 'timestamp']) &&
+        data.keys().hasOnly(['sender', 'text', 'timestamp', 'read']) &&
+        data.sender is string && data.sender in ['admin', 'client'] &&
+        data.text is string && data.text.size() <= 4000 &&
+        data.timestamp is string && data.timestamp.size() <= 64 &&
+        (!('read' in data) || data.read is bool);
+    }
+
+    function isValidScheduleLog(data) {
+      return data.keys().hasAll(['id', 'clientId', 'status']) &&
+        data.keys().hasOnly([
+          'id',
+          'clientId',
+          'clientName',
+          'clientCpf',
+          'createdAt',
+          'dataVencimento',
+          'dateISO',
+          'deliveryMethod',
+          'dias',
+          'errorMessage',
+          'hasCustomPhone',
+          'message',
+          'parcelaIndex',
+          'parcelaNumero',
+          'phone',
+          'phoneDigits',
+          'prazo',
+          'scheduledForTime',
+          'sentAt',
+          'simIndex',
+          'situacao',
+          'status',
+          'valor',
+          'valorDivida'
+        ]) &&
+        data.id is string && data.id.size() <= 128 &&
+        data.clientId is string && data.clientId.size() <= 128 &&
+        data.status is string && data.status.size() <= 32;
+    }
+
+    function isValidAuditHistory(data) {
+      return data.keys().hasAll(['type', 'clientId', 'timestamp']) &&
+        data.keys().hasOnly([
+          'type',
+          'clientId',
+          'clientName',
+          'timestamp',
+          'data',
+          'hora',
+          'previousSimulacoes',
+          'newSimulacoes'
+        ]) &&
+        data.type is string && data.type.size() <= 64 &&
+        data.clientId is string && data.clientId.size() <= 128 &&
+        data.timestamp is string && data.timestamp.size() <= 64;
+    }
+
+    function isValidPushSubscription(data) {
+      return data.keys().hasAll(['id', 'endpoint']) &&
+        data.keys().hasOnly([
+          'id',
+          'endpoint',
+          'expirationTime',
+          'keys',
+          'deviceLabel',
+          'createdAt',
+          'lastSuccessAt'
+        ]) &&
+        data.id is string && data.id.size() <= 128 &&
+        data.endpoint is string && data.endpoint.size() <= 2048;
+    }
+
+    function isValidPushSentLog(data) {
+      return data.keys().hasAll(['id', 'dateISO', 'sentAt']) &&
+        data.keys().hasOnly(['id', 'dateISO', 'sentAt']) &&
+        data.id is string && data.id.size() <= 128 &&
+        data.dateISO is string && data.dateISO.size() <= 32 &&
+        data.sentAt is string && data.sentAt.size() <= 64;
+    }
+
+    function isValidAdminTransaction(data) {
+      return data.keys().size() <= 20 &&
+        (!('id' in data) || (data.id is string && data.id.size() <= 128)) &&
+        (!('tipo' in data) || (data.tipo is string && data.tipo.size() <= 64)) &&
+        (!('descricao' in data) || (data.descricao is string && data.descricao.size() <= 500)) &&
+        (!('data' in data) || (data.data is string && data.data.size() <= 32));
+    }
+
+    match /test/connection {
+      allow get: if true;
+      allow list, create, update, delete: if false;
+    }
+
+    match /admins/{uid} {
+      allow get: if isSignedIn() && isValidId(uid) && (request.auth.uid == uid || isAdmin());
+      allow list, create, update, delete: if false;
+    }
+
+    match /produtos/{produtoId} {
+      allow get: if isValidId(produtoId);
+      allow list: if true;
+      allow create: if isAdmin() && isValidId(produtoId) && isValidProduto(incoming());
+      allow update: if isAdmin() && isValidId(produtoId) && isValidProduto(incoming());
+      allow delete: if isAdmin() && isValidId(produtoId);
+    }
+
+    match /public_settings/{settingId} {
+      allow get: if isValidId(settingId);
+      allow list: if false;
+      allow create, update: if isAdmin() && isValidId(settingId) && isValidPublicSettings(incoming());
+      allow delete: if isAdmin() && isValidId(settingId);
+    }
+
+    match /admin_settings/{settingId} {
+      allow get: if isAdmin() && isValidId(settingId);
+      allow list: if isAdmin();
+      allow create, update: if isAdmin() && isValidId(settingId) && isValidAdminSettings(incoming());
+      allow delete: if isAdmin() && isValidId(settingId);
+    }
+
+    match /clients/{clientId} {
+      allow get: if isAdmin() && isValidId(clientId);
+      allow list: if isAdmin();
+      allow create: if isAdmin() && isValidId(clientId) && isValidClient(incoming());
+      allow update: if isAdmin() && isValidId(clientId) && isValidClient(incoming());
+      allow delete: if isAdmin() && isValidId(clientId);
+    }
+
+    match /chats/{chatId} {
+      allow get: if isAdmin() && isValidId(chatId);
+      allow list: if isAdmin();
+      allow create, update: if isAdmin() && isValidId(chatId) && isValidChat(incoming());
+      allow delete: if isAdmin() && isValidId(chatId);
+
+      match /messages/{messageId} {
+        allow get: if isAdmin() && isValidId(chatId) && isValidId(messageId);
+        allow list: if isAdmin() && isValidId(chatId);
+        allow create, update: if isAdmin() && isValidId(chatId) && isValidId(messageId) && isValidChatMessage(incoming());
+        allow delete: if isAdmin() && isValidId(chatId) && isValidId(messageId);
+      }
+    }
+
+    match /whatsapp_schedule_logs/{logId} {
+      allow get: if isAdmin() && isValidId(logId);
+      allow list: if isAdmin();
+      allow create, update: if isAdmin() && isValidId(logId) && isValidScheduleLog(incoming());
+      allow delete: if isAdmin() && isValidId(logId);
+    }
+
+    match /audit_history/{auditId} {
+      allow get: if isAdmin() && isValidId(auditId);
+      allow list: if isAdmin();
+      allow create: if isAdmin() && isValidId(auditId) && isValidAuditHistory(incoming());
+      allow update, delete: if false;
+    }
+
+    match /push_subscriptions/{subId} {
+      allow get: if isAdmin() && isValidId(subId);
+      allow list: if isAdmin();
+      allow create, update: if isAdmin() && isValidId(subId) && isValidPushSubscription(incoming());
+      allow delete: if isAdmin() && isValidId(subId);
+    }
+
+    match /push_sent_logs/{logId} {
+      allow get: if isAdmin() && isValidId(logId);
+      allow list: if isAdmin();
+      allow create, update: if isAdmin() && isValidId(logId) && isValidPushSentLog(incoming());
+      allow delete: if isAdmin() && isValidId(logId);
+    }
+
+    match /admin-transactions/{txId} {
+      allow get: if isAdmin() && isValidId(txId);
+      allow list: if isAdmin();
+      allow create, update: if isAdmin() && isValidId(txId) && isValidAdminTransaction(incoming());
+      allow delete: if isAdmin() && isValidId(txId);
+    }
+  }
+}

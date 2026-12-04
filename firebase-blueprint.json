@@ -1,0 +1,186 @@
+{
+  "entities": {
+    "Produto": {
+      "title": "Produto",
+      "description": "Item de crédito ou serviço exibido no catálogo público.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "nome": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "descricao": { "type": "string", "maxLength": 2000 },
+        "preco": { "type": "string", "maxLength": 64 },
+        "precoOferta": { "type": "string", "maxLength": 64 },
+        "imagemUrl": { "type": "string", "maxLength": 2048 }
+      },
+      "required": ["nome"]
+    },
+    "PublicSettings": {
+      "title": "PublicSettings",
+      "description": "Parâmetros públicos de simulação de juros e feriados (sem credenciais nem webhooks).",
+      "type": "object",
+      "properties": {
+        "taxaJuros": { "type": "string", "maxLength": 32 },
+        "taxaAtrasoDia": { "type": "string", "maxLength": 32 },
+        "tipoTaxa": { "type": "string", "maxLength": 32 },
+        "diasLembreteAntecipado": { "type": "string", "maxLength": 16 },
+        "feriadosConfig": { "type": "object" },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      }
+    },
+    "AdminSettings": {
+      "title": "AdminSettings",
+      "description": "Configurações administrativas completas e credenciais VAPID.",
+      "type": "object",
+      "properties": {
+        "taxaJuros": { "type": "string", "maxLength": 32 },
+        "taxaAtrasoDia": { "type": "string", "maxLength": 32 },
+        "tipoTaxa": { "type": "string", "maxLength": 32 },
+        "diasLembreteAntecipado": { "type": "string", "maxLength": 16 }
+      }
+    },
+    "Client": {
+      "title": "Client",
+      "description": "Ficha cadastral completa do cliente, simulações, parcelas e documentos.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "nomeCompleto": { "type": "string", "minLength": 1, "maxLength": 300 },
+        "cpf": { "type": "string", "maxLength": 32 },
+        "dataCadastro": { "type": "string", "maxLength": 64 },
+        "dataAtualizacaoDados": { "type": "string", "maxLength": 64 },
+        "fichaVisualizada": { "type": "boolean" },
+        "arquivos": { "type": "array" },
+        "dados": { "type": "object" }
+      },
+      "required": ["nomeCompleto", "cpf"]
+    },
+    "Chat": {
+      "title": "Chat",
+      "description": "Resumo da conversa entre administrador e cliente.",
+      "type": "object",
+      "properties": {
+        "clientName": { "type": "string", "maxLength": 300 },
+        "lastMessage": { "type": "string", "maxLength": 4000 },
+        "lastMessageTimestamp": { "type": "string", "maxLength": 64 },
+        "lastSender": { "type": "string", "enum": ["admin", "client"] },
+        "unreadAdmin": { "type": "number" },
+        "unreadClient": { "type": "number" }
+      }
+    },
+    "ChatMessage": {
+      "title": "ChatMessage",
+      "description": "Mensagem individual de um chat.",
+      "type": "object",
+      "properties": {
+        "sender": { "type": "string", "enum": ["admin", "client"] },
+        "text": { "type": "string", "maxLength": 4000 },
+        "timestamp": { "type": "string", "maxLength": 64 },
+        "read": { "type": "boolean" }
+      },
+      "required": ["sender", "text", "timestamp"]
+    },
+    "WhatsAppScheduleLog": {
+      "title": "WhatsAppScheduleLog",
+      "description": "Registro de lembrete agendado do WhatsApp.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "clientId": { "type": "string", "maxLength": 128 },
+        "clientName": { "type": "string", "maxLength": 300 },
+        "dateISO": { "type": "string", "maxLength": 32 },
+        "status": { "type": "string", "maxLength": 32 }
+      },
+      "required": ["id", "clientId", "status"]
+    },
+    "AuditHistory": {
+      "title": "AuditHistory",
+      "description": "Histórico imutável de alterações em simulações e anotações.",
+      "type": "object",
+      "properties": {
+        "type": { "type": "string", "maxLength": 64 },
+        "clientId": { "type": "string", "maxLength": 128 },
+        "clientName": { "type": "string", "maxLength": 300 },
+        "timestamp": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["type", "clientId", "timestamp"]
+    },
+    "PushSubscription": {
+      "title": "PushSubscription",
+      "description": "Assinatura Web Push do painel administrativo.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "endpoint": { "type": "string", "maxLength": 2048 }
+      },
+      "required": ["id", "endpoint"]
+    },
+    "PushSentLog": {
+      "title": "PushSentLog",
+      "description": "Registro de envio de notificações push.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "dateISO": { "type": "string", "maxLength": 32 },
+        "sentAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "dateISO", "sentAt"]
+    },
+    "AdminTransaction": {
+      "title": "AdminTransaction",
+      "description": "Registro financeiro de movimentações administrativas.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "tipo": { "type": "string", "maxLength": 64 },
+        "descricao": { "type": "string", "maxLength": 500 },
+        "data": { "type": "string", "maxLength": 32 }
+      }
+    }
+  },
+  "firestore": {
+    "/produtos/{produtoId}": {
+      "schema": { "$ref": "#/entities/Produto" },
+      "description": "Catálogo de produtos e modalidades de empréstimo."
+    },
+    "/public_settings/{settingId}": {
+      "schema": { "$ref": "#/entities/PublicSettings" },
+      "description": "Parâmetros públicos de simulação e feriados."
+    },
+    "/admin_settings/{settingId}": {
+      "schema": { "$ref": "#/entities/AdminSettings" },
+      "description": "Configurações administrativas privadas e chaves VAPID."
+    },
+    "/clients/{clientId}": {
+      "schema": { "$ref": "#/entities/Client" },
+      "description": "Cadastro de clientes e empréstimos."
+    },
+    "/chats/{chatId}": {
+      "schema": { "$ref": "#/entities/Chat" },
+      "description": "Metadados das conversas de atendimento."
+    },
+    "/chats/{chatId}/messages/{messageId}": {
+      "schema": { "$ref": "#/entities/ChatMessage" },
+      "description": "Mensagens individuais de atendimento."
+    },
+    "/whatsapp_schedule_logs/{logId}": {
+      "schema": { "$ref": "#/entities/WhatsAppScheduleLog" },
+      "description": "Fila e histórico de disparos agendados no WhatsApp."
+    },
+    "/audit_history/{auditId}": {
+      "schema": { "$ref": "#/entities/AuditHistory" },
+      "description": "Logs de auditoria de alterações."
+    },
+    "/push_subscriptions/{subId}": {
+      "schema": { "$ref": "#/entities/PushSubscription" },
+      "description": "Dispositivos inscritos para notificações push."
+    },
+    "/push_sent_logs/{logId}": {
+      "schema": { "$ref": "#/entities/PushSentLog" },
+      "description": "Controle de deduplicação de alertas push."
+    },
+    "/admin-transactions/{txId}": {
+      "schema": { "$ref": "#/entities/AdminTransaction" },
+      "description": "Movimentações financeiras do painel."
+    }
+  }
+}
