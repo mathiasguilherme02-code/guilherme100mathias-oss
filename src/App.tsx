@@ -8,6 +8,9 @@ import {
   signInAdminWithGoogle,
   signOutAdminFromFirebase,
 } from "./firebase";
+import { apiFetch } from "./utils/firestoreBridge";
+
+const fetch = apiFetch;
 import {
   User,
   MapPin,

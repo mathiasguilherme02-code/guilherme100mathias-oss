@@ -1,8 +1,10 @@
 import { initializeApp, getApps, getApp } from 'firebase/app';
 import {
   getAuth,
+  getRedirectResult,
   GoogleAuthProvider,
   signInWithPopup,
+  signInWithRedirect,
   signOut,
   type User,
 } from 'firebase/auth';
@@ -93,15 +95,31 @@ export function isAuthorizedAdminUser(user: User | null | undefined): boolean {
   return user.email.trim().toLowerCase() === ADMIN_GOOGLE_EMAIL.toLowerCase();
 }
 
+void getRedirectResult(firebaseAuth)
+  .then(async (result) => {
+    if (result?.user && !isAuthorizedAdminUser(result.user)) {
+      await signOut(firebaseAuth).catch(() => {});
+    }
+  })
+  .catch(() => {});
+
 export async function signInAdminWithGoogle(): Promise<User> {
-  const result = await signInWithPopup(firebaseAuth, googleProvider);
-  if (!isAuthorizedAdminUser(result.user)) {
-    await signOut(firebaseAuth).catch(() => {});
-    throw new Error(
-      `A conta ${result.user.email || 'selecionada'} não está autorizada. Entre com ${ADMIN_GOOGLE_EMAIL}.`,
-    );
+  try {
+    const result = await signInWithPopup(firebaseAuth, googleProvider);
+    if (!isAuthorizedAdminUser(result.user)) {
+      await signOut(firebaseAuth).catch(() => {});
+      throw new Error(
+        `A conta ${result.user.email || 'selecionada'} não está autorizada. Entre com ${ADMIN_GOOGLE_EMAIL}.`,
+      );
+    }
+    return result.user;
+  } catch (err: any) {
+    if (err?.code === 'auth/popup-blocked') {
+      await signInWithRedirect(firebaseAuth, googleProvider);
+      throw new Error('Redirecionando para login seguro do Google...');
+    }
+    throw err;
   }
-  return result.user;
 }
 
 export async function signOutAdminFromFirebase(): Promise<void> {

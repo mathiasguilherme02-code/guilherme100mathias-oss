@@ -9,6 +9,22 @@ installFirestoreApiBridge();
 
 // Proactively check for Service Worker updates on boot so users don't see stale cached UI
 if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
+  const hadController = Boolean(navigator.serviceWorker.controller);
+  let swReloaded = false;
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    if (!hadController || swReloaded) return;
+    try {
+      const key = 'gm_sw_reload_ts';
+      const last = Number(sessionStorage.getItem(key) || '0');
+      if (Date.now() - last < 15000) return;
+      sessionStorage.setItem(key, String(Date.now()));
+    } catch {
+      // ignore storage errors
+    }
+    swReloaded = true;
+    window.location.reload();
+  });
+
   navigator.serviceWorker
     .getRegistrations()
     .then((registrations) => {

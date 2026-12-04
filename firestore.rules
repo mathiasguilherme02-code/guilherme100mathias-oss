@@ -83,6 +83,27 @@ service cloud.firestore {
         (!('dados' in data) || data.dados is map || (data.dados is string && data.dados.size() <= 900000));
     }
 
+    function isValidPublicClientCreate(clientId, data) {
+      return clientId != 'admin-transactions' &&
+        data.keys().hasAll(['id', 'nomeCompleto', 'cpf', 'dataCadastro', 'dados']) &&
+        data.keys().hasOnly([
+          'id',
+          'nomeCompleto',
+          'cpf',
+          'dataCadastro',
+          'dataAtualizacaoDados',
+          'arquivos',
+          'dados'
+        ]) &&
+        data.id == clientId &&
+        data.nomeCompleto is string && data.nomeCompleto.size() >= 2 && data.nomeCompleto.size() <= 300 &&
+        data.cpf is string && data.cpf.size() >= 11 && data.cpf.size() <= 18 &&
+        data.dataCadastro is string && data.dataCadastro.size() >= 8 && data.dataCadastro.size() <= 64 &&
+        (!('dataAtualizacaoDados' in data) || (data.dataAtualizacaoDados is string && data.dataAtualizacaoDados.size() <= 64)) &&
+        (!('arquivos' in data) || (data.arquivos is list && data.arquivos.size() <= 20)) &&
+        data.dados is map;
+    }
+
     function isValidChat(data) {
       return data.keys().hasOnly([
         'clientName',
@@ -225,7 +246,10 @@ service cloud.firestore {
     match /clients/{clientId} {
       allow get: if isAdmin() && isValidId(clientId);
       allow list: if isAdmin();
-      allow create: if isAdmin() && isValidId(clientId) && isValidClient(incoming());
+      allow create: if isValidId(clientId) && (
+        (isAdmin() && isValidClient(incoming())) ||
+        isValidPublicClientCreate(clientId, incoming())
+      );
       allow update: if isAdmin() && isValidId(clientId) && isValidClient(incoming());
       allow delete: if isAdmin() && isValidId(clientId);
     }

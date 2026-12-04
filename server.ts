@@ -774,6 +774,7 @@ function broadcastUpdate(type: string, payload?: any) {
 
 // Admin Auth Status & First-Run Setup
 app.get("/api/admin/auth-status", async (_req, res) => {
+  res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
   if (ENV_ADMIN_PASSWORD) {
     return res.json({ needsSetup: false, configuredByEnv: true });
   }
@@ -1416,7 +1417,10 @@ app.put("/api/settings", requireAdmin, async (req, res) => {
   }
 });
 
-app.get("/api/sysinfo", (_req, res) => { res.json({ hasDb: !!db }); });
+app.get("/api/sysinfo", (_req, res) => {
+  res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
+  res.json({ hasDb: !!db });
+});
 
 function sanitizeClientForList(c: any) {
   const shallow = { ...c };

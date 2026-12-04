@@ -261,12 +261,22 @@ async function handleFirestoreApiRequest(
   if (pathname === '/api/produtos' && method === 'POST') {
     if (!isAdminAuthenticated()) return jsonResponse({ error: 'Não autorizado' }, 403);
     const body = parseJsonBody(init);
-    if (typeof body.imagemUrl === 'string' && body.imagemUrl.startsWith('data:')) {
-      body.imagemUrl = await uploadDataUrlIfNeeded(body.imagemUrl, `produtos/${Date.now()}_imagem`);
+    let imagemUrl = typeof body.imagemUrl === 'string' ? body.imagemUrl : '';
+    if (imagemUrl.startsWith('data:')) {
+      imagemUrl = await uploadDataUrlIfNeeded(imagemUrl, `produtos/${Date.now()}_imagem`);
     }
+    const produtoPayload: Record<string, string> = {
+      nome: String(body.nome || '').trim() || 'Produto',
+    };
+    if (body.descricao != null) produtoPayload.descricao = String(body.descricao);
+    if (body.preco != null && String(body.preco) !== '') produtoPayload.preco = String(body.preco);
+    if (body.precoOferta != null && String(body.precoOferta) !== '') {
+      produtoPayload.precoOferta = String(body.precoOferta);
+    }
+    if (imagemUrl) produtoPayload.imagemUrl = imagemUrl;
     try {
-      const docRef = await addDoc(collection(firestoreDb, 'produtos'), sanitizeForFirestore(body));
-      return jsonResponse({ id: docRef.id, ...body });
+      const docRef = await addDoc(collection(firestoreDb, 'produtos'), produtoPayload);
+      return jsonResponse({ id: docRef.id, ...produtoPayload });
     } catch (err) {
       handleFirestoreError(err, OperationType.CREATE, 'produtos');
     }
@@ -284,12 +294,23 @@ async function handleFirestoreApiRequest(
       }
     }
     const body = parseJsonBody(init);
-    if (typeof body.imagemUrl === 'string' && body.imagemUrl.startsWith('data:')) {
-      body.imagemUrl = await uploadDataUrlIfNeeded(body.imagemUrl, `produtos/${Date.now()}_imagem`);
+    let imagemUrl = typeof body.imagemUrl === 'string' ? body.imagemUrl : '';
+    if (imagemUrl.startsWith('data:')) {
+      imagemUrl = await uploadDataUrlIfNeeded(imagemUrl, `produtos/${Date.now()}_imagem`);
     }
+    const produtoPayload: Record<string, string> = {
+      id,
+      nome: String(body.nome || '').trim() || 'Produto',
+    };
+    if (body.descricao != null) produtoPayload.descricao = String(body.descricao);
+    if (body.preco != null && String(body.preco) !== '') produtoPayload.preco = String(body.preco);
+    if (body.precoOferta != null && String(body.precoOferta) !== '') {
+      produtoPayload.precoOferta = String(body.precoOferta);
+    }
+    if (imagemUrl) produtoPayload.imagemUrl = imagemUrl;
     try {
-      await updateDoc(doc(firestoreDb, 'produtos', id), sanitizeForFirestore(body));
-      return jsonResponse({ id, ...body });
+      await setDoc(doc(firestoreDb, 'produtos', id), produtoPayload, { merge: true });
+      return jsonResponse(produtoPayload);
     } catch (err) {
       handleFirestoreError(err, OperationType.UPDATE, `produtos/${id}`);
     }
@@ -358,41 +379,60 @@ async function handleFirestoreApiRequest(
   }
 
   if (pathname === '/api/clients' && method === 'POST') {
-    if (!isAdminAuthenticated()) {
-      return jsonResponse(
-        {
-          error:
-            'Cadastro público offline no modo sem servidor. Conecte o IAM/FIREBASE_SERVICE_ACCOUNT no servidor ou faça o cadastro pelo painel administrativo.',
-        },
-        403,
-      );
-    }
+    const isAdminUser = isAdminAuthenticated();
     const body = parseJsonBody(init);
     const cpfDigits = normalizeCpfDigits(body.cpf);
     if (!cpfDigits || !body.nomeCompleto) {
       return jsonResponse({ error: 'Nome e CPF são obrigatórios' }, 400);
     }
     const safeId =
-      typeof body.id === 'string' && body.id.trim()
+      isAdminUser && typeof body.id === 'string' && body.id.trim()
         ? body.id.trim().replace(/[^a-zA-Z0-9_-]/g, '')
         : `${cpfDigits}_${Date.now()}`;
-    let dataCadastro = body.dataCadastro || new Date().toISOString();
-    if (typeof dataCadastro === 'string' && dataCadastro.includes('/')) {
+    let dataCadastro = typeof body.dataCadastro === 'string' && body.dataCadastro.trim()
+      ? body.dataCadastro.trim()
+      : new Date().toISOString();
+    if (dataCadastro.includes('/')) {
       const p = dataCadastro.split('/');
       if (p.length === 3) dataCadastro = `${p[2]}-${p[1]}-${p[0]}`;
     }
-    const processed = await processClientFilesClientSide({ ...body, cpf: cpfDigits, id: safeId });
+
+    const sanitizedBody = { ...body, cpf: cpfDigits, id: safeId };
+    if (!isAdminUser && Array.isArray(sanitizedBody.simulacoes)) {
+      sanitizedBody.simulacoes = sanitizedBody.simulacoes.map((sim: any) => {
+        if (!sim || typeof sim !== 'object') return sim;
+        const copySim = { ...sim };
+        if (copySim.status === 'aprovado') copySim.status = 'pendente';
+        delete copySim.clientAccepted;
+        return copySim;
+      });
+    }
+
+    const processed = isAdminUser
+      ? await processClientFilesClientSide(sanitizedBody)
+      : sanitizedBody;
     const topFields = new Set(['id', 'nomeCompleto', 'cpf', 'dataCadastro', 'dataAtualizacaoDados', 'fichaVisualizada', 'arquivos']);
     const dados: Record<string, any> = {};
     const finalDoc: Record<string, any> = {
       id: safeId,
-      nomeCompleto: String(processed.nomeCompleto),
+      nomeCompleto: String(processed.nomeCompleto).trim().slice(0, 300),
       cpf: cpfDigits,
-      dataCadastro,
+      dataCadastro: String(dataCadastro).slice(0, 64),
     };
     for (const k of Object.keys(processed)) {
-      if (topFields.has(k)) finalDoc[k] = processed[k];
-      else dados[k] = processed[k];
+      const val = processed[k];
+      if (val === undefined || val === null) continue;
+      if (topFields.has(k)) {
+        if (k === 'fichaVisualizada') {
+          if (isAdminUser && typeof val === 'boolean') finalDoc[k] = val;
+        } else if (k === 'arquivos') {
+          if (Array.isArray(val)) finalDoc[k] = val;
+        } else if (k === 'dataAtualizacaoDados') {
+          if (typeof val === 'string' && val.trim()) finalDoc[k] = val.trim().slice(0, 64);
+        }
+      } else {
+        dados[k] = val;
+      }
     }
     finalDoc.dados = dados;
     try {
@@ -428,14 +468,22 @@ async function handleFirestoreApiRequest(
         const dados: Record<string, any> = {};
         const finalDoc: Record<string, any> = {
           id,
-          nomeCompleto: String(merged.nomeCompleto || 'Cliente'),
-          cpf: normalizeCpfDigits(merged.cpf),
+          nomeCompleto: String(merged.nomeCompleto || 'Cliente').slice(0, 300),
+          cpf: normalizeCpfDigits(merged.cpf) || id,
           dataAtualizacaoDados: nowISO,
         };
         for (const k of Object.keys(merged)) {
           if (k === 'dataAtualizacaoDados') continue;
-          if (topFields.has(k)) finalDoc[k] = merged[k];
-          else dados[k] = merged[k];
+          const val = merged[k];
+          if (val === undefined || val === null) continue;
+          if (topFields.has(k)) {
+            if (k === 'fichaVisualizada' && typeof val !== 'boolean') continue;
+            if (k === 'arquivos' && !Array.isArray(val)) continue;
+            if (k === 'dataCadastro' && (typeof val !== 'string' || !val.trim())) continue;
+            finalDoc[k] = val;
+          } else {
+            dados[k] = val;
+          }
         }
         dados.dataAtualizacaoDados = nowISO;
         finalDoc.dados = dados;
@@ -471,10 +519,22 @@ async function handleFirestoreApiRequest(
       const body = parseJsonBody(init);
       const topFields = new Set(['id', 'nomeCompleto', 'cpf', 'dataCadastro', 'dataAtualizacaoDados', 'fichaVisualizada', 'arquivos']);
       const dados: Record<string, any> = {};
-      const finalDoc: Record<string, any> = { id };
+      const finalDoc: Record<string, any> = {
+        id,
+        nomeCompleto: String(body.nomeCompleto || 'Cliente').slice(0, 300),
+        cpf: normalizeCpfDigits(body.cpf) || id,
+      };
       for (const k of Object.keys(body)) {
-        if (topFields.has(k)) finalDoc[k] = body[k];
-        else dados[k] = body[k];
+        const val = body[k];
+        if (val === undefined || val === null) continue;
+        if (topFields.has(k)) {
+          if (k === 'fichaVisualizada' && typeof val !== 'boolean') continue;
+          if (k === 'arquivos' && !Array.isArray(val)) continue;
+          if ((k === 'dataCadastro' || k === 'dataAtualizacaoDados') && (typeof val !== 'string' || !val.trim())) continue;
+          finalDoc[k] = val;
+        } else {
+          dados[k] = val;
+        }
       }
       finalDoc.dados = dados;
       try {
@@ -506,8 +566,21 @@ async function handleFirestoreApiRequest(
           : {};
         let client = { ...body };
         if (client.cpf) client.cpf = normalizeCpfDigits(client.cpf);
-        if ((!Array.isArray(client.arquivos) || client.arquivos.length === 0) && Array.isArray(existingMerged.arquivos)) {
-          client.arquivos = existingMerged.arquivos;
+        const existingArquivos = Array.isArray(existingMerged.arquivos)
+          ? existingMerged.arquivos
+          : [];
+        if (!Array.isArray(client.arquivos) || client.arquivos.length === 0) {
+          if (existingArquivos.length > 0) client.arquivos = existingArquivos;
+        } else if (existingArquivos.length > 0) {
+          client.arquivos = client.arquivos.map((item: any, idx: number) => {
+            if (item && typeof item === 'object' && item.hasAttachment && !item.url && !item.preview) {
+              const matched =
+                existingArquivos.find((ex: any) => ex && typeof ex === 'object' && ex.name && ex.name === item.name) ||
+                existingArquivos[idx];
+              if (matched) return matched;
+            }
+            return item;
+          });
         }
         client = await processClientFilesClientSide(client);
         if (typeof client.dataCadastro === 'string' && client.dataCadastro.includes('/')) {
@@ -518,12 +591,20 @@ async function handleFirestoreApiRequest(
         const dados: Record<string, any> = {};
         const finalDoc: Record<string, any> = {
           id,
-          nomeCompleto: String(client.nomeCompleto || existingMerged.nomeCompleto || 'Cliente'),
-          cpf: normalizeCpfDigits(client.cpf || existingMerged.cpf || id),
+          nomeCompleto: String(client.nomeCompleto || existingMerged.nomeCompleto || 'Cliente').slice(0, 300),
+          cpf: normalizeCpfDigits(client.cpf || existingMerged.cpf || id) || id,
         };
         for (const k of Object.keys(client)) {
-          if (topFields.has(k)) finalDoc[k] = client[k];
-          else dados[k] = client[k];
+          const val = client[k];
+          if (val === undefined || val === null) continue;
+          if (topFields.has(k)) {
+            if (k === 'fichaVisualizada' && typeof val !== 'boolean') continue;
+            if (k === 'arquivos' && !Array.isArray(val)) continue;
+            if ((k === 'dataCadastro' || k === 'dataAtualizacaoDados') && (typeof val !== 'string' || !val.trim())) continue;
+            finalDoc[k] = val;
+          } else {
+            dados[k] = val;
+          }
         }
         finalDoc.dados = dados;
         await setDoc(docRef, sanitizeForFirestore(finalDoc));
@@ -549,7 +630,7 @@ async function handleFirestoreApiRequest(
     try {
       const snap = await getDocs(collection(firestoreDb, 'chats'));
       const chats = snap.docs
-        .map((d) => ({ ...d.data(), clientId: d.id }))
+        .map((d) => ({ id: d.id, clientId: d.id, ...d.data() }))
         .sort((a: any, b: any) =>
           String(b.lastMessageTimestamp || '').localeCompare(String(a.lastMessageTimestamp || '')),
         );
@@ -768,9 +849,41 @@ async function handleFirestoreApiRequest(
     }
   }
 
+  if (pathname === '/api/whatsapp-schedule/bulk-retry-errors' && method === 'POST') {
+    if (!isAdminAuthenticated()) return jsonResponse({ error: 'Não autorizado' }, 403);
+    const body = parseJsonBody(init);
+    const ids: string[] = Array.isArray(body.ids) ? body.ids : [];
+    try {
+      for (const id of ids) {
+        await setDoc(
+          doc(firestoreDb, 'whatsapp_schedule_logs', String(id)),
+          { status: 'pendente', errorMessage: '' },
+          { merge: true },
+        );
+      }
+      return jsonResponse({ success: true, count: ids.length });
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, 'whatsapp_schedule_logs');
+    }
+  }
+
   if (pathname.startsWith('/api/whatsapp-schedule/')) {
     if (!isAdminAuthenticated()) return jsonResponse({ error: 'Não autorizado' }, 403);
-    const id = decodeURIComponent(pathname.slice('/api/whatsapp-schedule/'.length));
+    const rest = pathname.slice('/api/whatsapp-schedule/'.length);
+    if (rest.endsWith('/resend') && method === 'POST') {
+      const id = decodeURIComponent(rest.slice(0, -'/resend'.length));
+      try {
+        await setDoc(
+          doc(firestoreDb, 'whatsapp_schedule_logs', id),
+          { status: 'pendente', errorMessage: '' },
+          { merge: true },
+        );
+        return jsonResponse({ success: true });
+      } catch (err) {
+        handleFirestoreError(err, OperationType.UPDATE, `whatsapp_schedule_logs/${id}`);
+      }
+    }
+    const id = decodeURIComponent(rest);
     if (method === 'DELETE') {
       try {
         await deleteDoc(doc(firestoreDb, 'whatsapp_schedule_logs', id));
@@ -849,65 +962,74 @@ async function handleFirestoreApiRequest(
   return jsonResponse({ error: 'Operação indisponível no modo cliente sem servidor conectado.' }, 501);
 }
 
+let capturedNativeFetch: typeof window.fetch | null = null;
+
+function getNativeFetch(): typeof window.fetch {
+  if (!capturedNativeFetch) {
+    capturedNativeFetch = window.fetch.bind(window);
+  }
+  return capturedNativeFetch;
+}
+
+async function checkHasServerDb(): Promise<boolean> {
+  const now = Date.now();
+  if (cachedHasServerDb !== null && now - lastSysinfoCheckAt < SYSINFO_TTL_MS) {
+    return cachedHasServerDb;
+  }
+  try {
+    const res = await getNativeFetch()('/api/sysinfo', { cache: 'no-store' });
+    if (res.ok) {
+      const data = await res.json();
+      cachedHasServerDb = Boolean(data?.hasDb);
+      lastSysinfoCheckAt = now;
+      return cachedHasServerDb;
+    }
+  } catch {
+    // ignore and fall back to client Firestore
+  }
+  cachedHasServerDb = false;
+  lastSysinfoCheckAt = now;
+  return false;
+}
+
+export async function apiFetch(
+  input: RequestInfo | URL,
+  init?: RequestInit,
+): Promise<Response> {
+  const native = getNativeFetch();
+  const rawUrl =
+    typeof input === 'string'
+      ? input
+      : input instanceof URL
+        ? input.toString()
+        : input.url;
+
+  const isLocalApi =
+    rawUrl.startsWith('/api/') ||
+    (typeof window !== 'undefined' && rawUrl.startsWith(`${window.location.origin}/api/`));
+
+  if (!isLocalApi || rawUrl.includes('/api/sysinfo')) {
+    return native(input, init);
+  }
+
+  const hasServerDb = await checkHasServerDb();
+  if (hasServerDb) {
+    return native(input, init);
+  }
+
+  return handleFirestoreApiRequest(rawUrl, init);
+}
+
 export function installFirestoreApiBridge() {
   if (bridgeInstalled || typeof window === 'undefined') return;
   bridgeInstalled = true;
-
-  const nativeFetch = window.fetch.bind(window);
-
-  async function checkHasServerDb(): Promise<boolean> {
-    const now = Date.now();
-    if (cachedHasServerDb !== null && now - lastSysinfoCheckAt < SYSINFO_TTL_MS) {
-      return cachedHasServerDb;
-    }
-    try {
-      const res = await nativeFetch('/api/sysinfo', { cache: 'no-store' });
-      if (res.ok) {
-        const data = await res.json();
-        cachedHasServerDb = Boolean(data?.hasDb);
-        lastSysinfoCheckAt = now;
-        return cachedHasServerDb;
-      }
-    } catch {
-      // ignore and fall back to client Firestore
-    }
-    cachedHasServerDb = false;
-    lastSysinfoCheckAt = now;
-    return false;
-  }
-
-  const bridgedFetch = async (
-    input: RequestInfo | URL,
-    init?: RequestInit,
-  ): Promise<Response> => {
-    const rawUrl =
-      typeof input === 'string'
-        ? input
-        : input instanceof URL
-          ? input.toString()
-          : input.url;
-
-    const isLocalApi =
-      rawUrl.startsWith('/api/') ||
-      rawUrl.startsWith(`${window.location.origin}/api/`);
-
-    if (!isLocalApi || rawUrl.includes('/api/sysinfo')) {
-      return nativeFetch(input, init);
-    }
-
-    const hasServerDb = await checkHasServerDb();
-    if (hasServerDb) {
-      return nativeFetch(input, init);
-    }
-
-    return handleFirestoreApiRequest(rawUrl, init);
-  };
+  getNativeFetch();
 
   try {
     const ownDesc = Object.getOwnPropertyDescriptor(window, 'fetch');
     if (!ownDesc || ownDesc.configurable) {
       Object.defineProperty(window, 'fetch', {
-        value: bridgedFetch,
+        value: apiFetch,
         writable: true,
         configurable: true,
         enumerable: ownDesc ? ownDesc.enumerable : true,
@@ -915,25 +1037,10 @@ export function installFirestoreApiBridge() {
       return;
     }
     if (ownDesc.writable) {
-      window.fetch = bridgedFetch;
+      window.fetch = apiFetch;
       return;
     }
-  } catch (err) {
-    console.warn('Could not override window.fetch via defineProperty:', err);
-  }
-
-  try {
-    const proto = Object.getPrototypeOf(window);
-    const protoDesc = proto ? Object.getOwnPropertyDescriptor(proto, 'fetch') : undefined;
-    if (proto && (!protoDesc || protoDesc.configurable)) {
-      Object.defineProperty(proto, 'fetch', {
-        value: bridgedFetch,
-        writable: true,
-        configurable: true,
-        enumerable: protoDesc ? protoDesc.enumerable : true,
-      });
-    }
-  } catch (err) {
-    console.warn('Could not override prototype fetch:', err);
+  } catch {
+    // Non-configurable window.fetch in AI Studio iframe is handled via direct apiFetch calls
   }
 }
