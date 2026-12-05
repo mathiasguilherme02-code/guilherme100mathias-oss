@@ -170,14 +170,16 @@ function pickPublicSettings(data: any) {
   };
 }
 
+let clientStorageDisabled = false;
+
 async function uploadDataUrlIfNeeded(dataUrl: string, storagePath: string): Promise<string> {
-  if (!dataUrl.startsWith('data:')) return dataUrl;
+  if (!dataUrl.startsWith('data:') || clientStorageDisabled) return dataUrl;
   try {
     const fileRef = storageRef(firebaseStorage, storagePath);
     await uploadString(fileRef, dataUrl, 'data_url');
     return await getDownloadURL(fileRef);
-  } catch (e) {
-    console.warn('Storage upload skipped/failed, keeping inline payload if within limit:', e);
+  } catch {
+    clientStorageDisabled = true;
     return dataUrl;
   }
 }

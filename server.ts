@@ -174,14 +174,34 @@ const firebaseStorageBucket =
   (process.env.FIREBASE_STORAGE_BUCKET || "").trim() || `${firebaseProjectId}.firebasestorage.app`;
 
 const initFirebaseAdmin = async (): Promise<void> => {
+  const probeStorageBucket = async (appInstance: admin.app.App) => {
+    try {
+      const candidateBucket = appInstance.storage().bucket();
+      const [exists] = await Promise.race([
+        candidateBucket.exists(),
+        new Promise<[boolean]>((_, reject) =>
+          setTimeout(() => reject(new Error("Storage probe timeout")), 2500),
+        ),
+      ]);
+      if (exists) {
+        storage = candidateBucket;
+      } else {
+        storage = null;
+        console.info("Firebase Storage bucket not provisioned; using inline compressed attachments.");
+      }
+    } catch {
+      storage = null;
+    }
+  };
+
   try {
     if (serviceAccount && !admin.apps.length) {
-      admin.initializeApp({
+      const appInstance = admin.initializeApp({
         credential: admin.credential.cert(serviceAccount),
         storageBucket: firebaseStorageBucket,
       });
-      db = admin.firestore();
-      storage = admin.storage().bucket();
+      db = appInstance.firestore();
+      await probeStorageBucket(appInstance);
       console.log("Firebase Admin initialized successfully");
       return;
     }
@@ -201,7 +221,7 @@ const initFirebaseAdmin = async (): Promise<void> => {
           ),
         ]);
         db = candidateDb;
-        storage = adcApp.storage().bucket();
+        await probeStorageBucket(adcApp);
         console.log("Firebase Admin initialized via Application Default Credentials");
         return;
       } catch {
@@ -601,14 +621,17 @@ app.post("/api/produtos", requireAdmin, async (req, res) => {
       return res.json(p);
     }
     
-    if (produto.imagemUrl && produto.imagemUrl.startsWith('data:')) {
+    if (storage && produto.imagemUrl && produto.imagemUrl.startsWith('data:')) {
       try {
         const fileRef = ref(storage, `produtos/${Date.now()}_imagem`);
         await uploadString(fileRef, produto.imagemUrl, 'data_url');
         produto.imagemUrl = await getDownloadURL(fileRef);
-      } catch (e) {
-        console.error("Error uploading produto image:", e);
-        console.error("Data length:", produto.imagemUrl.length, "Starts with:", produto.imagemUrl.substring(0, 50));
+      } catch (e: any) {
+        if (e?.code === 404 || String(e?.message || '').includes('does not exist')) {
+          storage = null;
+        } else {
+          console.warn("Storage upload skipped for produto image:", e?.message || e);
+        }
       }
     }
 
@@ -640,14 +663,17 @@ app.put("/api/produtos/:id", requireAdmin, async (req, res) => {
       return res.json(mockProdutos[idx]);
     }
     
-    if (produto.imagemUrl && produto.imagemUrl.startsWith('data:')) {
+    if (storage && produto.imagemUrl && produto.imagemUrl.startsWith('data:')) {
       try {
         const fileRef = ref(storage, `produtos/${Date.now()}_imagem`);
         await uploadString(fileRef, produto.imagemUrl, 'data_url');
         produto.imagemUrl = await getDownloadURL(fileRef);
-      } catch (e) {
-        console.error("Error uploading produto image:", e);
-        console.error("Data length:", produto.imagemUrl.length, "Starts with:", produto.imagemUrl.substring(0, 50));
+      } catch (e: any) {
+        if (e?.code === 404 || String(e?.message || '').includes('does not exist')) {
+          storage = null;
+        } else {
+          console.warn("Storage upload skipped for produto image:", e?.message || e);
+        }
       }
     }
 
@@ -1550,8 +1576,12 @@ async function processClientFiles(client: any) {
              const downloadURL = await getDownloadURL(fileRef);
              arquivo.url = downloadURL;
           }
-        } catch (error) {
-          console.error("Error uploading file to storage:", error);
+        } catch (error: any) {
+          if (error?.code === 404 || String(error?.message || '').includes('does not exist')) {
+            storage = null;
+          } else {
+            console.warn("Storage upload skipped for client file:", error?.message || String(error));
+          }
         }
       }
     }
