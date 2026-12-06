@@ -582,9 +582,74 @@ function invalidateProdutosCache() {
   lastProdutosFetchTime = 0;
 }
 
+const decodeFirestoreRestValue = (val: any): any => {
+  if (!val || typeof val !== "object") return undefined;
+  if ("stringValue" in val) return val.stringValue;
+  if ("integerValue" in val) return Number(val.integerValue);
+  if ("doubleValue" in val) return Number(val.doubleValue);
+  if ("booleanValue" in val) return Boolean(val.booleanValue);
+  if ("nullValue" in val) return null;
+  if ("timestampValue" in val) return val.timestampValue;
+  if ("arrayValue" in val) {
+    return Array.isArray(val.arrayValue?.values)
+      ? val.arrayValue.values.map(decodeFirestoreRestValue)
+      : [];
+  }
+  if ("mapValue" in val) {
+    const out: Record<string, any> = {};
+    const fields = val.mapValue?.fields || {};
+    for (const k of Object.keys(fields)) {
+      out[k] = decodeFirestoreRestValue(fields[k]);
+    }
+    return out;
+  }
+  return undefined;
+};
+
+const decodeFirestoreRestDoc = (docObj: any): Record<string, any> | null => {
+  if (!docObj || typeof docObj !== "object" || !docObj.name) return null;
+  const id = String(docObj.name).split("/").pop() || "";
+  const fields = docObj.fields || {};
+  const out: Record<string, any> = { id };
+  for (const k of Object.keys(fields)) {
+    const decoded = decodeFirestoreRestValue(fields[k]);
+    if (decoded !== undefined) out[k] = decoded;
+  }
+  return out;
+};
+
+const fetchPublicFirestoreProdutosRest = async (): Promise<any[] | null> => {
+  try {
+    const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(firebaseProjectId)}/databases/(default)/documents/produtos?pageSize=200`;
+    const resp = await fetch(url, { signal: AbortSignal.timeout(4000) });
+    if (!resp.ok) return null;
+    const json: any = await resp.json();
+    const docs = Array.isArray(json?.documents) ? json.documents : [];
+    return docs.map(decodeFirestoreRestDoc).filter(Boolean);
+  } catch {
+    return null;
+  }
+};
+
+const fetchPublicFirestoreSettingsRest = async (): Promise<any | null> => {
+  try {
+    const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(firebaseProjectId)}/databases/(default)/documents/public_settings/1`;
+    const resp = await fetch(url, { signal: AbortSignal.timeout(4000) });
+    if (!resp.ok) return null;
+    const json: any = await resp.json();
+    return decodeFirestoreRestDoc(json);
+  } catch {
+    return null;
+  }
+};
+
 app.get("/api/produtos", async (req, res) => {
   try {
     if (!db) {
+      const restProdutos = await fetchPublicFirestoreProdutosRest();
+      if (restProdutos) {
+        return res.json(restProdutos);
+      }
       return res.json(mockProdutos);
     }
     const now = Date.now();
@@ -1129,6 +1194,10 @@ function invalidateSettingsCache() {
 
 const loadServerSettings = async (forceRefresh = false) => {
   if (!db) {
+    const restPublic = await fetchPublicFirestoreSettingsRest();
+    if (restPublic) {
+      return normalizeLoadedSettings({ ...(mockSettings || {}), ...restPublic });
+    }
     return normalizeLoadedSettings(mockSettings);
   }
   const now = Date.now();

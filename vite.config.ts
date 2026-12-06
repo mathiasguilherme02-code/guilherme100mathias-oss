@@ -73,8 +73,8 @@ export default defineConfig(({mode}) => {
               urlPattern: ({request}) => request.mode === 'navigate',
               handler: 'NetworkFirst',
               options: {
-                cacheName: 'gm-pages-cache',
-                networkTimeoutSeconds: 4,
+                cacheName: 'gm-pages-cache-v2',
+                networkTimeoutSeconds: 20,
               },
             },
           ],

@@ -918,10 +918,24 @@ export default function App() {
     }
   };
 
+  const enterFirebaseAdminPanel = async () => {
+    setAdminToken("__FIREBASE_ADMIN__");
+    setNeedsAdminSetup(false);
+    setView("admin");
+    setLoginError("");
+  };
+
   useEffect(() => {
     const unsubscribe = onAuthStateChanged(firebaseAuth, (user) => {
       if (isAuthorizedAdminUser(user)) {
-        setFirebaseAdminEmail(user?.email || ADMIN_GOOGLE_EMAIL);
+        const email = user?.email || ADMIN_GOOGLE_EMAIL;
+        setFirebaseAdminEmail(email);
+        try {
+          if (sessionStorage.getItem("gm_pending_google_admin") === "1") {
+            sessionStorage.removeItem("gm_pending_google_admin");
+            void enterFirebaseAdminPanel();
+          }
+        } catch {}
       } else {
         setFirebaseAdminEmail(null);
       }
@@ -930,7 +944,7 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    if (view === "admin_login" || (view === "admin" && !adminToken)) {
+    if (view === "welcome" || view === "admin_login" || (view === "admin" && !adminToken)) {
       fetch("/api/admin/auth-status")
         .then((r) => (r.ok ? r.json() : { needsSetup: false }))
         .then((data) => {
@@ -8699,7 +8713,11 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
             </p>
           </div>
 
-          {isClientFirestoreMode ? (
+          {!isClientFirestoreMode && needsAdminSetup === null ? (
+            <div className="py-8 text-center text-sm text-slate-500">
+              Verificando acesso ao banco de dados...
+            </div>
+          ) : isClientFirestoreMode ? (
             <div className="space-y-4">
               {firebaseAdminEmail && (
                 <button
@@ -8717,12 +8735,22 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                   setIsGoogleSigningIn(true);
                   setLoginError("");
                   try {
+                    try {
+                      sessionStorage.setItem("gm_pending_google_admin", "1");
+                    } catch {}
                     await signInAdminWithGoogle();
+                    try {
+                      sessionStorage.removeItem("gm_pending_google_admin");
+                    } catch {}
                     await completeAdminEntry("__FIREBASE_ADMIN__");
                   } catch (err: any) {
-                    setLoginError(
-                      err?.message || "Não foi possível entrar com a conta Google.",
-                    );
+                    const msg = err?.message || "Não foi possível entrar com a conta Google.";
+                    if (!msg.includes("Redirecionando")) {
+                      try {
+                        sessionStorage.removeItem("gm_pending_google_admin");
+                      } catch {}
+                    }
+                    setLoginError(msg);
                   } finally {
                     setIsGoogleSigningIn(false);
                   }
