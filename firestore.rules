@@ -9,8 +9,16 @@ service cloud.firestore {
       return id is string && id.size() > 0 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-\\.]+$');
     }
 
+    function isValidCpfId(cpfId) {
+      return cpfId is string && cpfId.size() == 11 && cpfId.matches('^[0-9]{11}$');
+    }
+
     function incoming() {
       return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
     }
 
     function isSignedIn() {
@@ -43,14 +51,16 @@ service cloud.firestore {
         'tipoTaxa',
         'diasLembreteAntecipado',
         'feriadosConfig',
-        'updatedAt'
+        'updatedAt',
+        'portalSyncReady'
       ]) &&
         (!('taxaJuros' in data) || (data.taxaJuros is string && data.taxaJuros.size() <= 32)) &&
         (!('taxaAtrasoDia' in data) || (data.taxaAtrasoDia is string && data.taxaAtrasoDia.size() <= 32)) &&
         (!('tipoTaxa' in data) || (data.tipoTaxa is string && data.tipoTaxa.size() <= 32)) &&
         (!('diasLembreteAntecipado' in data) || (data.diasLembreteAntecipado is string && data.diasLembreteAntecipado.size() <= 16)) &&
         (!('feriadosConfig' in data) || data.feriadosConfig is map) &&
-        (!('updatedAt' in data) || (data.updatedAt is string && data.updatedAt.size() <= 64));
+        (!('updatedAt' in data) || (data.updatedAt is string && data.updatedAt.size() <= 64)) &&
+        (!('portalSyncReady' in data) || data.portalSyncReady is bool);
     }
 
     function isValidAdminSettings(data) {
@@ -102,6 +112,40 @@ service cloud.firestore {
         (!('dataAtualizacaoDados' in data) || (data.dataAtualizacaoDados is string && data.dataAtualizacaoDados.size() <= 64)) &&
         (!('arquivos' in data) || (data.arquivos is list && data.arquivos.size() <= 20)) &&
         data.dados is map;
+    }
+
+    function isValidClientPortal(cpfId, data) {
+      return data.keys().hasAll(['id', 'cpf', 'nomeCompleto', 'dataCadastro', 'dados']) &&
+        data.keys().hasOnly([
+          'id',
+          'cpf',
+          'nomeCompleto',
+          'dataCadastro',
+          'dataAtualizacaoDados',
+          'clientUpdatedAt',
+          'portalSyncedAt',
+          'dados'
+        ]) &&
+        data.cpf == cpfId &&
+        data.id is string && data.id.size() >= 1 && data.id.size() <= 128 &&
+        data.nomeCompleto is string && data.nomeCompleto.size() >= 1 && data.nomeCompleto.size() <= 300 &&
+        data.dataCadastro is string && data.dataCadastro.size() >= 1 && data.dataCadastro.size() <= 64 &&
+        (!('dataAtualizacaoDados' in data) || (data.dataAtualizacaoDados is string && data.dataAtualizacaoDados.size() <= 64)) &&
+        (!('clientUpdatedAt' in data) || (data.clientUpdatedAt is string && data.clientUpdatedAt.size() <= 64)) &&
+        (!('portalSyncedAt' in data) || (data.portalSyncedAt is string && data.portalSyncedAt.size() <= 64)) &&
+        data.dados is map;
+    }
+
+    function isValidClientPortalSelfUpdate() {
+      return incoming().id == existing().id &&
+        incoming().cpf == existing().cpf &&
+        incoming().dataCadastro == existing().dataCadastro &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'nomeCompleto',
+          'dataAtualizacaoDados',
+          'clientUpdatedAt',
+          'dados'
+        ]);
     }
 
     function isValidChat(data) {
@@ -254,16 +298,51 @@ service cloud.firestore {
       allow delete: if isAdmin() && isValidId(clientId);
     }
 
-    match /chats/{chatId} {
-      allow get: if isAdmin() && isValidId(chatId);
+    match /client_portals/{cpfId} {
+      allow get: if isValidCpfId(cpfId);
       allow list: if isAdmin();
-      allow create, update: if isAdmin() && isValidId(chatId) && isValidChat(incoming());
+      allow create: if isValidCpfId(cpfId) && isValidClientPortal(cpfId, incoming()) && (
+        isAdmin() ||
+        (!('portalSyncedAt' in incoming()) && exists(/databases/$(database)/documents/clients/$(incoming().id)))
+      );
+      allow update: if isValidCpfId(cpfId) && isValidClientPortal(cpfId, incoming()) && (
+        isAdmin() ||
+        isValidClientPortalSelfUpdate()
+      );
+      allow delete: if isAdmin() && isValidCpfId(cpfId);
+    }
+
+    match /chats/{chatId} {
+      allow get: if isAdmin() || isValidId(chatId);
+      allow list: if isAdmin();
+      allow create: if isValidId(chatId) && isValidChat(incoming()) && (
+        isAdmin() ||
+        incoming().lastSender == 'client'
+      );
+      allow update: if isValidId(chatId) && isValidChat(incoming()) && (
+        isAdmin() ||
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'clientName',
+          'lastMessage',
+          'lastMessageTimestamp',
+          'lastSender',
+          'unreadAdmin',
+          'unreadClient'
+        ])
+      );
       allow delete: if isAdmin() && isValidId(chatId);
 
       match /messages/{messageId} {
-        allow get: if isAdmin() && isValidId(chatId) && isValidId(messageId);
-        allow list: if isAdmin() && isValidId(chatId);
-        allow create, update: if isAdmin() && isValidId(chatId) && isValidId(messageId) && isValidChatMessage(incoming());
+        allow get: if isAdmin() || (isValidId(chatId) && isValidId(messageId));
+        allow list: if isAdmin() || resource.data.sender in ['admin', 'client'];
+        allow create: if isValidId(chatId) && isValidId(messageId) && isValidChatMessage(incoming()) && (
+          isAdmin() ||
+          incoming().sender == 'client'
+        );
+        allow update: if isValidId(chatId) && isValidId(messageId) && isValidChatMessage(incoming()) && (
+          isAdmin() ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['read'])
+        );
         allow delete: if isAdmin() && isValidId(chatId) && isValidId(messageId);
       }
     }

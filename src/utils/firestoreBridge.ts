@@ -8,7 +8,7 @@ import {
   orderBy,
   query,
   setDoc,
-  updateDoc,
+  writeBatch,
 } from 'firebase/firestore';
 import { getDownloadURL, ref as storageRef, uploadString } from 'firebase/storage';
 import {
@@ -27,6 +27,7 @@ import {
   getBrazilTodayISO,
   normalizeAutoScheduleConfig,
 } from './whatsappReminders';
+import latestFirestoreRulesText from '../../firestore.rules?raw';
 import { DEFAULT_FERIADOS_CONFIG, normalizeFeriadosConfig } from './holidays';
 import {
   DEFAULT_NEW_CLIENT_ALERT_CONFIG,
@@ -205,6 +206,159 @@ function isAdminAuthenticated(): boolean {
   return isAuthorizedAdminUser(firebaseAuth.currentUser);
 }
 
+function getClientTokenCpf(init?: RequestInit): string | null {
+  const headers = init?.headers;
+  let authHeader = '';
+  if (headers instanceof Headers) {
+    authHeader = headers.get('Authorization') || '';
+  } else if (Array.isArray(headers)) {
+    const found = headers.find(([k]) => k.toLowerCase() === 'authorization');
+    authHeader = found ? found[1] : '';
+  } else if (headers && typeof headers === 'object') {
+    const record = headers as Record<string, string>;
+    authHeader = record.Authorization || record.authorization || '';
+  }
+  const match = String(authHeader).match(/^Bearer\s+__FIREBASE_CLIENT__:([0-9]{11})$/);
+  return match ? match[1] : null;
+}
+
+function splitClientDocFields(merged: any, id: string, extraDados?: Record<string, any>) {
+  const topFields = new Set([
+    'id',
+    'nomeCompleto',
+    'cpf',
+    'dataCadastro',
+    'dataAtualizacaoDados',
+    'fichaVisualizada',
+    'arquivos',
+  ]);
+  const dados: Record<string, any> = {};
+  const cpfDigits = normalizeCpfDigits(merged.cpf) || id;
+  const finalDoc: Record<string, any> = {
+    id,
+    nomeCompleto: String(merged.nomeCompleto || 'Cliente').trim().slice(0, 300) || 'Cliente',
+    cpf: cpfDigits.slice(0, 32),
+  };
+  for (const k of Object.keys(merged)) {
+    if (k === 'clientUpdatedAt' || k === 'portalSyncedAt') continue;
+    const val = merged[k];
+    if (val === undefined || val === null) continue;
+    if (topFields.has(k)) {
+      if (k === 'fichaVisualizada' && typeof val !== 'boolean') continue;
+      if (k === 'arquivos' && !Array.isArray(val)) continue;
+      if ((k === 'dataCadastro' || k === 'dataAtualizacaoDados') && (typeof val !== 'string' || !val.trim())) {
+        continue;
+      }
+      if (k !== 'id' && k !== 'nomeCompleto' && k !== 'cpf') {
+        finalDoc[k] = val;
+      }
+    } else {
+      dados[k] = val;
+    }
+  }
+  if (extraDados) {
+    Object.assign(dados, extraDados);
+  }
+  finalDoc.dados = dados;
+  return finalDoc;
+}
+
+function buildClientPortalPayload(
+  clientId: string,
+  merged: any,
+  opts?: { clientUpdatedAt?: string; portalSyncedAt?: string },
+): Record<string, any> | null {
+  const cpfDigits = normalizeCpfDigits(merged?.cpf);
+  if (cpfDigits.length !== 11 || cpfDigits === '00000000000' || clientId === 'admin-transactions') {
+    return null;
+  }
+  const excludedTop = new Set([
+    'id',
+    'cpf',
+    'nomeCompleto',
+    'dataCadastro',
+    'dataAtualizacaoDados',
+    'fichaVisualizada',
+    'arquivos',
+    'clientUpdatedAt',
+    'portalSyncedAt',
+    'dados',
+  ]);
+  const dados: Record<string, any> = {};
+  for (const k of Object.keys(merged || {})) {
+    if (excludedTop.has(k)) continue;
+    const val = merged[k];
+    if (val !== undefined && val !== null) {
+      dados[k] = val;
+    }
+  }
+  const dataCadastro =
+    typeof merged?.dataCadastro === 'string' && merged.dataCadastro.trim()
+      ? merged.dataCadastro.trim().slice(0, 64)
+      : new Date().toISOString();
+  const payload: Record<string, any> = {
+    id: String(clientId).slice(0, 128),
+    cpf: cpfDigits,
+    nomeCompleto: String(merged?.nomeCompleto || 'Cliente').trim().slice(0, 300) || 'Cliente',
+    dataCadastro,
+    dados,
+  };
+  if (typeof merged?.dataAtualizacaoDados === 'string' && merged.dataAtualizacaoDados.trim()) {
+    payload.dataAtualizacaoDados = merged.dataAtualizacaoDados.trim().slice(0, 64);
+  }
+  if (opts?.clientUpdatedAt) {
+    payload.clientUpdatedAt = opts.clientUpdatedAt;
+  }
+  if (opts?.portalSyncedAt) {
+    payload.portalSyncedAt = opts.portalSyncedAt;
+  }
+  return sanitizeForFirestore(payload);
+}
+
+export function getLatestFirestoreRulesText(): string {
+  return latestFirestoreRulesText;
+}
+
+export async function checkClientPortalReadyState(): Promise<'ready' | 'needs_rules' | 'needs_sync'> {
+  try {
+    await getDoc(doc(firestoreDb, 'client_portals', '00000000000'));
+  } catch (err: any) {
+    const msg = String(err?.message || '').toLowerCase();
+    if (err?.code === 'permission-denied' || msg.includes('permission')) {
+      return 'needs_rules';
+    }
+  }
+  try {
+    const pubSnap = await getDoc(doc(firestoreDb, 'public_settings', '1'));
+    if (pubSnap.exists() && pubSnap.data()?.portalSyncReady) {
+      return 'ready';
+    }
+  } catch {
+    // ignore
+  }
+  return 'needs_sync';
+}
+
+async function syncSingleClientToPortalSafe(clientId: string, merged: any) {
+  const payload = buildClientPortalPayload(clientId, merged);
+  if (!payload) return;
+  try {
+    await setDoc(doc(firestoreDb, 'client_portals', payload.cpf), payload);
+  } catch {
+    // Rules not deployed yet or transient error; never block admin save
+  }
+}
+
+async function deleteClientPortalSafe(cpfRaw: any) {
+  const cpfDigits = normalizeCpfDigits(cpfRaw);
+  if (cpfDigits.length !== 11 || cpfDigits === '00000000000') return;
+  try {
+    await deleteDoc(doc(firestoreDb, 'client_portals', cpfDigits));
+  } catch {
+    // ignore if rules not deployed yet
+  }
+}
+
 function parseJsonBody(init?: RequestInit): any {
   if (!init?.body || typeof init.body !== 'string') return {};
   try {
@@ -369,12 +523,100 @@ async function handleFirestoreApiRequest(
     try {
       const snap = await getDocs(collection(firestoreDb, 'clients'));
       const parsed = snap.docs
-        .map((d) => sanitizeClientForList(mergeClientDocData(d.id, d.data())))
+        .map((d) => mergeClientDocData(d.id, d.data()))
         .sort(
           (a: any, b: any) =>
             new Date(b.dataCadastro || 0).getTime() - new Date(a.dataCadastro || 0).getTime(),
         );
-      return jsonResponse(parsed);
+
+      // Sync client_portals <-> clients cleanly for Portal do Cliente
+      try {
+        const portalsSnap = await getDocs(collection(firestoreDb, 'client_portals'));
+        const portalMap = new Map<string, any>();
+        for (const pDoc of portalsSnap.docs) {
+          portalMap.set(pDoc.id, pDoc.data());
+        }
+
+        const clientsUpdatedFromPortal: Array<{ id: string; docPayload: any }> = [];
+        const portalsToSync: Array<{ cpf: string; payload: any }> = [];
+        const seenCpfs = new Set<string>();
+
+        for (let i = 0; i < parsed.length; i++) {
+          const client = parsed[i];
+          const cpfDigits = normalizeCpfDigits(client.cpf);
+          if (cpfDigits.length !== 11 || cpfDigits === '00000000000' || client.id === 'admin-transactions') {
+            continue;
+          }
+          if (seenCpfs.has(cpfDigits)) continue;
+          seenCpfs.add(cpfDigits);
+
+          const portal = portalMap.get(cpfDigits);
+          if (
+            portal &&
+            portal.id === client.id &&
+            typeof portal.clientUpdatedAt === 'string' &&
+            portal.clientUpdatedAt &&
+            portal.clientUpdatedAt !== client.portalSyncedAt
+          ) {
+            const portalMerged = mergeClientDocData(client.id, portal);
+            const mergedClient = {
+              ...client,
+              nomeCompleto: portalMerged.nomeCompleto || client.nomeCompleto,
+              ...(portalMerged.dataAtualizacaoDados
+                ? { dataAtualizacaoDados: portalMerged.dataAtualizacaoDados }
+                : {}),
+              ...(portal.dados && typeof portal.dados === 'object' ? portal.dados : {}),
+              portalSyncedAt: portal.clientUpdatedAt,
+            };
+            parsed[i] = mergedClient;
+            clientsUpdatedFromPortal.push({
+              id: client.id,
+              docPayload: splitClientDocFields(mergedClient, client.id, {
+                portalSyncedAt: portal.clientUpdatedAt,
+              }),
+            });
+          } else {
+            const desired = buildClientPortalPayload(client.id, client);
+            if (desired) {
+              const needsSync =
+                !portal ||
+                portal.id !== desired.id ||
+                portal.nomeCompleto !== desired.nomeCompleto ||
+                JSON.stringify(portal.dados?.simulacoes || []) !==
+                  JSON.stringify(desired.dados?.simulacoes || []);
+              if (needsSync) {
+                portalsToSync.push({ cpf: cpfDigits, payload: desired });
+              }
+            }
+          }
+        }
+
+        for (const item of clientsUpdatedFromPortal) {
+          await setDoc(doc(firestoreDb, 'clients', item.id), sanitizeForFirestore(item.docPayload));
+        }
+
+        for (let i = 0; i < portalsToSync.length; i += 400) {
+          const batch = writeBatch(firestoreDb);
+          const slice = portalsToSync.slice(i, i + 400);
+          for (const entry of slice) {
+            batch.set(doc(firestoreDb, 'client_portals', entry.cpf), entry.payload);
+          }
+          await batch.commit();
+        }
+
+        const pubSnap = await getDoc(doc(firestoreDb, 'public_settings', '1'));
+        if (!pubSnap.exists() || !pubSnap.data()?.portalSyncReady) {
+          await setDoc(
+            doc(firestoreDb, 'public_settings', '1'),
+            { portalSyncReady: true },
+            { merge: true },
+          );
+        }
+      } catch {
+        // Ignore if client_portals rules are not yet deployed on Firebase Console
+      }
+
+      return jsonResponse(parsed.map((c) => sanitizeClientForList(c)));
     } catch (err) {
       handleFirestoreError(err, OperationType.LIST, 'clients');
     }
@@ -439,6 +681,22 @@ async function handleFirestoreApiRequest(
     finalDoc.dados = dados;
     try {
       await setDoc(doc(firestoreDb, 'clients', safeId), sanitizeForFirestore(finalDoc));
+      const mergedCreated = mergeClientDocData(safeId, finalDoc);
+      if (isAdminUser) {
+        await syncSingleClientToPortalSafe(safeId, mergedCreated);
+      } else {
+        const portalPayload = buildClientPortalPayload(safeId, mergedCreated);
+        if (portalPayload) {
+          try {
+            const existingPortal = await getDoc(doc(firestoreDb, 'client_portals', cpfDigits));
+            if (!existingPortal.exists()) {
+              await setDoc(doc(firestoreDb, 'client_portals', cpfDigits), portalPayload);
+            }
+          } catch {
+            // ignore if client_portals rules not deployed yet
+          }
+        }
+      }
       return jsonResponse({ success: true, id: safeId }, 201);
     } catch (err) {
       handleFirestoreError(err, OperationType.CREATE, `clients/${safeId}`);
@@ -446,20 +704,62 @@ async function handleFirestoreApiRequest(
   }
 
   if (pathname === '/api/clients/login' && method === 'POST') {
-    return jsonResponse(
-      {
-        error:
-          'Portal do cliente requer conexão do servidor ao banco de dados (configure FIREBASE_SERVICE_ACCOUNT ou IAM no projeto).',
-      },
-      503,
-    );
+    const body = parseJsonBody(init);
+    const cpfDigits = normalizeCpfDigits(body.cpf);
+    if (cpfDigits.length !== 11 || cpfDigits === '00000000000') {
+      return jsonResponse({ error: 'CPF inválido. Informe os 11 números do CPF.' }, 400);
+    }
+    try {
+      const portalSnap = await getDoc(doc(firestoreDb, 'client_portals', cpfDigits));
+      if (portalSnap.exists()) {
+        const raw = portalSnap.data();
+        const clientId = String(raw?.id || cpfDigits);
+        const merged = mergeClientDocData(clientId, raw);
+        delete merged.clientUpdatedAt;
+        delete merged.portalSyncedAt;
+        return jsonResponse({
+          ...merged,
+          clientToken: `__FIREBASE_CLIENT__:${cpfDigits}`,
+        });
+      }
+      try {
+        const pubSnap = await getDoc(doc(firestoreDb, 'public_settings', '1'));
+        if (!pubSnap.exists() || !pubSnap.data()?.portalSyncReady) {
+          return jsonResponse(
+            {
+              error:
+                'Portal do cliente aguardando sincronização inicial: acesse a Área do Administrador pelo link publicado uma vez para liberar o acesso dos clientes.',
+            },
+            503,
+          );
+        }
+      } catch {
+        // ignore secondary check
+      }
+      return jsonResponse({ error: 'CPF não encontrado em nossa base de dados.' }, 404);
+    } catch (err: any) {
+      const msg = String(err?.message || '').toLowerCase();
+      if (err?.code === 'permission-denied' || msg.includes('permission')) {
+        return jsonResponse(
+          {
+            error:
+              'Para liberar o Portal do Cliente no link publicado, publique as regras atualizadas do Firestore no Console do Firebase e acesse o Painel Admin uma vez.',
+          },
+          503,
+        );
+      }
+      return jsonResponse({ error: 'Erro ao consultar CPF no banco de dados.' }, 500);
+    }
   }
 
   if (pathname.startsWith('/api/clients/')) {
-    if (!isAdminAuthenticated()) return jsonResponse({ error: 'Não autorizado' }, 403);
+    const isAdminUser = isAdminAuthenticated();
+    const clientTokenCpf = !isAdminUser ? getClientTokenCpf(init) : null;
+    if (!isAdminUser && !clientTokenCpf) return jsonResponse({ error: 'Não autorizado' }, 403);
     const rest = pathname.slice('/api/clients/'.length);
 
     if (rest.endsWith('/confirm-data-update') && method === 'POST') {
+      if (!isAdminUser) return jsonResponse({ error: 'Não autorizado' }, 403);
       const id = decodeURIComponent(rest.slice(0, -'/confirm-data-update'.length));
       const nowISO = new Date().toISOString();
       try {
@@ -475,7 +775,7 @@ async function handleFirestoreApiRequest(
           dataAtualizacaoDados: nowISO,
         };
         for (const k of Object.keys(merged)) {
-          if (k === 'dataAtualizacaoDados') continue;
+          if (k === 'dataAtualizacaoDados' || k === 'clientUpdatedAt' || k === 'portalSyncedAt') continue;
           const val = merged[k];
           if (val === undefined || val === null) continue;
           if (topFields.has(k)) {
@@ -490,6 +790,7 @@ async function handleFirestoreApiRequest(
         dados.dataAtualizacaoDados = nowISO;
         finalDoc.dados = dados;
         await setDoc(doc(firestoreDb, 'clients', id), sanitizeForFirestore(finalDoc));
+        await syncSingleClientToPortalSafe(id, { ...merged, dataAtualizacaoDados: nowISO });
         return jsonResponse({ success: true, dataAtualizacaoDados: nowISO });
       } catch (err) {
         handleFirestoreError(err, OperationType.UPDATE, `clients/${id}`);
@@ -497,6 +798,7 @@ async function handleFirestoreApiRequest(
     }
 
     if (rest.endsWith('/view-ficha') && method === 'POST') {
+      if (!isAdminUser) return jsonResponse({ error: 'Não autorizado' }, 403);
       const id = decodeURIComponent(rest.slice(0, -'/view-ficha'.length));
       try {
         const snap = await getDoc(doc(firestoreDb, 'clients', id));
@@ -517,6 +819,7 @@ async function handleFirestoreApiRequest(
     }
 
     if (rest.endsWith('/restore') && method === 'POST') {
+      if (!isAdminUser) return jsonResponse({ error: 'Não autorizado' }, 403);
       const id = decodeURIComponent(rest.slice(0, -'/restore'.length));
       const body = parseJsonBody(init);
       const topFields = new Set(['id', 'nomeCompleto', 'cpf', 'dataCadastro', 'dataAtualizacaoDados', 'fichaVisualizada', 'arquivos']);
@@ -527,6 +830,7 @@ async function handleFirestoreApiRequest(
         cpf: normalizeCpfDigits(body.cpf) || id,
       };
       for (const k of Object.keys(body)) {
+        if (k === 'clientUpdatedAt' || k === 'portalSyncedAt') continue;
         const val = body[k];
         if (val === undefined || val === null) continue;
         if (topFields.has(k)) {
@@ -541,6 +845,7 @@ async function handleFirestoreApiRequest(
       finalDoc.dados = dados;
       try {
         await setDoc(doc(firestoreDb, 'clients', id), sanitizeForFirestore(finalDoc));
+        await syncSingleClientToPortalSafe(id, mergeClientDocData(id, finalDoc));
         return jsonResponse({ success: true });
       } catch (err) {
         handleFirestoreError(err, OperationType.WRITE, `clients/${id}`);
@@ -550,6 +855,16 @@ async function handleFirestoreApiRequest(
     const id = decodeURIComponent(rest);
     if (method === 'GET') {
       try {
+        if (!isAdminUser && clientTokenCpf) {
+          const portalSnap = await getDoc(doc(firestoreDb, 'client_portals', clientTokenCpf));
+          if (!portalSnap.exists() || String(portalSnap.data()?.id) !== id) {
+            return jsonResponse({ error: 'Não autorizado' }, 403);
+          }
+          const merged = mergeClientDocData(id, portalSnap.data());
+          delete merged.clientUpdatedAt;
+          delete merged.portalSyncedAt;
+          return jsonResponse(merged);
+        }
         const snap = await getDoc(doc(firestoreDb, 'clients', id));
         if (!snap.exists()) return jsonResponse({ error: 'Cliente não encontrado' }, 404);
         return jsonResponse(mergeClientDocData(snap.id, snap.data()));
@@ -561,6 +876,58 @@ async function handleFirestoreApiRequest(
     if (method === 'PUT') {
       const body = parseJsonBody(init);
       try {
+        if (!isAdminUser && clientTokenCpf) {
+          const portalRef = doc(firestoreDb, 'client_portals', clientTokenCpf);
+          const portalSnap = await getDoc(portalRef);
+          if (!portalSnap.exists() || String(portalSnap.data()?.id) !== id) {
+            return jsonResponse({ error: 'Não autorizado' }, 403);
+          }
+          const existingPortal = portalSnap.data();
+          const existingMerged = mergeClientDocData(id, existingPortal);
+          const existingSims = Array.isArray(existingMerged.simulacoes)
+            ? existingMerged.simulacoes
+            : existingMerged.simulacao
+              ? [existingMerged.simulacao]
+              : [];
+          const incomingMerged = { ...existingMerged, ...body, id, cpf: clientTokenCpf };
+          if (Array.isArray(incomingMerged.simulacoes)) {
+            incomingMerged.simulacoes = incomingMerged.simulacoes.map((sim: any) => {
+              if (!sim || typeof sim !== 'object') return sim;
+              const matchExisting = existingSims.find(
+                (ex: any) =>
+                  ex &&
+                  ((ex.dataCriacao && ex.dataCriacao === sim.dataCriacao) ||
+                    (ex.valorSolicitado === sim.valorSolicitado && ex.prazo === sim.prazo)),
+              );
+              if (matchExisting) {
+                const safeSim = { ...matchExisting };
+                if (matchExisting.status === 'aprovado' && (sim.clientAccepted === 'sim' || sim.clientAccepted === 'nao')) {
+                  safeSim.clientAccepted = sim.clientAccepted;
+                }
+                if (sim.status === 'renegociado' && matchExisting.status === 'aprovado') {
+                  safeSim.status = 'renegociado';
+                  safeSim.arquivado = true;
+                  if (sim.anotacoes) safeSim.anotacoes = sim.anotacoes;
+                }
+                return safeSim;
+              }
+              return {
+                ...sim,
+                status: 'pendente',
+                clientAccepted: undefined,
+              };
+            });
+          }
+          const updatedPortal = buildClientPortalPayload(id, incomingMerged, {
+            clientUpdatedAt: new Date().toISOString(),
+          });
+          if (!updatedPortal) {
+            return jsonResponse({ error: 'Dados inválidos para atualização do cliente.' }, 400);
+          }
+          await setDoc(portalRef, updatedPortal);
+          return jsonResponse({ success: true });
+        }
+
         const docRef = doc(firestoreDb, 'clients', id);
         const existingSnap = await getDoc(docRef);
         const existingMerged = existingSnap.exists()
@@ -597,6 +964,7 @@ async function handleFirestoreApiRequest(
           cpf: normalizeCpfDigits(client.cpf || existingMerged.cpf || id) || id,
         };
         for (const k of Object.keys(client)) {
+          if (k === 'clientUpdatedAt' || k === 'portalSyncedAt') continue;
           const val = client[k];
           if (val === undefined || val === null) continue;
           if (topFields.has(k)) {
@@ -610,6 +978,7 @@ async function handleFirestoreApiRequest(
         }
         finalDoc.dados = dados;
         await setDoc(docRef, sanitizeForFirestore(finalDoc));
+        await syncSingleClientToPortalSafe(id, mergeClientDocData(id, finalDoc));
         return jsonResponse({ success: true });
       } catch (err) {
         handleFirestoreError(err, OperationType.UPDATE, `clients/${id}`);
@@ -617,8 +986,14 @@ async function handleFirestoreApiRequest(
     }
 
     if (method === 'DELETE') {
+      if (!isAdminUser) return jsonResponse({ error: 'Não autorizado' }, 403);
       try {
+        const snap = await getDoc(doc(firestoreDb, 'clients', id));
+        const cpfToDelete = snap.exists() ? snap.data()?.cpf : null;
         await deleteDoc(doc(firestoreDb, 'clients', id));
+        if (cpfToDelete) {
+          await deleteClientPortalSafe(cpfToDelete);
+        }
         return jsonResponse({ success: true });
       } catch (err) {
         handleFirestoreError(err, OperationType.DELETE, `clients/${id}`);
@@ -643,13 +1018,27 @@ async function handleFirestoreApiRequest(
   }
 
   if (pathname.startsWith('/api/chat/')) {
-    if (!isAdminAuthenticated()) return jsonResponse({ error: 'Não autorizado' }, 403);
+    const isAdminUser = isAdminAuthenticated();
+    const clientTokenCpf = !isAdminUser ? getClientTokenCpf(init) : null;
+    if (!isAdminUser && !clientTokenCpf) return jsonResponse({ error: 'Não autorizado' }, 403);
     const rest = pathname.slice('/api/chat/'.length);
 
     if (rest.endsWith('/read') && method === 'PUT') {
       const clientId = decodeURIComponent(rest.slice(0, -'/read'.length));
+      if (!isAdminUser && clientTokenCpf) {
+        const pSnap = await getDoc(doc(firestoreDb, 'client_portals', clientTokenCpf));
+        if (!pSnap.exists() || String(pSnap.data()?.id) !== clientId) {
+          return jsonResponse({ error: 'Não autorizado' }, 403);
+        }
+      }
+      const body = parseJsonBody(init);
+      const markClientRead = !isAdminUser || body.reader === 'client';
       try {
-        await setDoc(doc(firestoreDb, 'chats', clientId), { unreadAdmin: 0 }, { merge: true });
+        await setDoc(
+          doc(firestoreDb, 'chats', clientId),
+          markClientRead ? { unreadClient: 0 } : { unreadAdmin: 0 },
+          { merge: true },
+        );
         return jsonResponse({ success: true });
       } catch (err) {
         handleFirestoreError(err, OperationType.UPDATE, `chats/${clientId}`);
@@ -658,6 +1047,7 @@ async function handleFirestoreApiRequest(
 
     const msgMatch = rest.match(/^([^/]+)\/messages\/([^/]+)(\/restore)?$/);
     if (msgMatch) {
+      if (!isAdminUser) return jsonResponse({ error: 'Não autorizado' }, 403);
       const clientId = decodeURIComponent(msgMatch[1]);
       const messageId = decodeURIComponent(msgMatch[2]);
       const isRestore = Boolean(msgMatch[3]);
@@ -684,6 +1074,7 @@ async function handleFirestoreApiRequest(
     }
 
     if (rest.endsWith('/restore') && method === 'POST') {
+      if (!isAdminUser) return jsonResponse({ error: 'Não autorizado' }, 403);
       const clientId = decodeURIComponent(rest.slice(0, -'/restore'.length));
       const body = parseJsonBody(init);
       try {
@@ -707,6 +1098,13 @@ async function handleFirestoreApiRequest(
     }
 
     const clientId = decodeURIComponent(rest);
+    if (!isAdminUser && clientTokenCpf) {
+      const pSnap = await getDoc(doc(firestoreDb, 'client_portals', clientTokenCpf));
+      if (!pSnap.exists() || String(pSnap.data()?.id) !== clientId) {
+        return jsonResponse({ error: 'Não autorizado' }, 403);
+      }
+    }
+
     if (method === 'GET') {
       try {
         const q = query(
@@ -723,8 +1121,9 @@ async function handleFirestoreApiRequest(
     if (method === 'POST') {
       const body = parseJsonBody(init);
       const timestamp = new Date().toISOString();
+      const sender = isAdminUser && body.sender !== 'client' ? 'admin' : 'client';
       const message = {
-        sender: 'admin',
+        sender,
         text: String(body.text || ''),
         timestamp,
         read: false,
@@ -737,8 +1136,8 @@ async function handleFirestoreApiRequest(
             ...(body.clientName ? { clientName: String(body.clientName) } : {}),
             lastMessage: message.text,
             lastMessageTimestamp: timestamp,
-            lastSender: 'admin',
-            unreadClient: 1,
+            lastSender: sender,
+            ...(sender === 'admin' ? { unreadClient: 1 } : { unreadAdmin: 1 }),
           }),
           { merge: true },
         );
@@ -749,6 +1148,7 @@ async function handleFirestoreApiRequest(
     }
 
     if (method === 'DELETE') {
+      if (!isAdminUser) return jsonResponse({ error: 'Não autorizado' }, 403);
       try {
         const msgsSnap = await getDocs(collection(firestoreDb, 'chats', clientId, 'messages'));
         for (const m of msgsSnap.docs) {

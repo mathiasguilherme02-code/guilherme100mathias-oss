@@ -8,7 +8,11 @@ import {
   signInAdminWithGoogle,
   signOutAdminFromFirebase,
 } from "./firebase";
-import { apiFetch } from "./utils/firestoreBridge";
+import {
+  apiFetch,
+  checkClientPortalReadyState,
+  getLatestFirestoreRulesText,
+} from "./utils/firestoreBridge";
 
 const fetch = apiFetch;
 import {
@@ -780,6 +784,9 @@ export default function App() {
   const [clientToken, setClientToken] = useState("");
   const [needsAdminSetup, setNeedsAdminSetup] = useState<boolean | null>(null);
   const [isClientFirestoreMode, setIsClientFirestoreMode] = useState(false);
+  const [portalRulesStatus, setPortalRulesStatus] = useState<
+    "ready" | "needs_rules" | "needs_sync" | null
+  >(null);
   const [isGoogleSigningIn, setIsGoogleSigningIn] = useState(false);
   const [firebaseAdminEmail, setFirebaseAdminEmail] = useState<string | null>(() =>
     isAuthorizedAdminUser(firebaseAuth.currentUser)
@@ -954,6 +961,14 @@ export default function App() {
         .catch(() => setNeedsAdminSetup(false));
     }
   }, [view, adminToken]);
+
+  useEffect(() => {
+    if (view === "admin" && adminToken && isClientFirestoreMode) {
+      void checkClientPortalReadyState().then((status) => {
+        setPortalRulesStatus(status);
+      });
+    }
+  }, [view, adminToken, isClientFirestoreMode]);
   const [clientCpf, setClientCpf] = useState("");
   const [clientLoginError, setClientLoginError] = useState("");
   const [isClientLoggingIn, setIsClientLoggingIn] = useState(false);
@@ -11092,6 +11107,73 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
             }
             return null;
           })()}
+
+          {isClientFirestoreMode && portalRulesStatus === "needs_rules" && (
+            <div className="mb-6 bg-amber-50 border border-amber-300 rounded-xl p-4 shadow-sm print:hidden">
+              <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-3">
+                <div>
+                  <h3 className="text-amber-900 font-bold text-sm">
+                    Ativar Portal do Cliente (CPF) no link publicado
+                  </h3>
+                  <p className="text-amber-800 text-xs mt-1 leading-relaxed">
+                    Para os clientes conseguirem entrar com o CPF pelo link publicado, atualize uma única vez as regras no Firebase Console e depois clique em Sincronizar.
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const ok = await copyTextSafe(getLatestFirestoreRulesText());
+                      if (ok) {
+                        toast.success("Regras do Firebase copiadas! Cole em Firestore > Regras e clique em Publicar.");
+                      } else {
+                        toast.error("Não foi possível copiar automaticamente.");
+                      }
+                    }}
+                    className="px-3 py-2 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold transition-colors"
+                  >
+                    1. Copiar Regras do Firebase
+                  </button>
+                  <a
+                    href="https://console.firebase.google.com/project/gmemprestimo-69965/firestore/rules"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="px-3 py-2 rounded-lg bg-white border border-amber-300 hover:bg-amber-100 text-amber-900 text-xs font-semibold transition-colors"
+                  >
+                    2. Abrir Firebase Rules
+                  </a>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const st = await checkClientPortalReadyState();
+                      if (st === "needs_rules") {
+                        setPortalRulesStatus("needs_rules");
+                        toast.error("As regras ainda não foram publicadas no Firebase Console.");
+                        return;
+                      }
+                      const res = await fetch("/api/clients?fresh=1", {
+                        headers: { Authorization: `Bearer ${adminToken}` },
+                      });
+                      if (res.ok) {
+                        const data = await res.json();
+                        setClients(data);
+                      }
+                      const finalSt = await checkClientPortalReadyState();
+                      setPortalRulesStatus(finalSt);
+                      if (finalSt === "ready") {
+                        toast.success("Portal do Cliente ativado e CPFs sincronizados com sucesso!");
+                      } else {
+                        toast.info("Regras detectadas! Recarregue a página para concluir.");
+                      }
+                    }}
+                    className="px-3 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold transition-colors"
+                  >
+                    3. Verificar e Sincronizar
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
 
           <div className="flex gap-4 mb-8 border-b border-slate-200 overflow-x-auto print:hidden">
             <button

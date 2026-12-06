@@ -24,7 +24,8 @@
         "tipoTaxa": { "type": "string", "maxLength": 32 },
         "diasLembreteAntecipado": { "type": "string", "maxLength": 16 },
         "feriadosConfig": { "type": "object" },
-        "updatedAt": { "type": "string", "maxLength": 64 }
+        "updatedAt": { "type": "string", "maxLength": 64 },
+        "portalSyncReady": { "type": "boolean" }
       }
     },
     "AdminSettings": {
@@ -53,6 +54,22 @@
         "dados": { "type": "object" }
       },
       "required": ["nomeCompleto", "cpf"]
+    },
+    "ClientPortal": {
+      "title": "ClientPortal",
+      "description": "Espelho de autoatendimento indexado pelo CPF para acesso seguro do cliente.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "cpf": { "type": "string", "pattern": "^[0-9]{11}$", "maxLength": 11 },
+        "nomeCompleto": { "type": "string", "minLength": 1, "maxLength": 300 },
+        "dataCadastro": { "type": "string", "maxLength": 64 },
+        "dataAtualizacaoDados": { "type": "string", "maxLength": 64 },
+        "clientUpdatedAt": { "type": "string", "maxLength": 64 },
+        "portalSyncedAt": { "type": "string", "maxLength": 64 },
+        "dados": { "type": "object" }
+      },
+      "required": ["id", "cpf", "nomeCompleto", "dataCadastro", "dados"]
     },
     "Chat": {
       "title": "Chat",
@@ -153,6 +170,10 @@
     "/clients/{clientId}": {
       "schema": { "$ref": "#/entities/Client" },
       "description": "Cadastro de clientes e empréstimos."
+    },
+    "/client_portals/{cpfId}": {
+      "schema": { "$ref": "#/entities/ClientPortal" },
+      "description": "Dados do portal do cliente indexados pelo CPF para login sem servidor."
     },
     "/chats/{chatId}": {
       "schema": { "$ref": "#/entities/Chat" },
