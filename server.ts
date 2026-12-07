@@ -9,6 +9,9 @@ import dns from "dns/promises";
 import net from "net";
 import dotenv from 'dotenv';
 import * as webpush from "web-push";
+import { isCloudSqlConfigured } from './src/db/index.ts';
+import { createCloudSqlDbAdapter, makePgIncrement } from './src/db/pgStoreAdapter.ts';
+import { requireAuth, AuthRequest } from './src/middleware/auth.ts';
 import {
   DEFAULT_WHATSAPP_TEMPLATES,
   DEFAULT_AUTO_SCHEDULE_CONFIG,
@@ -195,6 +198,13 @@ const initFirebaseAdmin = async (): Promise<void> => {
   };
 
   try {
+    if (isCloudSqlConfigured()) {
+      db = createCloudSqlDbAdapter();
+      storage = null;
+      console.log("Cloud SQL (PostgreSQL) adapter configured");
+      return;
+    }
+
     if (serviceAccount && !admin.apps.length) {
       const appInstance = admin.initializeApp({
         credential: admin.credential.cert(serviceAccount),
@@ -265,7 +275,8 @@ const addDoc = async (ref: any, data: any) => {
   const docRef = await ref.add(data);
   return { id: docRef.id, ...docRef };
 };
-const increment = (n: number) => admin.firestore.FieldValue.increment(n);
+const increment = (n: number) =>
+  db?.isCloudSql ? makePgIncrement(n) : admin.firestore.FieldValue.increment(n);
 const writeBatch = (db: any) => {
   if (!db) throw new Error("Database not initialized");
   return db.batch();
@@ -657,7 +668,28 @@ app.get("/api/produtos", async (req, res) => {
       return res.json(cachedProdutosList);
     }
     const querySnapshot = await db.collection("produtos").get();
-    const produtos = querySnapshot.docs.map((doc: any) => ({ ...doc.data(), id: doc.id }));
+    let produtos = querySnapshot.docs.map((doc: any) => ({ ...doc.data(), id: doc.id }));
+    if (db?.isCloudSql && produtos.length === 0) {
+      const restProdutos = await fetchPublicFirestoreProdutosRest();
+      if (Array.isArray(restProdutos) && restProdutos.length > 0) {
+        const seeded: any[] = [];
+        for (const item of restProdutos) {
+          const itemId = String(item.id || crypto.randomUUID());
+          const payload = {
+            nome: String(item.nome || ''),
+            descricao: String(item.descricao || ''),
+            preco: String(item.preco ?? ''),
+            precoOferta: String(item.precoOferta ?? ''),
+            imagemUrl: String(item.imagemUrl || ''),
+          };
+          await setDoc(doc(db, "produtos", itemId), payload).catch(() => {});
+          seeded.push({ id: itemId, ...payload });
+        }
+        if (seeded.length > 0) {
+          produtos = seeded;
+        }
+      }
+    }
     cachedProdutosList = produtos;
     lastKnownProdutosList = produtos;
     lastProdutosFetchTime = now;
@@ -935,6 +967,30 @@ app.post("/api/admin/login", async (req, res) => {
   return res.status(401).json({ error: "Senha incorreta" });
 });
 
+app.post("/api/auth/sync", requireAuth, async (req: AuthRequest, res) => {
+  res.json({
+    uid: req.user?.uid || null,
+    email: req.user?.email || null,
+  });
+});
+
+app.post("/api/admin/google-login", requireAuth, async (req: AuthRequest, res) => {
+  const email = String(req.user?.email || "").trim().toLowerCase();
+  const isVerified = Boolean(req.user?.email_verified);
+  if (!isVerified || email !== "gmprestadoradeservicos.10@gmail.com") {
+    return res.status(403).json({
+      error: "A conta Google selecionada não tem permissão de administrador.",
+    });
+  }
+  return res.json({
+    token: ADMIN_TOKEN,
+    user: {
+      uid: req.user?.uid,
+      email: req.user?.email,
+    },
+  });
+});
+
 const isFirestoreQuotaError = (err: any): boolean => {
   const code = Number(err?.code || 0);
   const msg = String(err?.message || err?.details || "");
@@ -1207,7 +1263,16 @@ const loadServerSettings = async (forceRefresh = false) => {
   try {
     const docRef = doc(db, "admin_settings", "1");
     const docSnap = await getDoc(docRef);
-    const rawDoc = docSnap.exists() ? docSnap.data() : null;
+    let rawDoc = docSnap.exists() ? docSnap.data() : null;
+    if (db?.isCloudSql && !rawDoc) {
+      const restPublic = await fetchPublicFirestoreSettingsRest();
+      if (restPublic) {
+        const { id: _ignoreId, ...restFields } = restPublic;
+        rawDoc = restFields;
+        await setDoc(docRef, sanitizeForFirestore(rawDoc), { merge: true }).catch(() => {});
+        await setDoc(doc(db, "public_settings", "1"), sanitizeForFirestore(pickPublicSettings(rawDoc)), { merge: true }).catch(() => {});
+      }
+    }
     if (rawDoc?.adminCredential?.salt && rawDoc?.adminCredential?.hash) {
       cachedAdminCredential = rawDoc.adminCredential;
     } else {
@@ -1514,7 +1579,7 @@ app.put("/api/settings", requireAdmin, async (req, res) => {
 
 app.get("/api/sysinfo", (_req, res) => {
   res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
-  res.json({ hasDb: !!db });
+  res.json({ hasDb: !!db, engine: db?.isCloudSql ? "cloudsql" : db ? "firestore" : "local" });
 });
 
 function sanitizeClientForList(c: any) {

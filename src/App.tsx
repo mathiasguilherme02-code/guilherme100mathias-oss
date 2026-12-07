@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useRef, useMemo } from "react";
 import { toast } from "sonner";
-import { onAuthStateChanged } from "firebase/auth";
+import { onAuthStateChanged, signInWithPopup, signOut } from "firebase/auth";
+import { auth as cloudSqlAuth, googleAuthProvider as cloudSqlGoogleProvider } from "./lib/firebase";
 import {
   ADMIN_GOOGLE_EMAIL,
   firebaseAuth,
@@ -653,6 +654,7 @@ export default function App() {
       const v = params.get("v");
       if (v) return v as any;
       if (params.get("cliente") === "true") return "client_login";
+      if (params.get("cadastro") === "true") return "form";
       if (params.get("admin") === "true") return "admin_login";
     } catch {}
     return "welcome";
@@ -969,8 +971,26 @@ export default function App() {
       });
     }
   }, [view, adminToken, isClientFirestoreMode]);
-  const [clientCpf, setClientCpf] = useState("");
+  const [clientCpf, setClientCpf] = useState(() => {
+    try {
+      const raw = new URLSearchParams(window.location.search).get("cpf") || "";
+      const digits = raw.replace(/\D/g, "").slice(0, 11);
+      if (digits.length > 9) {
+        return `${digits.slice(0, 3)}.${digits.slice(3, 6)}.${digits.slice(6, 9)}-${digits.slice(9)}`;
+      }
+      if (digits.length > 6) {
+        return `${digits.slice(0, 3)}.${digits.slice(3, 6)}.${digits.slice(6)}`;
+      }
+      if (digits.length > 3) {
+        return `${digits.slice(0, 3)}.${digits.slice(3)}`;
+      }
+      return digits;
+    } catch {
+      return "";
+    }
+  });
   const [clientLoginError, setClientLoginError] = useState("");
+  const [clientNotFoundForCpf, setClientNotFoundForCpf] = useState(false);
   const [isClientLoggingIn, setIsClientLoggingIn] = useState(false);
   const [clientActionMessage, setClientActionMessage] = useState("");
   const [clientActionError, setClientActionError] = useState("");
@@ -4820,14 +4840,29 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
 
       if (!response.ok) {
         let errorMsg = "Erro desconhecido";
+        let errorData: any = null;
         try {
-          const errorData = await response.json();
+          errorData = await response.json();
           const details = errorData.details
             ? JSON.stringify(errorData.details)
             : "";
           errorMsg = `${errorData.error} ${details}`;
         } catch (e) {
           errorMsg = `Status ${response.status}`;
+        }
+        if ((response.status === 409 || errorData?.code === "CPF_EXISTS") && !isEditingClientData && !adminToken) {
+          const digits = String(formData.cpf || "").replace(/\D/g, "").slice(0, 11);
+          const formattedCpf =
+            digits.length === 11
+              ? `${digits.slice(0, 3)}.${digits.slice(3, 6)}.${digits.slice(6, 9)}-${digits.slice(9)}`
+              : formData.cpf || "";
+          setClientCpf(formattedCpf);
+          setClientLoginError("");
+          setClientNotFoundForCpf(false);
+          toast.info(errorData?.error || "Este CPF já possui cadastro! Entre usando seu CPF.");
+          setView("client_login");
+          setIsSubmitting(false);
+          return;
         }
         alert(`Erro: ${errorMsg}`);
         setIsSubmitting(false);
@@ -4852,7 +4887,22 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
         }
         alert("Dados do cliente atualizados com sucesso!");
       } else {
-        setClients((prev) => [clientToSave, ...prev]);
+        const savedClientRecord = {
+          ...clientToSave,
+          id: responseData?.id || clientToSave.id,
+        };
+        setClients((prev) => [savedClientRecord, ...prev]);
+        if (!adminToken) {
+          setSelectedClient(savedClientRecord);
+          const digits = String(savedClientRecord.cpf || "").replace(/\D/g, "").slice(0, 11);
+          const formattedCpf =
+            digits.length === 11
+              ? `${digits.slice(0, 3)}.${digits.slice(3, 6)}.${digits.slice(6, 9)}-${digits.slice(9)}`
+              : savedClientRecord.cpf || "";
+          setClientCpf(formattedCpf);
+          setClientLoginError("");
+          setClientNotFoundForCpf(false);
+        }
         setShowSuccessModal(true);
       }
 
@@ -5068,12 +5118,14 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
 
     const cpfDigits = clientCpf.replace(/\D/g, "");
     if (cpfDigits.length !== 11) {
+      setClientNotFoundForCpf(false);
       setClientLoginError("CPF inválido. Digite os 11 números do seu CPF.");
       return;
     }
 
     setIsClientLoggingIn(true);
     setClientLoginError("");
+    setClientNotFoundForCpf(false);
     try {
       const res = await fetch("/api/clients/login", {
         method: "POST",
@@ -5088,6 +5140,7 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
         }
         setSelectedClient(clientData);
         setClientLoginError("");
+        setClientNotFoundForCpf(false);
         setView("client_dashboard");
 
         const hasReprovado = (
@@ -5100,8 +5153,10 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
       } else {
         const errData = await res.json().catch(() => ({}));
         if (res.status === 404) {
+          setClientNotFoundForCpf(true);
           setClientLoginError("CPF não encontrado em nossa base de dados.");
         } else {
+          setClientNotFoundForCpf(false);
           setClientLoginError(
             errData?.error ||
               "Não foi possível acessar no momento. Tente novamente em alguns instantes.",
@@ -5109,6 +5164,7 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
         }
       }
     } catch (error) {
+      setClientNotFoundForCpf(false);
       setClientLoginError("Erro ao conectar com o servidor.");
     } finally {
       setIsClientLoggingIn(false);
@@ -6145,19 +6201,44 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
             <h3 className="text-2xl font-bold text-slate-800 mb-2">
               Cadastro Concluído!
             </h3>
-            <p className="text-slate-600 mb-8">
-              Seu cadastro foi realizado com sucesso. Nossa equipe entrará em
-              contato em breve.
+            <p className="text-slate-600 mb-6">
+              Seu cadastro foi realizado com sucesso. Você já pode consultar seus dados pelo CPF ou aguardar nosso contato.
             </p>
-            <button
-              onClick={() => {
-                setShowSuccessModal(false);
-                setView("simulation");
-              }}
-              className="w-full bg-yellow-500 hover:bg-yellow-600 text-slate-900 font-bold py-3 px-4 rounded-xl transition-colors"
-            >
-              Voltar para o Início
-            </button>
+            <div className="flex flex-col gap-3">
+              {!adminToken && (
+                <button
+                  onClick={() => {
+                    setShowSuccessModal(false);
+                    if (selectedClient && clientToken) {
+                      setView("client_dashboard");
+                    } else {
+                      setView("client_login");
+                    }
+                  }}
+                  className="w-full bg-yellow-500 hover:bg-yellow-600 text-slate-900 font-bold py-3 px-4 rounded-xl transition-colors"
+                >
+                  Consultar Meu Cadastro (CPF)
+                </button>
+              )}
+              <button
+                onClick={() => {
+                  setShowSuccessModal(false);
+                  if (adminToken) {
+                    setView("admin");
+                  } else {
+                    setSelectedClient(null);
+                    setView("welcome");
+                  }
+                }}
+                className={
+                  adminToken
+                    ? "w-full bg-yellow-500 hover:bg-yellow-600 text-slate-900 font-bold py-3 px-4 rounded-xl transition-colors"
+                    : "w-full bg-slate-100 hover:bg-slate-200 text-slate-700 font-semibold py-3 px-4 rounded-xl transition-colors"
+                }
+              >
+                {adminToken ? "Voltar para o Painel" : "Voltar para o Início"}
+              </button>
+            </div>
           </div>
         </div>
       )}
@@ -6482,7 +6563,7 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
           <p className="text-slate-600 mb-8">
             Bem-vindo! Escolha uma das opções abaixo para continuar.
           </p>
-          <div className="flex flex-col gap-4">
+          <div className="flex flex-col gap-3.5">
             <button
               onClick={() => {
                 toggleFullscreen();
@@ -6492,6 +6573,31 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
             >
               Empréstimos
               <ArrowRight size={20} />
+            </button>
+            <button
+              onClick={() => {
+                setSelectedClient(null);
+                setIsEditingClientData(false);
+                setFormData(initialFormData);
+                setCategorizedFiles({});
+                setCpfError("");
+                setView("form");
+              }}
+              className="w-full bg-white text-slate-800 border-2 border-yellow-500 py-3.5 px-6 rounded-xl font-bold text-base hover:bg-yellow-50 transition-colors shadow-sm flex items-center justify-center gap-2"
+            >
+              <UserPlus size={20} className="text-yellow-600" />
+              Fazer Cadastro
+            </button>
+            <button
+              onClick={() => {
+                setClientLoginError("");
+                setClientNotFoundForCpf(false);
+                setView("client_login");
+              }}
+              className="w-full bg-white text-slate-800 border border-slate-300 py-3.5 px-6 rounded-xl font-bold text-base hover:bg-slate-50 transition-colors shadow-sm flex items-center justify-center gap-2"
+            >
+              <User size={20} className="text-slate-600" />
+              Consultar por CPF (Área do Cliente)
             </button>
             <button
               onClick={() => {
@@ -7433,22 +7539,22 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
     return (
       <div className="min-h-screen bg-slate-50 flex items-center justify-center py-12 px-4 sm:px-6 lg:px-8 font-sans relative">
         <button
-          onClick={() => setView("simulation")}
+          onClick={() => setView("welcome")}
           className="absolute top-4 left-4 flex items-center gap-2 bg-white border border-slate-300 text-slate-700 px-4 py-2 rounded-lg hover:bg-slate-50 transition-colors shadow-sm"
         >
           <ArrowLeft size={18} />
           Voltar
         </button>
-        <div className="max-w-md w-full space-y-8 bg-white p-10 rounded-2xl shadow-xl">
+        <div className="max-w-md w-full space-y-6 bg-white p-8 sm:p-10 rounded-2xl shadow-xl">
           <div className="text-center">
             <h2 className="text-3xl font-bold text-slate-800 mb-2">
               Área do Cliente
             </h2>
-            <p className="text-slate-500">
-              Acesse para ver a situação do seu empréstimo
+            <p className="text-slate-500 text-sm sm:text-base">
+              Digite seu CPF para consultar seu cadastro e empréstimos, ou faça seu cadastro abaixo.
             </p>
           </div>
-          <form className="mt-8 space-y-6" onSubmit={handleClientLogin}>
+          <form className="mt-6 space-y-5" onSubmit={handleClientLogin}>
             <div>
               <label className="block text-sm font-medium text-slate-700 mb-2">
                 Seu CPF
@@ -7472,24 +7578,81 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                   }
                   setClientCpf(formatted);
                   if (clientLoginError) setClientLoginError("");
+                  if (clientNotFoundForCpf) setClientNotFoundForCpf(false);
                 }}
                 className="appearance-none relative block w-full px-4 py-3 border border-slate-300 rounded-xl placeholder-slate-400 text-slate-900 focus:outline-none focus:ring-2 focus:ring-yellow-500 focus:border-yellow-500"
                 placeholder="000.000.000-00"
               />
             </div>
             {clientLoginError && (
-              <p className="text-red-500 text-sm text-center bg-red-50 p-3 rounded-lg border border-red-100">
-                {clientLoginError}
-              </p>
+              <div className="bg-red-50 p-3.5 rounded-xl border border-red-100 text-center space-y-2.5">
+                <p className="text-red-600 text-sm font-medium">
+                  {clientLoginError}
+                </p>
+                {clientNotFoundForCpf && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelectedClient(null);
+                      setIsEditingClientData(false);
+                      setFormData({
+                        ...initialFormData,
+                        cpf: clientCpf,
+                      });
+                      setCategorizedFiles({});
+                      setCpfError("");
+                      setClientLoginError("");
+                      setClientNotFoundForCpf(false);
+                      setView("form");
+                    }}
+                    className="inline-flex items-center justify-center gap-2 w-full bg-yellow-500 hover:bg-yellow-600 text-slate-900 font-bold py-2.5 px-4 rounded-lg text-sm transition-colors shadow-sm"
+                  >
+                    <UserPlus size={16} />
+                    Cadastrar este CPF agora
+                  </button>
+                )}
+              </div>
             )}
             <button
               type="submit"
               disabled={isClientLoggingIn}
-              className="group relative w-full flex justify-center py-3 px-4 border border-transparent text-sm font-medium rounded-xl text-white bg-yellow-500 hover:bg-yellow-600 disabled:opacity-60 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-yellow-500 transition-colors shadow-md"
+              className="group relative w-full flex justify-center items-center gap-2 py-3.5 px-4 border border-transparent text-sm font-bold rounded-xl text-slate-900 bg-yellow-500 hover:bg-yellow-600 disabled:opacity-60 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-yellow-500 transition-colors shadow-md"
             >
-              {isClientLoggingIn ? "Acessando..." : "Acessar meu painel"}
+              <Search size={18} />
+              {isClientLoggingIn ? "Consultando..." : "Consultar por CPF"}
             </button>
           </form>
+
+          <div className="pt-5 border-t border-slate-200 space-y-3 text-center">
+            <p className="text-xs font-medium text-slate-500 uppercase tracking-wide">
+              Ainda não tem cadastro?
+            </p>
+            <button
+              type="button"
+              onClick={() => {
+                setSelectedClient(null);
+                setIsEditingClientData(false);
+                setFormData(initialFormData);
+                setCategorizedFiles({});
+                setCpfError("");
+                setClientLoginError("");
+                setClientNotFoundForCpf(false);
+                setView("form");
+              }}
+              className="w-full flex items-center justify-center gap-2 py-3 px-4 rounded-xl border-2 border-yellow-500 text-slate-800 font-bold text-sm hover:bg-yellow-50 transition-colors"
+            >
+              <UserPlus size={18} className="text-yellow-600" />
+              Fazer Novo Cadastro
+            </button>
+            <button
+              type="button"
+              onClick={() => setView("simulation")}
+              className="w-full flex items-center justify-center gap-2 py-2.5 px-4 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 font-semibold text-sm transition-colors"
+            >
+              <Calculator size={16} />
+              Simular Empréstimo
+            </button>
+          </div>
         </div>
       </div>
     );
@@ -7504,21 +7667,40 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
       .filter((s: any) => s && s.valorSolicitado);
     return (
       <div className="min-h-screen bg-slate-50 py-6 sm:py-10 px-4 sm:px-6 lg:px-8 font-sans">
-        <div className="max-w-[95%] mx-auto flex flex-wrap items-center gap-2 mb-6">
+        <div className="max-w-[95%] mx-auto flex flex-wrap items-center justify-between gap-2 mb-6">
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              onClick={() => {
+                setSelectedClient(null);
+                setClientToken("");
+                setView("client_login");
+              }}
+              className="flex items-center gap-2 bg-white text-slate-800 border border-slate-300 px-3 py-2 rounded-lg hover:bg-slate-50 transition-colors shadow-sm text-sm font-medium"
+              title="Voltar para consulta por CPF"
+            >
+              <ArrowLeft size={16} />
+              Consultar outro CPF
+            </button>
+            <button
+              onClick={toggleFullscreen}
+              className="flex items-center gap-2 bg-white text-slate-800 border border-slate-300 px-4 py-2 rounded-lg hover:bg-slate-50 transition-colors shadow-sm text-sm font-medium"
+              title="Alternar Tela Cheia"
+            >
+              {isFullscreen ? <Minimize size={16} /> : <Maximize size={16} />}
+              {isFullscreen ? "Sair da Tela Cheia" : "Tela Cheia"}
+            </button>
+          </div>
           <button
-            onClick={() => window.history.back()}
-            className="flex items-center gap-2 bg-white text-slate-800 border border-slate-300 px-3 py-2 rounded-lg hover:bg-slate-50 transition-colors shadow-sm text-sm font-medium"
-            title="Clique para retroceder, mantenha pressionado para ver histórico"
+            onClick={() => {
+              setSelectedClient(null);
+              setClientToken("");
+              setClientCpf("");
+              setView("client_login");
+            }}
+            className="flex items-center gap-2 bg-white text-slate-700 border border-slate-300 px-3.5 py-2 rounded-lg hover:bg-slate-50 transition-colors shadow-sm text-sm font-medium"
           >
-            <ArrowLeft size={16} />
-          </button>
-          <button
-            onClick={toggleFullscreen}
-            className="flex items-center gap-2 bg-white text-slate-800 border border-slate-300 px-4 py-2 rounded-lg hover:bg-slate-50 transition-colors shadow-sm text-sm font-medium"
-            title="Alternar Tela Cheia"
-          >
-            {isFullscreen ? <Minimize size={16} /> : <Maximize size={16} />}
-            {isFullscreen ? "Sair da Tela Cheia" : "Tela Cheia"}
+            <LogOut size={16} />
+            Sair
           </button>
         </div>
         <div className="max-w-[95%] mx-auto">
@@ -8901,6 +9083,60 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                 className="flex-1 bg-yellow-500 hover:bg-yellow-600 text-white font-medium py-2 px-4 rounded-lg transition-colors"
               >
                 {needsAdminSetup ? "Salvar e Entrar" : "Entrar"}
+              </button>
+            </div>
+
+            <div className="pt-4 border-t border-slate-200">
+              <button
+                type="button"
+                disabled={isGoogleSigningIn}
+                onClick={async () => {
+                  setIsGoogleSigningIn(true);
+                  setLoginError("");
+                  try {
+                    const result = await signInWithPopup(
+                      cloudSqlAuth,
+                      cloudSqlGoogleProvider,
+                    );
+                    const email = (result.user.email || "").trim().toLowerCase();
+                    if (
+                      !result.user.emailVerified ||
+                      email !== ADMIN_GOOGLE_EMAIL.toLowerCase()
+                    ) {
+                      await signOut(cloudSqlAuth).catch(() => {});
+                      setLoginError(
+                        `Entre com a conta autorizada (${ADMIN_GOOGLE_EMAIL}).`,
+                      );
+                      return;
+                    }
+                    const idToken = await result.user.getIdToken();
+                    const res = await fetch("/api/admin/google-login", {
+                      method: "POST",
+                      headers: {
+                        "Content-Type": "application/json",
+                        Authorization: `Bearer ${idToken}`,
+                      },
+                    });
+                    if (res.ok) {
+                      const data = await res.json();
+                      await completeAdminEntry(data.token);
+                    } else {
+                      const err = await res.json().catch(() => ({}));
+                      setLoginError(
+                        err?.error || "Não foi possível validar o acesso Google.",
+                      );
+                    }
+                  } catch (err: any) {
+                    setLoginError(
+                      err?.message || "Não foi possível entrar com a conta Google.",
+                    );
+                  } finally {
+                    setIsGoogleSigningIn(false);
+                  }
+                }}
+                className="w-full flex items-center justify-center gap-2 bg-slate-900 hover:bg-slate-800 disabled:opacity-60 text-white font-semibold py-2.5 px-4 rounded-lg transition-colors text-sm"
+              >
+                {isGoogleSigningIn ? "Conectando..." : "Entrar com Google (Admin)"}
               </button>
             </div>
           </form>
@@ -10984,6 +11220,7 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                 onClick={() => {
                   setAdminToken("");
                   void signOutAdminFromFirebase().catch(() => {});
+                  void signOut(cloudSqlAuth).catch(() => {});
                   setView("welcome");
                 }}
                 className="flex items-center gap-2 bg-slate-800 text-white px-4 py-2 rounded-lg hover:bg-slate-900 transition-colors shadow-sm font-medium"
@@ -11324,16 +11561,34 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                       const ok = await copyTextSafe(link);
                       if (ok) {
                         toast.success(
-                          "Link da Área do Cliente copiado! Envie este link para os seus clientes.",
+                          "Link do Portal do Cliente (Consultar CPF ou Cadastrar) copiado!",
                         );
                       } else {
                         toast.info(`Copie o link: ${link}`);
                       }
                     }}
-                    className="flex items-center gap-2 bg-slate-100 hover:bg-slate-200 text-slate-700 px-4 py-2 rounded-lg transition-colors text-sm font-medium"
+                    className="flex items-center gap-2 bg-yellow-100 hover:bg-yellow-200 text-slate-900 px-4 py-2 rounded-lg transition-colors text-sm font-semibold"
                   >
                     <User size={16} />
-                    Copiar Link do Cliente
+                    Copiar Link Portal (CPF / Cadastro)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const link = `${getPublicShareOrigin()}/?v=form`;
+                      const ok = await copyTextSafe(link);
+                      if (ok) {
+                        toast.success(
+                          "Link de Cadastro Direto copiado para a área de transferência!",
+                        );
+                      } else {
+                        toast.info(`Copie o link: ${link}`);
+                      }
+                    }}
+                    className="flex items-center gap-2 bg-slate-100 hover:bg-slate-200 text-slate-700 px-3.5 py-2 rounded-lg transition-colors text-sm font-medium"
+                  >
+                    <UserPlus size={15} />
+                    Copiar Link de Cadastro Direto
                   </button>
                   <button
                     type="button"
@@ -11351,7 +11606,7 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                     className="flex items-center gap-2 bg-slate-100 hover:bg-slate-200 text-slate-700 px-3.5 py-2 rounded-lg transition-colors text-sm font-medium"
                   >
                     <Copy size={15} />
-                    Copiar Link de Cadastro
+                    Copiar Link de Simulação
                   </button>
                 </div>
               </div>
@@ -20932,6 +21187,17 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                 Fale conosco
               </a>
               <button
+                onClick={() => {
+                  setClientLoginError("");
+                  setClientNotFoundForCpf(false);
+                  setView("client_login");
+                }}
+                className="flex items-center gap-2 bg-yellow-500 text-slate-900 px-3 sm:px-4 py-2 rounded-lg hover:bg-yellow-600 transition-colors shadow-sm text-xs sm:text-sm font-semibold"
+              >
+                <User size={16} />
+                Já sou cliente (Consultar CPF)
+              </button>
+              <button
                 onClick={() => setView("admin_login")}
                 className="flex items-center gap-2 bg-yellow-500 text-slate-900 px-3 sm:px-4 py-2 rounded-lg hover:bg-yellow-600 transition-colors shadow-sm text-xs sm:text-sm font-semibold"
               >
@@ -20965,6 +21231,20 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
           <p className="text-slate-500">
             Preencha os dados abaixo para realizar o seu cadastro.
           </p>
+          {!isEditingClientData && (
+            <button
+              type="button"
+              onClick={() => {
+                setClientLoginError("");
+                setClientNotFoundForCpf(false);
+                setView("client_login");
+              }}
+              className="mt-4 inline-flex items-center gap-2 text-sm font-semibold text-yellow-700 bg-yellow-50 hover:bg-yellow-100 border border-yellow-200 px-4 py-2 rounded-lg transition-colors"
+            >
+              <Search size={15} />
+              Já tem cadastro? Consulte pelo seu CPF
+            </button>
+          )}
         </div>
 
         <form onSubmit={handleSubmit} className="p-8 space-y-10">

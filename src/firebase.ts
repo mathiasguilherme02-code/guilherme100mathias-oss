@@ -26,7 +26,9 @@ const firebaseConfig = {
   appId: import.meta.env.VITE_FIREBASE_APP_ID || '1:200113810439:web:9a7ab92ac43a8dc05d4ea2',
 };
 
-export const firebaseApp = getApps().length ? getApp() : initializeApp(firebaseConfig);
+export const firebaseApp = getApps().some((app) => app.name === '[DEFAULT]')
+  ? getApp()
+  : initializeApp(firebaseConfig);
 export const firebaseAuth = getAuth(firebaseApp);
 export const firestoreDb = getFirestore(firebaseApp);
 export const firebaseStorage = getStorage(firebaseApp);

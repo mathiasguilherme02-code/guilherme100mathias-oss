@@ -629,6 +629,25 @@ async function handleFirestoreApiRequest(
     if (!cpfDigits || !body.nomeCompleto) {
       return jsonResponse({ error: 'Nome e CPF são obrigatórios' }, 400);
     }
+    if (!isAdminUser && (cpfDigits.length !== 11 || cpfDigits === '00000000000')) {
+      return jsonResponse({ error: 'CPF inválido. Informe os 11 números do CPF.' }, 400);
+    }
+    if (!isAdminUser) {
+      try {
+        const existingPortal = await getDoc(doc(firestoreDb, 'client_portals', cpfDigits));
+        if (existingPortal.exists()) {
+          return jsonResponse(
+            {
+              error: 'Este CPF já possui cadastro! Acesse pelo Portal do Cliente digitando seu CPF.',
+              code: 'CPF_EXISTS',
+            },
+            409,
+          );
+        }
+      } catch {
+        // Ignore if client_portals rules are not deployed yet
+      }
+    }
     const safeId =
       isAdminUser && typeof body.id === 'string' && body.id.trim()
         ? body.id.trim().replace(/[^a-zA-Z0-9_-]/g, '')
@@ -697,7 +716,14 @@ async function handleFirestoreApiRequest(
           }
         }
       }
-      return jsonResponse({ success: true, id: safeId }, 201);
+      return jsonResponse(
+        {
+          success: true,
+          id: safeId,
+          ...(!isAdminUser ? { clientToken: `__FIREBASE_CLIENT__:${cpfDigits}` } : {}),
+        },
+        201,
+      );
     } catch (err) {
       handleFirestoreError(err, OperationType.CREATE, `clients/${safeId}`);
     }
