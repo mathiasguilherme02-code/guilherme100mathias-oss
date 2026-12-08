@@ -6597,7 +6597,7 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
               className="w-full bg-white text-slate-800 border border-slate-300 py-3.5 px-6 rounded-xl font-bold text-base hover:bg-slate-50 transition-colors shadow-sm flex items-center justify-center gap-2"
             >
               <User size={20} className="text-slate-600" />
-              Consultar por CPF (Área do Cliente)
+              Já sou cliente (Consultar por CPF)
             </button>
             <button
               onClick={() => {
@@ -20696,7 +20696,11 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
               Cadastro de Clientes
             </button>
             <button
-              onClick={() => setView("client_login")}
+              onClick={() => {
+                setClientLoginError("");
+                setClientNotFoundForCpf(false);
+                setView("client_login");
+              }}
               className="flex items-center gap-2 bg-yellow-500 text-slate-900 px-3 sm:px-4 py-2 rounded-lg hover:bg-yellow-600 transition-colors shadow-sm text-xs sm:text-sm font-semibold"
             >
               <User size={16} />
