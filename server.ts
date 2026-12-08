@@ -1770,7 +1770,10 @@ app.post("/api/clients", async (req, res) => {
       }
       const duplicate = findClientInArrayByCpf(mockClients, formattedCpf);
       if (duplicate) {
-        return res.status(400).json({ error: "CPF já cadastrado" });
+        return res.status(409).json({
+          error: "Este CPF já possui cadastro! Entre na área do cliente usando seu CPF.",
+          code: "CPF_EXISTS",
+        });
       }
       const savedClient = { ...mergeClientDocData(safeId, client), id: safeId, cpf: formattedCpf };
       mockClients.push(savedClient);
@@ -1803,11 +1806,21 @@ app.post("/api/clients", async (req, res) => {
       });
     }
     
-    // Check if CPF already exists
+    // Check if CPF already exists (normalized digits or masked)
     const q = query(collection(db, "clients"), where("cpf", "==", formattedCpf));
-    const querySnapshot = await getDocs(q);
+    let querySnapshot = await getDocs(q);
+    if (querySnapshot.empty) {
+      const maskedCpf = formatCpfMask(formattedCpf);
+      if (maskedCpf !== formattedCpf) {
+        const qMasked = query(collection(db, "clients"), where("cpf", "==", maskedCpf));
+        querySnapshot = await getDocs(qMasked);
+      }
+    }
     if (!querySnapshot.empty) {
-      return res.status(400).json({ error: "CPF já cadastrado" });
+      return res.status(409).json({
+        error: "Este CPF já possui cadastro! Entre na área do cliente usando seu CPF.",
+        code: "CPF_EXISTS",
+      });
     }
     
     // Convert DD/MM/YYYY to YYYY-MM-DD for sorting

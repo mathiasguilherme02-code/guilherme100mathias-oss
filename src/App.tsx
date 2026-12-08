@@ -636,6 +636,7 @@ const copyTextSafe = async (text: string): Promise<boolean> => {
 export default function App() {
   const [view, setView] = useState<
     | "welcome"
+    | "portal_cliente"
     | "simulation"
     | "form"
     | "admin_login"
@@ -650,11 +651,23 @@ export default function App() {
     | "carrinho"
   >(() => {
     try {
+      const pathname = (window.location.pathname || "").toLowerCase().replace(/\/+$/, "");
       const params = new URLSearchParams(window.location.search);
       const v = params.get("v");
-      if (v) return v as any;
-      if (params.get("cliente") === "true") return "client_login";
-      if (params.get("cadastro") === "true") return "form";
+      if (v) {
+        if (v === "client_dashboard") return "client_login";
+        if (v === "admin" && !safeStorageGet("gm_admin_token")) return "admin_login";
+        return v as any;
+      }
+      if (params.get("portal") === "true" || params.get("acesso") === "cliente" || pathname === "/portal") {
+        return "portal_cliente";
+      }
+      if (params.get("cliente") === "true" || pathname === "/cliente" || pathname === "/consulta") {
+        return "client_login";
+      }
+      if (params.get("cadastro") === "true" || pathname === "/cadastro") {
+        return "form";
+      }
       if (params.get("admin") === "true") return "admin_login";
     } catch {}
     return "welcome";
@@ -680,11 +693,22 @@ export default function App() {
       const currentStateView = window.history.state?.view;
       if (currentStateView !== view) {
         const params = new URLSearchParams(window.location.search);
-        params.set("v", view);
+        params.delete("portal");
+        params.delete("acesso");
+        params.delete("cliente");
+        params.delete("cadastro");
+        params.delete("v");
+        if (view === "portal_cliente") {
+          params.set("portal", "true");
+        } else if (view !== "welcome") {
+          params.set("v", view);
+        }
+        const queryStr = params.toString();
+        const nextUrl = queryStr ? `/?${queryStr}` : "/";
         if (!currentStateView) {
-          window.history.replaceState({ view }, "", `?${params.toString()}`);
+          window.history.replaceState({ view }, "", nextUrl);
         } else {
-          window.history.pushState({ view }, "", `?${params.toString()}`);
+          window.history.pushState({ view }, "", nextUrl);
         }
       }
     } catch {}
@@ -6550,6 +6574,85 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
     </>
   );
 
+  if (view === "portal_cliente") {
+    return (
+      <div className="min-h-screen bg-slate-50 flex flex-col items-center justify-center py-12 px-4 sm:px-6 lg:px-8 font-sans relative">
+        <button
+          onClick={() => setView("welcome")}
+          className="absolute top-4 left-4 flex items-center gap-2 bg-white border border-slate-300 text-slate-700 px-4 py-2 rounded-lg hover:bg-slate-50 transition-colors shadow-sm text-sm font-medium"
+        >
+          <ArrowLeft size={18} />
+          Página Principal
+        </button>
+        <div className="max-w-md w-full bg-white rounded-2xl shadow-xl overflow-hidden p-8 text-center">
+          <div className="mb-4 flex flex-col items-center justify-center">
+            <div
+              className="text-5xl font-black text-yellow-500 tracking-tighter leading-none flex items-center"
+              style={{ fontFamily: "Impact, sans-serif" }}
+            >
+              <span>G</span>
+              <span className="-ml-1">M</span>
+            </div>
+            <div
+              className="text-lg font-light text-yellow-500 tracking-widest mt-1"
+              style={{ fontFamily: "Arial, sans-serif" }}
+            >
+              Empréstimos
+            </div>
+          </div>
+          <h1 className="text-2xl sm:text-3xl font-bold text-slate-800 mb-3 mt-4">
+            Portal do Cliente
+          </h1>
+          <p className="text-slate-600 mb-7 text-sm sm:text-base">
+            Faça seu cadastro ou consulte seu cadastro e empréstimos pelo CPF.
+          </p>
+          <div className="flex flex-col gap-3.5">
+            <button
+              onClick={() => {
+                setSelectedClient(null);
+                setIsEditingClientData(false);
+                setFormData(initialFormData);
+                setCategorizedFiles({});
+                setCpfError("");
+                setView("form");
+              }}
+              className="w-full bg-yellow-500 text-slate-900 py-4 px-6 rounded-xl font-bold text-lg hover:bg-yellow-600 transition-colors shadow-lg hover:shadow-xl flex items-center justify-center gap-2"
+            >
+              <UserPlus size={20} />
+              Fazer Cadastro
+            </button>
+            <button
+              onClick={() => {
+                setClientLoginError("");
+                setClientNotFoundForCpf(false);
+                setView("client_login");
+              }}
+              className="w-full bg-slate-800 text-white py-4 px-6 rounded-xl font-bold text-base sm:text-lg hover:bg-slate-900 transition-colors shadow-lg hover:shadow-xl flex items-center justify-center gap-2"
+            >
+              <Search size={20} />
+              Já sou cliente (Consultar por CPF)
+            </button>
+            <div className="pt-3 border-t border-slate-200 flex flex-col gap-2.5">
+              <button
+                onClick={() => setView("simulation")}
+                className="w-full bg-slate-100 text-slate-800 py-3 px-4 rounded-xl font-semibold text-sm hover:bg-slate-200 transition-colors flex items-center justify-center gap-2"
+              >
+                <Calculator size={18} />
+                Simular Empréstimo
+              </button>
+              <button
+                onClick={() => setView("welcome")}
+                className="w-full bg-white text-slate-600 border border-slate-300 py-2.5 px-4 rounded-xl font-medium text-sm hover:bg-slate-50 transition-colors flex items-center justify-center gap-2"
+              >
+                Ir para a Página Principal
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   if (view === "welcome") {
     return (
       <div className="min-h-screen bg-slate-50 flex flex-col items-center justify-center py-12 px-4 sm:px-6 lg:px-8 font-sans">
@@ -11557,20 +11660,54 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                   <button
                     type="button"
                     onClick={async () => {
-                      const link = `${getPublicShareOrigin()}/?cliente=true`;
+                      const link = `${getPublicShareOrigin()}/?portal=true`;
                       const ok = await copyTextSafe(link);
                       if (ok) {
                         toast.success(
-                          "Link do Portal do Cliente (Consultar CPF ou Cadastrar) copiado!",
+                          "Link do Portal (Fazer Cadastro e Consultar por CPF) copiado!",
                         );
                       } else {
                         toast.info(`Copie o link: ${link}`);
                       }
                     }}
-                    className="flex items-center gap-2 bg-yellow-100 hover:bg-yellow-200 text-slate-900 px-4 py-2 rounded-lg transition-colors text-sm font-semibold"
+                    className="flex items-center gap-2 bg-yellow-400 hover:bg-yellow-500 text-slate-900 px-4 py-2 rounded-lg transition-colors text-sm font-bold shadow-sm"
                   >
-                    <User size={16} />
-                    Copiar Link Portal (CPF / Cadastro)
+                    <UserPlus size={16} />
+                    Copiar Link Portal (Cadastro e Consulta CPF)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const link = `${getPublicShareOrigin()}/`;
+                      const ok = await copyTextSafe(link);
+                      if (ok) {
+                        toast.success("Link da Página Principal copiado!");
+                      } else {
+                        toast.info(`Copie o link: ${link}`);
+                      }
+                    }}
+                    className="flex items-center gap-2 bg-slate-100 hover:bg-slate-200 text-slate-800 px-3.5 py-2 rounded-lg transition-colors text-sm font-medium"
+                  >
+                    <Copy size={15} />
+                    Copiar Link Página Principal
+                  </button>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const link = `${getPublicShareOrigin()}/?cliente=true`;
+                      const ok = await copyTextSafe(link);
+                      if (ok) {
+                        toast.success(
+                          "Link direto de Consulta por CPF copiado!",
+                        );
+                      } else {
+                        toast.info(`Copie o link: ${link}`);
+                      }
+                    }}
+                    className="flex items-center gap-2 bg-yellow-100 hover:bg-yellow-200 text-slate-900 px-3.5 py-2 rounded-lg transition-colors text-sm font-semibold"
+                  >
+                    <User size={15} />
+                    Copiar Link Consulta CPF
                   </button>
                   <button
                     type="button"

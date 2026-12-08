@@ -116,3 +116,20 @@ self.addEventListener('pushsubscriptionchange', function (event) {
     }),
   );
 });
+
+self.addEventListener('activate', function (event) {
+  event.waitUntil(
+    caches.keys().then(function (keys) {
+      return Promise.all(
+        keys
+          .filter(function (key) {
+            return key.indexOf('gm-pages-cache-') === 0 && key !== 'gm-pages-cache-v4';
+          })
+          .map(function (key) {
+            return caches.delete(key);
+          }),
+      );
+    }),
+  );
+});
+
