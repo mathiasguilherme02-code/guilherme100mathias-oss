@@ -93,6 +93,7 @@ import {
   WaSituacaoType,
   CustomWhatsAppTemplate,
   computeParcelaMenos60Tags,
+  computeRenovacaoTags,
   formatAbatimentosWhatsAppShared,
   renderWhatsAppTemplateShared,
   generateVencidaMessageShared,
@@ -249,6 +250,11 @@ const WA_DYNAMIC_TAGS: WaDynamicTagItem[] = [
   { tag: "{valor_menos_60}", desc: "Resultado do valor total da parcela menos 60% (ex: R$ 140,00)", primary: true },
   { tag: "{calculo_menos_60}", desc: "Cálculo completo: total da parcela - 60% = resultado", primary: true },
   { tag: "{valor_60}", desc: "Valor dos 60% subtraídos do total da parcela (ex: R$ 210,00)" },
+  { tag: "{calculo_renovacao}", desc: "Cálculo completo de renovação: Ex. R$ 1.000,00 emprestado a 40% vai para R$ 1.400,00 — para renovar, pagar juros de R$ 400,00", primary: true },
+  { tag: "{juros_renovacao}", desc: "Valor dos juros para renovar o empréstimo (ex: R$ 400,00)", primary: true },
+  { tag: "{valor_com_juros}", desc: "Valor emprestado + juros aplicados (ex: R$ 1.400,00)" },
+  { tag: "{valor_emprestado}", desc: "Valor principal emprestado (ex: R$ 1.000,00)" },
+  { tag: "{taxa_juros}", desc: "Taxa de juros aplicada ao empréstimo (ex: 40%)" },
   { tag: "{referencia}", desc: "seu Lembrete de Pagamento ou sua Parcela N" },
   { tag: "{dias}", desc: "Dias até vencer ou dias de atraso" },
   { tag: "{valor_divida}", desc: "Valor total da parcela / dívida antes dos abatimentos (ex: R$ 1.186,80)" },
@@ -3982,6 +3988,11 @@ export default function App() {
       valorMenos60?: string;
       valor60?: string;
       calculoMenos60?: string;
+      valorEmprestado?: string;
+      taxaJuros?: string;
+      valorComJuros?: string;
+      jurosRenovacao?: string;
+      calculoRenovacao?: string;
       data: string;
       referencia: string;
       dias?: string | number;
@@ -8037,6 +8048,35 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                           Valor Solicitado:{" "}
                           {formatCurrency(sim.valorSolicitado)}
                         </p>
+                        {(() => {
+                          const hasUnpaid = (sim.parcelas || []).some(
+                            (p: any) => !p.paga && p.status !== "pago",
+                          );
+                          const isActiveStatus =
+                            !sim.arquivado &&
+                            sim.status !== "reprovado" &&
+                            sim.status !== "renegociado" &&
+                            sim.status !== "cancelado_pelo_cliente" &&
+                            sim.clientAccepted !== "nao";
+                          const renov = computeRenovacaoTags(sim, adminSettings);
+                          if (!isActiveStatus || !hasUnpaid || renov.principal <= 0) {
+                            return null;
+                          }
+                          return (
+                            <div className="mt-2 inline-flex flex-wrap items-center gap-1.5 bg-white/95 text-slate-800 text-xs font-semibold px-3 py-1.5 rounded-lg shadow-xs">
+                              <span className="text-amber-700 font-bold">
+                                Renovação ({renov.taxaJuros}):
+                              </span>
+                              <span>
+                                {renov.valorEmprestado} → {renov.valorComJuros}
+                              </span>
+                              <span className="text-slate-400">|</span>
+                              <span className="text-emerald-700 font-bold">
+                                Pagar juros para renovar: {renov.jurosRenovacao}
+                              </span>
+                            </div>
+                          );
+                        })()}
                       </div>
                     </div>
 
@@ -12203,6 +12243,11 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
 
                   const previewValorDivida = formatCurrency(previewValorDividaNum);
                   const previewMenos60 = computeParcelaMenos60Tags(previewValorDividaNum);
+                  const previewRenovacao = computeRenovacaoTags(
+                    sampleSim,
+                    adminSettings,
+                    sampleSim ? 0 : 1000,
+                  );
                   const previewValor = formatCurrency(previewValorNum);
 
                   const sampleDataISO =
@@ -12299,6 +12344,11 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                     valorMenos60: previewMenos60.valorMenos60,
                     valor60: previewMenos60.valor60,
                     calculoMenos60: previewMenos60.calculoMenos60,
+                    valorEmprestado: previewRenovacao.valorEmprestado,
+                    taxaJuros: previewRenovacao.taxaJuros,
+                    valorComJuros: previewRenovacao.valorComJuros,
+                    jurosRenovacao: previewRenovacao.jurosRenovacao,
+                    calculoRenovacao: previewRenovacao.calculoRenovacao,
                     data: previewData,
                     referencia: previewReferencia,
                     dias: previewDias,
@@ -14883,7 +14933,7 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                                       Cálculo de Juros (Visão Admin)
                                     </p>
                                     <p className="text-sm text-yellow-900">
-                                      Taxa aplicada: {sim.taxaJuros}% (
+                                      Taxa aplicada: {sim.taxaJuros || adminSettings.taxaJuros}% (
                                       {sim.tipoTaxa ||
                                         adminSettings.tipoTaxa ||
                                         "mensal"}
@@ -14894,6 +14944,24 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                                       Solicitado * Taxa de Juros * (Dias Totais
                                       / Divisor do Tipo de Taxa))
                                     </p>
+                                    {(() => {
+                                      const renov = computeRenovacaoTags(sim, adminSettings);
+                                      if (renov.principal <= 0) return null;
+                                      return (
+                                        <div className="mt-2.5 inline-flex flex-wrap items-center gap-1.5 bg-white border border-amber-300 text-slate-800 text-xs font-semibold px-3 py-1.5 rounded-lg">
+                                          <span className="text-amber-800 font-bold">
+                                            Tag Renovação ({renov.taxaJuros}):
+                                          </span>
+                                          <span>
+                                            {renov.valorEmprestado} a {renov.taxaJuros} → {renov.valorComJuros}
+                                          </span>
+                                          <span className="text-slate-400">·</span>
+                                          <span className="text-emerald-700 font-bold">
+                                            Pagar juros para renovar: {renov.jurosRenovacao}
+                                          </span>
+                                        </div>
+                                      );
+                                    })()}
                                   </div>
                                 </div>
 

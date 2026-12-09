@@ -27,7 +27,7 @@ const REMINDER_TEMPLATE_FIELDS: ReminderTemplateFieldMeta[] = [
     description:
       "Enviado para parcelas e lembretes futuros antes do prazo de pré-vencimento.",
     defaultText: DEFAULT_WHATSAPP_TEMPLATES.msgLembreteAVencer,
-    tags: ["{cliente}", "{referencia}", "{valor}", "{data}"],
+    tags: ["{cliente}", "{referencia}", "{valor}", "{data}", "{calculo_renovacao}", "{juros_renovacao}"],
   },
   {
     key: "msgLembretePreVencimento",
@@ -35,14 +35,14 @@ const REMINDER_TEMPLATE_FIELDS: ReminderTemplateFieldMeta[] = [
     description:
       "Enviado alguns dias antes do vencimento (conforme dias configurados).",
     defaultText: DEFAULT_WHATSAPP_TEMPLATES.msgLembretePreVencimento,
-    tags: ["{cliente}", "{referencia}", "{valor}", "{dias}", "{data}"],
+    tags: ["{cliente}", "{referencia}", "{valor}", "{dias}", "{data}", "{calculo_renovacao}", "{juros_renovacao}"],
   },
   {
     key: "msgLembreteVenceHoje",
     label: "Lembrete: Vence Hoje",
     description: "Enviado no dia exato do vencimento da parcela ou lembrete.",
     defaultText: DEFAULT_WHATSAPP_TEMPLATES.msgLembreteVenceHoje,
-    tags: ["{cliente}", "{referencia}", "{valor}", "{data}"],
+    tags: ["{cliente}", "{referencia}", "{valor}", "{data}", "{calculo_renovacao}", "{juros_renovacao}"],
   },
   {
     key: "msgLembreteVencido",
@@ -50,7 +50,7 @@ const REMINDER_TEMPLATE_FIELDS: ReminderTemplateFieldMeta[] = [
     description:
       "Em branco usa o cálculo automático detalhado (juros, 40% e abatimentos); preenchido usa este texto.",
     defaultText: DEFAULT_WHATSAPP_TEMPLATES.msgLembreteVencido,
-    tags: ["{cliente}", "{referencia}", "{valor}", "{dias}", "{data}"],
+    tags: ["{cliente}", "{referencia}", "{valor}", "{dias}", "{data}", "{calculo_renovacao}", "{juros_renovacao}"],
     isAutoWhenEmpty: true,
   },
   {
@@ -66,6 +66,8 @@ const REMINDER_TEMPLATE_FIELDS: ReminderTemplateFieldMeta[] = [
       "{abatimentos}",
       "{valor}",
       "{prazo_congelamento}",
+      "{calculo_renovacao}",
+      "{juros_renovacao}",
     ],
   },
   {

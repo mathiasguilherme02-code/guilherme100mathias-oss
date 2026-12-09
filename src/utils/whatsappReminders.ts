@@ -102,6 +102,7 @@ export interface ScheduledWhatsAppNotification {
 }
 
 export interface WhatsAppSettingsLike {
+  taxaJuros?: string;
   taxaAtrasoDia?: string;
   diasLembreteAntecipado?: string;
   msgLembreteAVencer?: string;
@@ -336,6 +337,42 @@ export const computeParcelaMenos60Tags = (valorTotalParcela: number) => {
   };
 };
 
+export const computeRenovacaoTags = (
+  sim?: any,
+  settings?: WhatsAppSettingsLike,
+  fallbackPrincipal = 0,
+) => {
+  const rawPrincipal = parseMonetaryValueShared(sim?.valorSolicitado ?? 0);
+  const principal =
+    rawPrincipal > 0 ? rawPrincipal : Math.max(0, Number(fallbackPrincipal) || 0);
+  const simTaxa = parseMonetaryValueShared(sim?.taxaJuros ?? 0);
+  const settingsTaxa = parseMonetaryValueShared(settings?.taxaJuros ?? 0);
+  const taxaPercent =
+    simTaxa > 0 ? simTaxa : settingsTaxa > 0 ? settingsTaxa : 40;
+
+  const juros = Math.round(principal * (taxaPercent / 100) * 100) / 100;
+  const totalComJuros = Math.round((principal + juros) * 100) / 100;
+
+  const principalFmt = formatCurrencyShared(principal);
+  const jurosFmt = formatCurrencyShared(juros);
+  const totalComJurosFmt = formatCurrencyShared(totalComJuros);
+  const taxaStr = Number.isInteger(taxaPercent)
+    ? `${taxaPercent}%`
+    : `${String(taxaPercent).replace(".", ",")}%`;
+
+  return {
+    principal,
+    taxaPercent,
+    juros,
+    totalComJuros,
+    valorEmprestado: principalFmt,
+    taxaJuros: taxaStr,
+    valorComJuros: totalComJurosFmt,
+    jurosRenovacao: jurosFmt,
+    calculoRenovacao: `${principalFmt} emprestado a ${taxaStr} vai para ${totalComJurosFmt} — para renovar, tem que pagar os juros de ${jurosFmt}`,
+  };
+};
+
 export const renderWhatsAppTemplateShared = (
   template: string,
   vars: {
@@ -345,6 +382,11 @@ export const renderWhatsAppTemplateShared = (
     valorMenos60?: string;
     valor60?: string;
     calculoMenos60?: string;
+    valorEmprestado?: string;
+    taxaJuros?: string;
+    valorComJuros?: string;
+    jurosRenovacao?: string;
+    calculoRenovacao?: string;
     data: string;
     referencia: string;
     dias?: string | number;
@@ -369,6 +411,34 @@ export const renderWhatsAppTemplateShared = (
   const resolvedCalculoMenos60 =
     vars.calculoMenos60 ?? fallbackMenos60?.calculoMenos60 ?? "";
 
+  const needsRenovacaoFallback =
+    vars.valorEmprestado === undefined ||
+    vars.taxaJuros === undefined ||
+    vars.valorComJuros === undefined ||
+    vars.jurosRenovacao === undefined ||
+    vars.calculoRenovacao === undefined;
+  const fallbackRenovacao = needsRenovacaoFallback
+    ? computeRenovacaoTags(
+        {
+          valorSolicitado: parseMonetaryValueShared(
+            vars.valorEmprestado || vars.valorDivida || vars.valor || 0,
+          ),
+          taxaJuros: vars.taxaJuros,
+        },
+        undefined,
+      )
+    : null;
+  const resolvedValorEmprestado =
+    vars.valorEmprestado ?? fallbackRenovacao?.valorEmprestado ?? "";
+  const resolvedTaxaJuros =
+    vars.taxaJuros ?? fallbackRenovacao?.taxaJuros ?? "";
+  const resolvedValorComJuros =
+    vars.valorComJuros ?? fallbackRenovacao?.valorComJuros ?? "";
+  const resolvedJurosRenovacao =
+    vars.jurosRenovacao ?? fallbackRenovacao?.jurosRenovacao ?? "";
+  const resolvedCalculoRenovacao =
+    vars.calculoRenovacao ?? fallbackRenovacao?.calculoRenovacao ?? "";
+
   const resolvedValorDivida = vars.valorDivida || vars.valor || "";
   const resolvedValor = vars.valor || "";
   const resolvedData = vars.data || "";
@@ -389,6 +459,17 @@ export const renderWhatsAppTemplateShared = (
     )
     .replace(/\{(?:calculo_menos_60|calculo_60)\}/gi, () => resolvedCalculoMenos60)
     .replace(/\{(?:valor_60|desconto_60)\}/gi, () => resolvedValor60)
+    .replace(
+      /\{(?:calculo_renovacao|renovacao_calculo|calculo_juros_renovacao)\}/gi,
+      () => resolvedCalculoRenovacao,
+    )
+    .replace(
+      /\{(?:juros_renovacao|valor_juros_renovacao|valor_renovar)\}/gi,
+      () => resolvedJurosRenovacao,
+    )
+    .replace(/\{(?:valor_com_juros|total_renovacao)\}/gi, () => resolvedValorComJuros)
+    .replace(/\{valor_emprestado\}/gi, () => resolvedValorEmprestado)
+    .replace(/\{taxa_juros\}/gi, () => resolvedTaxaJuros)
     .replace(/\{(?:valor|saldo_devedor|saldo)\}/gi, () => resolvedValor)
     .replace(/\{data\}/gi, () => resolvedData)
     .replace(/\{referencia\}/gi, () => resolvedReferencia)
@@ -437,6 +518,7 @@ export const generateVencidaMessageShared = (
         ? valorDivida
         : calc.valorTotalSemAbatimentos || valorAtualizado + pAbatTotal;
     const menos60 = computeParcelaMenos60Tags(resolvedDivida);
+    const renovacao = computeRenovacaoTags(sim, settings, calc.valorOriginal || valorAtualizado);
     return renderWhatsAppTemplateShared(settings.msgLembreteVencido, {
       cliente: nomeCompleto,
       valor: formatCurrencyShared(valorAtualizado),
@@ -444,6 +526,11 @@ export const generateVencidaMessageShared = (
       valorMenos60: menos60.valorMenos60,
       valor60: menos60.valor60,
       calculoMenos60: menos60.calculoMenos60,
+      valorEmprestado: renovacao.valorEmprestado,
+      taxaJuros: renovacao.taxaJuros,
+      valorComJuros: renovacao.valorComJuros,
+      jurosRenovacao: renovacao.jurosRenovacao,
+      calculoRenovacao: renovacao.calculoRenovacao,
       data: p.dataVencimento ? formatDateShared(p.dataVencimento) : "",
       referencia: itemDesc,
       dias: diasAtraso,
@@ -571,6 +658,11 @@ export const buildWhatsAppPaymentMessageShared = (
         : calc.valorTotalSemAbatimentos || params.valor + pAbatTotal;
   const formattedValorDivida = formatCurrencyShared(resolvedValorDivida);
   const menos60 = computeParcelaMenos60Tags(resolvedValorDivida);
+  const renovacao = computeRenovacaoTags(
+    params.sim,
+    settings,
+    calc.valorOriginal || params.valor,
+  );
   const formattedData = params.dataStr
     ? formatDateShared(params.dataStr)
     : params.p.dataVencimento
@@ -600,6 +692,11 @@ export const buildWhatsAppPaymentMessageShared = (
       valorMenos60: menos60.valorMenos60,
       valor60: menos60.valor60,
       calculoMenos60: menos60.calculoMenos60,
+      valorEmprestado: renovacao.valorEmprestado,
+      taxaJuros: renovacao.taxaJuros,
+      valorComJuros: renovacao.valorComJuros,
+      jurosRenovacao: renovacao.jurosRenovacao,
+      calculoRenovacao: renovacao.calculoRenovacao,
       data: formattedData,
       referencia: itemDesc,
       dias: params.dias ?? 0,
@@ -649,6 +746,11 @@ export const buildWhatsAppPaymentMessageShared = (
     valorMenos60: menos60.valorMenos60,
     valor60: menos60.valor60,
     calculoMenos60: menos60.calculoMenos60,
+    valorEmprestado: renovacao.valorEmprestado,
+    taxaJuros: renovacao.taxaJuros,
+    valorComJuros: renovacao.valorComJuros,
+    jurosRenovacao: renovacao.jurosRenovacao,
+    calculoRenovacao: renovacao.calculoRenovacao,
     data: formattedData,
     referencia: itemDesc,
     dias: params.dias ?? 0,
@@ -699,6 +801,11 @@ export const getCustomWhatsAppMessagesShared = (
       : calc.valorTotalSemAbatimentos || params.valor + pAbatTotal;
   const formattedValorDivida = formatCurrencyShared(resolvedValorDividaCustom);
   const menos60 = computeParcelaMenos60Tags(resolvedValorDividaCustom);
+  const renovacao = computeRenovacaoTags(
+    params.sim,
+    settings,
+    calc.valorOriginal || params.valor,
+  );
   const formattedData = params.dataStr
     ? formatDateShared(params.dataStr)
     : params.p.dataVencimento
@@ -723,6 +830,11 @@ export const getCustomWhatsAppMessagesShared = (
       valorMenos60: menos60.valorMenos60,
       valor60: menos60.valor60,
       calculoMenos60: menos60.calculoMenos60,
+      valorEmprestado: renovacao.valorEmprestado,
+      taxaJuros: renovacao.taxaJuros,
+      valorComJuros: renovacao.valorComJuros,
+      jurosRenovacao: renovacao.jurosRenovacao,
+      calculoRenovacao: renovacao.calculoRenovacao,
       data: formattedData,
       referencia: itemDesc,
       dias: params.dias ?? 0,
