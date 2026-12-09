@@ -37,6 +37,7 @@ interface PaymentPromiseReminderPanelProps {
   clients: any[];
   templateText: string;
   reminders: PaymentPromiseReminder[];
+  taxaJuros?: string;
   hasUnsavedTemplateChanges?: boolean;
   isSaving: boolean;
   onChangeTemplate: (text: string) => void;
@@ -52,6 +53,14 @@ interface PaymentPromiseReminderPanelProps {
   ) => boolean;
 }
 
+const PROMISE_RENEWAL_TAGS = [
+  "{calculo_renovacao}",
+  "{juros_renovacao}",
+  "{valor_com_juros}",
+  "{valor_emprestado}",
+  "{taxa_juros}",
+];
+
 const PROMISE_TAGS = [
   "{cliente}",
   "{referencia}",
@@ -63,6 +72,7 @@ const PROMISE_TAGS = [
   "{juros_diario}",
   "{juros_atraso}",
   "{valor}",
+  ...PROMISE_RENEWAL_TAGS,
 ];
 
 export const PaymentPromiseReminderPanel: React.FC<
@@ -71,6 +81,7 @@ export const PaymentPromiseReminderPanel: React.FC<
   clients,
   templateText,
   reminders,
+  taxaJuros,
   hasUnsavedTemplateChanges = false,
   isSaving,
   onChangeTemplate,
@@ -150,8 +161,10 @@ export const PaymentPromiseReminderPanel: React.FC<
         cliente: clientName || "Cliente",
         referencia: referencia || "sua parcela",
         calc,
+        simRaw: selectedCandidate?.simRaw,
+        taxaJuros,
       }),
-    [templateText, clientName, referencia, calc],
+    [templateText, clientName, referencia, calc, selectedCandidate, taxaJuros],
   );
 
   const pendingTodayCount = useMemo(
@@ -726,7 +739,11 @@ export const PaymentPromiseReminderPanel: React.FC<
                       key={tag}
                       type="button"
                       onClick={() => insertTagAtCursor(tag)}
-                      className="inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] font-mono font-semibold bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-200 rounded transition-colors"
+                      className={`inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] font-mono font-semibold border rounded transition-colors ${
+                        PROMISE_RENEWAL_TAGS.includes(tag)
+                          ? "bg-amber-50 hover:bg-amber-100 text-amber-900 border-amber-300"
+                          : "bg-slate-100 hover:bg-slate-200 text-slate-700 border-slate-200"
+                      }`}
                     >
                       <Tag size={9} />
                       {tag}

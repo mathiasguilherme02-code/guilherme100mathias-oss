@@ -90,7 +90,7 @@ const REMINDER_TEMPLATE_FIELDS: ReminderTemplateFieldMeta[] = [
     description:
       "Enviado ao cliente quando completar o ciclo de meses configurado desde o cadastro.",
     defaultText: DEFAULT_DATA_UPDATE_TEMPLATE,
-    tags: ["{cliente}", "{meses}", "{referencia}", "{data_ref}"],
+    tags: ["{cliente}", "{meses}", "{referencia}", "{data_ref}", ...RENEWAL_TAGS],
   },
 ];
 

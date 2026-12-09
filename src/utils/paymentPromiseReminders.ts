@@ -6,6 +6,7 @@ import {
   toISODateOnly,
 } from "./installmentMath";
 import {
+  computeRenovacaoTags,
   formatCurrencyShared,
   getBrazilTodayISO,
   isSimulacaoAtivaShared,
@@ -273,6 +274,8 @@ export function renderPromiseReminderMessage(
     cliente: string;
     referencia: string;
     calc: PromiseAmountCalculation;
+    simRaw?: any;
+    taxaJuros?: string;
   },
 ): string {
   const fullName = String(params.cliente || "Cliente").trim().replace(/\s+/g, " ");
@@ -282,6 +285,12 @@ export function renderPromiseReminderMessage(
   const taxaFmt = Number.isInteger(params.calc.dailyRatePercent)
     ? String(params.calc.dailyRatePercent)
     : params.calc.dailyRatePercent.toFixed(2).replace(".", ",");
+
+  const renovacao = computeRenovacaoTags(
+    params.simRaw,
+    params.taxaJuros ? { taxaJuros: params.taxaJuros } : undefined,
+    params.simRaw ? 0 : params.calc.valorOriginal || 1000,
+  );
 
   const rawTemplate =
     template && template.trim() ? template : DEFAULT_PROMISE_REMINDER_TEMPLATE;
@@ -311,6 +320,20 @@ export function renderPromiseReminderMessage(
     .replace(/\{valor\}/gi, () =>
       formatCurrencyShared(params.calc.valorTotalAtualizado),
     )
+    .replace(
+      /\{(?:calculo_renovacao|renovacao_calculo|calculo_juros_renovacao)\}/gi,
+      () => renovacao.calculoRenovacao,
+    )
+    .replace(
+      /\{(?:juros_renovacao|valor_juros_renovacao|valor_renovar)\}/gi,
+      () => renovacao.jurosRenovacao,
+    )
+    .replace(
+      /\{(?:valor_com_juros|total_renovacao)\}/gi,
+      () => renovacao.valorComJuros,
+    )
+    .replace(/\{valor_emprestado\}/gi, () => renovacao.valorEmprestado)
+    .replace(/\{taxa_juros\}/gi, () => renovacao.taxaJuros)
     .replace(/[ \t]+\n/g, "\n")
     .replace(/\n{3,}/g, "\n\n")
     .trim();

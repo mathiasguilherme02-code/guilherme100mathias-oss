@@ -85,8 +85,8 @@ define(['./workbox-083e6eab'], (function (workbox) { 'use strict';
   workbox.registerRoute(({
     request
   }) => request.mode === "navigate", new workbox.NetworkFirst({
-    "cacheName": "gm-pages-cache",
-    "networkTimeoutSeconds": 4,
+    "cacheName": "gm-pages-cache-v4",
+    "networkTimeoutSeconds": 20,
     plugins: []
   }), 'GET');
 

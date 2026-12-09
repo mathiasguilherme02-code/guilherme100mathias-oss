@@ -55,6 +55,8 @@ export default defineConfig(({mode}) => {
         workbox: {
           importScripts: ['/push-sw.js'],
           cleanupOutdatedCaches: true,
+          skipWaiting: true,
+          clientsClaim: true,
           maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
           globPatterns: ['**/*.{js,css,ico,png,svg,woff,woff2}'],
           globIgnores: [
@@ -73,7 +75,7 @@ export default defineConfig(({mode}) => {
               urlPattern: ({request}) => request.mode === 'navigate',
               handler: 'NetworkFirst',
               options: {
-                cacheName: 'gm-pages-cache-v4',
+                cacheName: 'gm-pages-cache-v5',
                 networkTimeoutSeconds: 20,
               },
             },

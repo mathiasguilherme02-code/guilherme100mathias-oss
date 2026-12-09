@@ -11975,6 +11975,7 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                   DEFAULT_PROMISE_REMINDER_TEMPLATE
                 }
                 reminders={adminSettings.paymentPromiseReminders || []}
+                taxaJuros={adminSettings.taxaJuros}
                 hasUnsavedTemplateChanges={hasUnsavedPromiseTemplateChanges}
                 isSaving={isSavingPromiseReminder}
                 onChangeTemplate={(text) =>

@@ -123,7 +123,7 @@ self.addEventListener('activate', function (event) {
       return Promise.all(
         keys
           .filter(function (key) {
-            return key.indexOf('gm-pages-cache-') === 0 && key !== 'gm-pages-cache-v4';
+            return key.indexOf('gm-pages-cache-') === 0 && key !== 'gm-pages-cache-v5';
           })
           .map(function (key) {
             return caches.delete(key);
