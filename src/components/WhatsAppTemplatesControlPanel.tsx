@@ -33,6 +33,7 @@ export interface WaDynamicTagItem {
   tag: string;
   desc: string;
   primary?: boolean;
+  category?: "renovacao";
 }
 
 interface WhatsAppTemplatesControlPanelProps {
@@ -168,21 +169,29 @@ export const WhatsAppTemplatesControlPanel: React.FC<
     };
 
     if (!el) {
-      applyUpdate(currentTemplateValue + tag);
+      const sep =
+        currentTemplateValue.length > 0 &&
+        !/\s$/.test(currentTemplateValue)
+          ? " "
+          : "";
+      applyUpdate(currentTemplateValue + sep + tag);
       return;
     }
 
     const start = el.selectionStart ?? currentTemplateValue.length;
     const end = el.selectionEnd ?? currentTemplateValue.length;
+    const needsLeadingSpace =
+      start > 0 && !/\s/.test(currentTemplateValue[start - 1]);
+    const inserted = (needsLeadingSpace ? " " : "") + tag;
     const nextVal =
       currentTemplateValue.slice(0, start) +
-      tag +
+      inserted +
       currentTemplateValue.slice(end);
     applyUpdate(nextVal);
 
     setTimeout(() => {
       el.focus();
-      const pos = start + tag.length;
+      const pos = start + inserted.length;
       el.setSelectionRange(pos, pos);
     }, 0);
   };
@@ -456,9 +465,11 @@ export const WhatsAppTemplatesControlPanel: React.FC<
                         onClick={() => insertTagIntoBuiltIn(opt.key, t.tag)}
                         title={t.desc}
                         className={`px-2 py-0.5 text-[11px] font-mono font-semibold rounded border transition-colors ${
-                          t.primary
-                            ? "bg-emerald-50 text-emerald-800 border-emerald-200 hover:bg-emerald-100"
-                            : "bg-slate-50 text-slate-700 border-slate-200 hover:bg-yellow-50"
+                          t.category === "renovacao"
+                            ? "bg-amber-50 text-amber-900 border-amber-300 hover:bg-amber-100"
+                            : t.primary
+                              ? "bg-emerald-50 text-emerald-800 border-emerald-200 hover:bg-emerald-100"
+                              : "bg-slate-50 text-slate-700 border-slate-200 hover:bg-yellow-50"
                         }`}
                       >
                         + {t.tag}
@@ -549,9 +560,11 @@ export const WhatsAppTemplatesControlPanel: React.FC<
                             onClick={() => insertTagIntoCustom(ct, t.tag)}
                             title={t.desc}
                             className={`px-2 py-0.5 text-[11px] font-mono font-semibold rounded border transition-colors ${
-                              t.primary
-                                ? "bg-emerald-50 text-emerald-800 border-emerald-200 hover:bg-emerald-100"
-                                : "bg-slate-50 text-slate-700 border-slate-200 hover:bg-yellow-50"
+                              t.category === "renovacao"
+                                ? "bg-amber-50 text-amber-900 border-amber-300 hover:bg-amber-100"
+                                : t.primary
+                                  ? "bg-emerald-50 text-emerald-800 border-emerald-200 hover:bg-emerald-100"
+                                  : "bg-slate-50 text-slate-700 border-slate-200 hover:bg-yellow-50"
                             }`}
                           >
                             + {t.tag}
@@ -832,11 +845,14 @@ export const WhatsAppTemplatesControlPanel: React.FC<
               )}
 
               {/* Barra de Tags Dinâmicas */}
-              <div className="bg-white border border-slate-200 rounded-xl p-3 space-y-2">
-                <div className="flex items-center justify-between gap-2">
+              <div className="bg-white border border-slate-200 rounded-xl p-3 space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="text-[11px] font-bold text-slate-700 uppercase tracking-wider flex items-center gap-1.5">
                     <Tag size={12} className="text-emerald-600" />
                     Clique para adicionar tags dinâmicas ao texto:
+                  </span>
+                  <span className="text-[10px] font-semibold text-amber-800 bg-amber-50 border border-amber-200 px-2 py-0.5 rounded-md">
+                    Destaque em amarelo: tags de cálculo de renovação e juros
                   </span>
                 </div>
                 <div className="flex flex-wrap items-center gap-1.5">
@@ -847,19 +863,27 @@ export const WhatsAppTemplatesControlPanel: React.FC<
                       title={item.desc}
                       onClick={() => insertTagAtCursor(item.tag)}
                       className={`px-2.5 py-1 text-xs font-mono font-semibold rounded-lg border transition-colors ${
-                        item.primary
-                          ? "bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border-emerald-300"
-                          : "bg-slate-50 hover:bg-yellow-100 text-slate-700 hover:text-yellow-900 border-slate-200"
+                        item.category === "renovacao"
+                          ? "bg-amber-50 hover:bg-amber-100 text-amber-900 border-amber-300"
+                          : item.primary
+                            ? "bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border-emerald-300"
+                            : "bg-slate-50 hover:bg-yellow-100 text-slate-700 hover:text-yellow-900 border-slate-200"
                       }`}
                     >
                       + {item.tag}
                     </button>
                   ))}
                 </div>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-4 gap-y-0.5 text-[11px] text-slate-500 pt-1">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-4 gap-y-1 text-[11px] text-slate-500 pt-1">
                   {dynamicTags.map((item) => (
-                    <div key={`desc-${item.tag}`} className="truncate">
-                      <span className="font-mono font-semibold text-slate-700">
+                    <div key={`desc-${item.tag}`} className="leading-snug break-words">
+                      <span
+                        className={`font-mono font-semibold ${
+                          item.category === "renovacao"
+                            ? "text-amber-800"
+                            : "text-slate-700"
+                        }`}
+                      >
                         {item.tag}
                       </span>{" "}
                       — {item.desc}

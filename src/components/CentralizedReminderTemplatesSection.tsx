@@ -20,6 +20,14 @@ interface ReminderTemplateFieldMeta {
   isAutoWhenEmpty?: boolean;
 }
 
+const RENEWAL_TAGS = [
+  "{calculo_renovacao}",
+  "{juros_renovacao}",
+  "{valor_com_juros}",
+  "{valor_emprestado}",
+  "{taxa_juros}",
+];
+
 const REMINDER_TEMPLATE_FIELDS: ReminderTemplateFieldMeta[] = [
   {
     key: "msgLembreteAVencer",
@@ -27,7 +35,7 @@ const REMINDER_TEMPLATE_FIELDS: ReminderTemplateFieldMeta[] = [
     description:
       "Enviado para parcelas e lembretes futuros antes do prazo de pré-vencimento.",
     defaultText: DEFAULT_WHATSAPP_TEMPLATES.msgLembreteAVencer,
-    tags: ["{cliente}", "{referencia}", "{valor}", "{data}", "{calculo_renovacao}", "{juros_renovacao}"],
+    tags: ["{cliente}", "{referencia}", "{valor}", "{data}", ...RENEWAL_TAGS],
   },
   {
     key: "msgLembretePreVencimento",
@@ -35,14 +43,14 @@ const REMINDER_TEMPLATE_FIELDS: ReminderTemplateFieldMeta[] = [
     description:
       "Enviado alguns dias antes do vencimento (conforme dias configurados).",
     defaultText: DEFAULT_WHATSAPP_TEMPLATES.msgLembretePreVencimento,
-    tags: ["{cliente}", "{referencia}", "{valor}", "{dias}", "{data}", "{calculo_renovacao}", "{juros_renovacao}"],
+    tags: ["{cliente}", "{referencia}", "{valor}", "{dias}", "{data}", ...RENEWAL_TAGS],
   },
   {
     key: "msgLembreteVenceHoje",
     label: "Lembrete: Vence Hoje",
     description: "Enviado no dia exato do vencimento da parcela ou lembrete.",
     defaultText: DEFAULT_WHATSAPP_TEMPLATES.msgLembreteVenceHoje,
-    tags: ["{cliente}", "{referencia}", "{valor}", "{data}", "{calculo_renovacao}", "{juros_renovacao}"],
+    tags: ["{cliente}", "{referencia}", "{valor}", "{data}", ...RENEWAL_TAGS],
   },
   {
     key: "msgLembreteVencido",
@@ -50,7 +58,7 @@ const REMINDER_TEMPLATE_FIELDS: ReminderTemplateFieldMeta[] = [
     description:
       "Em branco usa o cálculo automático detalhado (juros, 40% e abatimentos); preenchido usa este texto.",
     defaultText: DEFAULT_WHATSAPP_TEMPLATES.msgLembreteVencido,
-    tags: ["{cliente}", "{referencia}", "{valor}", "{dias}", "{data}", "{calculo_renovacao}", "{juros_renovacao}"],
+    tags: ["{cliente}", "{referencia}", "{valor}", "{dias}", "{data}", ...RENEWAL_TAGS],
     isAutoWhenEmpty: true,
   },
   {
@@ -66,8 +74,7 @@ const REMINDER_TEMPLATE_FIELDS: ReminderTemplateFieldMeta[] = [
       "{abatimentos}",
       "{valor}",
       "{prazo_congelamento}",
-      "{calculo_renovacao}",
-      "{juros_renovacao}",
+      ...RENEWAL_TAGS,
     ],
   },
   {
@@ -75,7 +82,7 @@ const REMINDER_TEMPLATE_FIELDS: ReminderTemplateFieldMeta[] = [
     label: "Confirmação de Pagamento",
     description: "Enviada após marcar a parcela ou lembrete como pago.",
     defaultText: DEFAULT_WHATSAPP_TEMPLATES.msgLembreteConfirmacao,
-    tags: ["{cliente}", "{referencia}", "{valor}", "{data}"],
+    tags: ["{cliente}", "{referencia}", "{valor}", "{data}", ...RENEWAL_TAGS],
   },
   {
     key: "msgLembreteRecadastro",
@@ -283,7 +290,11 @@ export const CentralizedReminderTemplatesSection: React.FC<
                       key={`${field.key}-${tag}`}
                       type="button"
                       onClick={() => appendTag(field.key, tag)}
-                      className="px-1.5 py-0.5 text-[10px] font-mono font-semibold bg-slate-100 hover:bg-yellow-100 text-slate-700 hover:text-yellow-900 border border-slate-200 rounded transition-colors"
+                      className={`px-1.5 py-0.5 text-[10px] font-mono font-semibold border rounded transition-colors ${
+                        RENEWAL_TAGS.includes(tag)
+                          ? "bg-amber-50 hover:bg-amber-100 text-amber-900 border-amber-300"
+                          : "bg-slate-100 hover:bg-yellow-100 text-slate-700 hover:text-yellow-900 border-slate-200"
+                      }`}
                     >
                       + {tag}
                     </button>
@@ -346,13 +357,17 @@ export const CentralizedReminderTemplatesSection: React.FC<
                       <Tag size={10} />
                       Tags:
                     </span>
-                    {["{cliente}", "{referencia}", "{valor}", "{data}", "{dias}"].map(
+                    {["{cliente}", "{referencia}", "{valor}", "{data}", "{dias}", ...RENEWAL_TAGS].map(
                       (tag) => (
                         <button
                           key={`central-custom-${ct.id}-${tag}`}
                           type="button"
                           onClick={() => appendTagToCustom(ct, tag)}
-                          className="px-1.5 py-0.5 text-[10px] font-mono font-semibold bg-slate-100 hover:bg-indigo-100 text-slate-700 hover:text-indigo-900 border border-slate-200 rounded transition-colors"
+                          className={`px-1.5 py-0.5 text-[10px] font-mono font-semibold border rounded transition-colors ${
+                            RENEWAL_TAGS.includes(tag)
+                              ? "bg-amber-50 hover:bg-amber-100 text-amber-900 border-amber-300"
+                              : "bg-slate-100 hover:bg-indigo-100 text-slate-700 hover:text-indigo-900 border-slate-200"
+                          }`}
                         >
                           + {tag}
                         </button>
