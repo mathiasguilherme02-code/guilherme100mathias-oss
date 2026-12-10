@@ -1047,6 +1047,26 @@ export default function App() {
     () => safeStorageGet("gm_clientes_year") || "all",
   );
   const [selectedClient, setSelectedClient] = useState<any | null>(null);
+  const selectedClientRef = useRef<any | null>(null);
+  const viewRef = useRef(view);
+  const adminTokenRef = useRef(adminToken);
+  const clientTokenRef = useRef(clientToken);
+
+  useEffect(() => {
+    selectedClientRef.current = selectedClient;
+  }, [selectedClient]);
+
+  useEffect(() => {
+    viewRef.current = view;
+  }, [view]);
+
+  useEffect(() => {
+    adminTokenRef.current = adminToken;
+  }, [adminToken]);
+
+  useEffect(() => {
+    clientTokenRef.current = clientToken;
+  }, [clientToken]);
 
   // Admin Notifications State
   const [adminNotifications, setAdminNotifications] = useState<AdminNotification[]>(() => {
@@ -3172,6 +3192,9 @@ export default function App() {
 
     // Setup SSE for real-time updates (scoped via short-lived ticket when authenticated)
     let eventSource: EventSource | null = null;
+    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    let reconnectAttempt = 0;
+    let hasOpenedOnce = false;
     let cancelled = false;
 
     const handleSseMessage = (event: MessageEvent) => {
@@ -3180,8 +3203,18 @@ export default function App() {
         if (data.type === "UPDATE_SETTINGS") {
           fetchData();
         } else if (data.type === "UPDATE_CLIENTS") {
-          // We trigger a custom event that the rest of the app can listen to
-          window.dispatchEvent(new CustomEvent("app:update_clients"));
+          const targetClientId = data.payload?.clientId;
+          if (
+            !adminTokenRef.current &&
+            targetClientId &&
+            selectedClientRef.current?.id &&
+            targetClientId !== selectedClientRef.current.id
+          ) {
+            return;
+          }
+          window.dispatchEvent(
+            new CustomEvent("app:update_clients", { detail: data.payload }),
+          );
         } else if (data.type === "NEW_CLIENT") {
           if (adminToken) {
             const alertCfg = normalizeNewClientAlertConfig(
@@ -3457,14 +3490,32 @@ export default function App() {
       }
     };
 
+    const scheduleReconnect = () => {
+      if (cancelled || reconnectTimer) return;
+      const delayMs = Math.min(10000, 2000 * Math.pow(2, reconnectAttempt));
+      reconnectAttempt = Math.min(reconnectAttempt + 1, 3);
+      reconnectTimer = setTimeout(() => {
+        reconnectTimer = null;
+        if (!cancelled) {
+          void connectSse();
+        }
+      }, delayMs);
+    };
+
     const connectSse = async () => {
       try {
-        if (typeof EventSource === "undefined") return;
+        if (typeof EventSource === "undefined" || cancelled) return;
+        try {
+          eventSource?.close();
+        } catch {}
+        eventSource = null;
+
         let eventsUrl = "/api/events";
         const activeToken = adminToken || clientToken;
         if (activeToken) {
           const ticketRes = await fetch("/api/sse-ticket", {
             headers: { Authorization: `Bearer ${activeToken}` },
+            cache: "no-store",
           });
           if (ticketRes.ok) {
             const ticketData = await ticketRes.json();
@@ -3477,10 +3528,28 @@ export default function App() {
           }
         }
         if (cancelled) return;
-        eventSource = new EventSource(eventsUrl);
-        eventSource.onmessage = handleSseMessage;
+        const es = new EventSource(eventsUrl);
+        eventSource = es;
+        es.onopen = () => {
+          reconnectAttempt = 0;
+          if (hasOpenedOnce) {
+            window.dispatchEvent(new CustomEvent("app:update_clients"));
+          }
+          hasOpenedOnce = true;
+        };
+        es.onmessage = handleSseMessage;
+        es.onerror = () => {
+          try {
+            es.close();
+          } catch {}
+          if (eventSource === es) {
+            eventSource = null;
+          }
+          scheduleReconnect();
+        };
       } catch (e) {
         eventSource = null;
+        scheduleReconnect();
       }
     };
 
@@ -3488,9 +3557,14 @@ export default function App() {
 
     return () => {
       cancelled = true;
+      if (reconnectTimer) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
       try {
         eventSource?.close();
       } catch {}
+      eventSource = null;
     };
   }, [adminToken, clientToken]);
 
@@ -3722,11 +3796,18 @@ export default function App() {
   const [isBackingUp, setIsBackingUp] = useState(false);
 
   useEffect(() => {
+    let isSyncingClient = false;
     const handleUpdateClients = async () => {
-      if (adminToken) {
+      const currentAdminToken = adminTokenRef.current;
+      const currentView = viewRef.current;
+      const currentSelected = selectedClientRef.current;
+      const currentClientToken = clientTokenRef.current;
+
+      if (currentAdminToken) {
         try {
           const clientsRes = await fetch("/api/clients", {
-            headers: { Authorization: `Bearer ${adminToken}` },
+            headers: { Authorization: `Bearer ${currentAdminToken}` },
+            cache: "no-store",
           });
           if (clientsRes.ok) {
             const clientsData = await clientsRes.json();
@@ -3734,11 +3815,11 @@ export default function App() {
 
             // If a client is selected in admin view, update it too
             if (
-              selectedClient &&
-              (view === "admin_dashboard" || view === "admin")
+              currentSelected &&
+              (currentView === "admin_dashboard" || currentView === "admin")
             ) {
               const updatedSelected = clientsData.find(
-                (c: any) => c.id === selectedClient.id,
+                (c: any) => c.id === currentSelected.id,
               );
               if (updatedSelected) {
                 setSelectedClient(updatedSelected);
@@ -3748,36 +3829,67 @@ export default function App() {
         } catch (error) {
           console.error("Erro ao atualizar clientes:", error);
         }
-      } else if (view === "client_dashboard" && selectedClient?.cpf) {
+      } else if (currentView === "client_dashboard" && currentSelected?.cpf) {
+        if (isSyncingClient) return;
+        isSyncingClient = true;
         try {
-          const res = await fetch("/api/clients/login", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ cpf: selectedClient.cpf }),
-          });
-          if (res.ok) {
-            const clientData = await res.json();
-            if (clientData?.clientToken) {
-              setClientToken(clientData.clientToken);
+          let clientData: any = null;
+          let tokenNeedsUpdate = !currentClientToken;
+
+          if (currentClientToken && currentSelected.id) {
+            const directRes = await fetch(
+              `/api/clients/${encodeURIComponent(currentSelected.id)}`,
+              {
+                headers: { Authorization: `Bearer ${currentClientToken}` },
+                cache: "no-store",
+              },
+            );
+            if (directRes.ok) {
+              clientData = await directRes.json();
+            } else if (directRes.status === 401 || directRes.status === 403) {
+              tokenNeedsUpdate = true;
             }
+          }
 
-            const oldHasReprovado = (
-              selectedClient.simulacoes ||
-              (selectedClient.simulacao ? [selectedClient.simulacao] : [])
-            ).some((s: any) => s.status === "reprovado");
-            const newHasReprovado = (
-              clientData.simulacoes ||
-              (clientData.simulacao ? [clientData.simulacao] : [])
-            ).some((s: any) => s.status === "reprovado");
-
-            if (!oldHasReprovado && newHasReprovado) {
-              setShowReprovadoAlert(true);
+          if (!clientData) {
+            const res = await fetch("/api/clients/login", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ cpf: currentSelected.cpf }),
+              cache: "no-store",
+            });
+            if (res.ok) {
+              clientData = await res.json();
+              if (tokenNeedsUpdate && clientData?.clientToken) {
+                setClientToken(clientData.clientToken);
+              }
             }
+          }
 
-            setSelectedClient(clientData);
+          if (clientData) {
+            const { clientToken: _ignoredNewToken, ...cleanIncoming } = clientData;
+            const { clientToken: _ignoredOldToken, ...cleanCurrent } = currentSelected;
+            if (JSON.stringify(cleanIncoming) !== JSON.stringify(cleanCurrent)) {
+              const oldHasReprovado = (
+                currentSelected.simulacoes ||
+                (currentSelected.simulacao ? [currentSelected.simulacao] : [])
+              ).some((s: any) => s.status === "reprovado");
+              const newHasReprovado = (
+                cleanIncoming.simulacoes ||
+                (cleanIncoming.simulacao ? [cleanIncoming.simulacao] : [])
+              ).some((s: any) => s.status === "reprovado");
+
+              if (!oldHasReprovado && newHasReprovado) {
+                setShowReprovadoAlert(true);
+              }
+
+              setSelectedClient(cleanIncoming);
+            }
           }
         } catch (error) {
           console.error("Erro ao atualizar dados do cliente:", error);
+        } finally {
+          isSyncingClient = false;
         }
       }
     };
@@ -3786,7 +3898,38 @@ export default function App() {
     return () => {
       window.removeEventListener("app:update_clients", handleUpdateClients);
     };
-  }, [adminToken, view, selectedClient]);
+  }, []);
+
+  useEffect(() => {
+    if (view !== "client_dashboard" || !selectedClient?.id || adminToken) return;
+
+    const triggerClientSync = () => {
+      window.dispatchEvent(new CustomEvent("app:update_clients"));
+    };
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === "visible") {
+        triggerClientSync();
+      }
+    };
+
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+    window.addEventListener("focus", triggerClientSync);
+    window.addEventListener("online", triggerClientSync);
+
+    const pollInterval = setInterval(() => {
+      if (document.visibilityState === "visible") {
+        triggerClientSync();
+      }
+    }, 8000);
+
+    return () => {
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+      window.removeEventListener("focus", triggerClientSync);
+      window.removeEventListener("online", triggerClientSync);
+      clearInterval(pollInterval);
+    };
+  }, [view, selectedClient?.id, adminToken]);
 
   const handleSearchCep = async (e: React.FormEvent) => {
     e.preventDefault();

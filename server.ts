@@ -813,13 +813,14 @@ const sseClients = new Set<SseClientEntry>();
 const sseTickets = new Map<string, { role: "admin" | "client"; clientId?: string; expiresAt: number }>();
 
 app.get("/api/sse-ticket", (req, res) => {
+  res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
   const now = Date.now();
   for (const [k, v] of sseTickets.entries()) {
     if (v.expiresAt <= now) sseTickets.delete(k);
   }
   if (isAdminRequest(req)) {
     const ticket = crypto.randomBytes(24).toString("hex");
-    sseTickets.set(ticket, { role: "admin", expiresAt: now + 60 * 1000 });
+    sseTickets.set(ticket, { role: "admin", expiresAt: now + 5 * 60 * 1000 });
     return res.json({ ticket });
   }
   const clientSession = isAuthorizedClientRequest(req);
@@ -828,7 +829,7 @@ app.get("/api/sse-ticket", (req, res) => {
     sseTickets.set(ticket, {
       role: "client",
       clientId: clientSession.clientId,
-      expiresAt: now + 60 * 1000,
+      expiresAt: now + 5 * 60 * 1000,
     });
     return res.json({ ticket });
   }
@@ -838,35 +839,54 @@ app.get("/api/sse-ticket", (req, res) => {
 app.get('/api/events', (req, res) => {
   let role: "admin" | "client" | "public" = "public";
   let clientId: string | undefined;
+  const now = Date.now();
+
+  for (const [k, v] of sseTickets.entries()) {
+    if (v.expiresAt <= now) sseTickets.delete(k);
+  }
 
   const ticketParam = typeof req.query.ticket === "string" ? req.query.ticket.trim() : "";
   if (ticketParam && sseTickets.has(ticketParam)) {
     const entry = sseTickets.get(ticketParam)!;
-    sseTickets.delete(ticketParam);
-    if (entry.expiresAt > Date.now()) {
+    if (entry.expiresAt > now) {
       role = entry.role;
       clientId = entry.clientId;
+    } else {
+      sseTickets.delete(ticketParam);
     }
   }
 
   res.setHeader('Content-Type', 'text/event-stream');
-  res.setHeader('Cache-Control', 'no-cache');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
   res.setHeader('Connection', 'keep-alive');
   res.setHeader('X-Accel-Buffering', 'no'); // Prevent proxy buffering
   res.flushHeaders();
+  try {
+    res.write('retry: 3000\n: connected\n\n');
+  } catch {}
 
   const sseEntry: SseClientEntry = { res, role, clientId };
   sseClients.add(sseEntry);
 
-  // Send a ping every 15 seconds to keep the connection alive
-  const pingInterval = setInterval(() => {
-    res.write(': ping\n\n');
-  }, 15000);
-
-  req.on('close', () => {
+  const cleanup = () => {
     clearInterval(pingInterval);
     sseClients.delete(sseEntry);
-  });
+  };
+
+  // Send a ping every 15 seconds to keep the connection alive
+  const pingInterval = setInterval(() => {
+    if (res.writableEnded || res.destroyed) {
+      cleanup();
+      return;
+    }
+    try {
+      res.write(': ping\n\n');
+    } catch {
+      cleanup();
+    }
+  }, 15000);
+
+  req.on('close', cleanup);
 });
 
 function broadcastUpdate(type: string, payload?: any) {
@@ -878,7 +898,11 @@ function broadcastUpdate(type: string, payload?: any) {
     "AUTO_SCHEDULE_BULK_UPDATE",
   ]);
   const message = `data: ${JSON.stringify({ type, payload })}\n\n`;
-  for (const client of sseClients) {
+  for (const client of Array.from(sseClients)) {
+    if (client.res.writableEnded || client.res.destroyed) {
+      sseClients.delete(client);
+      continue;
+    }
     if (adminOnlyEvents.has(type)) {
       if (client.role !== "admin") continue;
     } else if (type === "CHAT_UPDATE" || type === "CHAT_READ") {
@@ -889,9 +913,21 @@ function broadcastUpdate(type: string, payload?: any) {
         continue;
       }
     } else if (type === "UPDATE_CLIENTS") {
-      if (client.role !== "admin" && client.role !== "client") continue;
+      if (client.role === "public") continue;
+      if (
+        client.role === "client" &&
+        payload?.clientId &&
+        client.clientId &&
+        client.clientId !== payload.clientId
+      ) {
+        continue;
+      }
     }
-    client.res.write(message);
+    try {
+      client.res.write(message);
+    } catch {
+      sseClients.delete(client);
+    }
   }
 }
 
@@ -1061,6 +1097,7 @@ const findClientInArrayByCpf = (list: any[] | null | undefined, cpfDigits: strin
 
 // Client Login (Securely fetch only one client's data)
 app.post("/api/clients/login", async (req, res) => {
+  res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
   const rawCpf = req.body?.cpf;
   const formattedCpf = normalizeCpfDigits(rawCpf);
 
@@ -1652,6 +1689,7 @@ app.get("/api/clients", requireAdmin, async (req, res) => {
 
 // Get Single Client (Admin or owning client session)
 app.get("/api/clients/:id", async (req, res) => {
+  res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
   try {
     const { id } = req.params;
     if (!id || typeof id !== "string" || id.includes("/") || id.length > 128) {
@@ -1960,7 +1998,7 @@ app.put("/api/clients/:id", async (req, res) => {
       mockClients[idx] = mergedUpdated;
       syncData();
       invalidateClientsCache();
-      broadcastUpdate('UPDATE_CLIENTS');
+      broadcastUpdate('UPDATE_CLIENTS', { clientId: id });
       if (!isAdmin) {
         broadcastUpdate('CLIENT_DATA_UPDATED', {
           id,
@@ -2083,7 +2121,7 @@ app.put("/api/clients/:id", async (req, res) => {
     await setDoc(docRef, finalData);
     
     invalidateClientsCache();
-    broadcastUpdate('UPDATE_CLIENTS');
+    broadcastUpdate('UPDATE_CLIENTS', { clientId: id });
     if (!isAdmin) {
       broadcastUpdate('CLIENT_DATA_UPDATED', {
         id,
@@ -2120,7 +2158,7 @@ app.post("/api/clients/:id/confirm-data-update", requireAdmin, async (req, res) 
       };
       syncData();
       invalidateClientsCache();
-      broadcastUpdate("UPDATE_CLIENTS");
+      broadcastUpdate("UPDATE_CLIENTS", { clientId: id });
       return res.json({ success: true, dataAtualizacaoDados: nowISO });
     }
 
@@ -2155,7 +2193,7 @@ app.post("/api/clients/:id/confirm-data-update", requireAdmin, async (req, res) 
     );
 
     invalidateClientsCache();
-    broadcastUpdate("UPDATE_CLIENTS");
+    broadcastUpdate("UPDATE_CLIENTS", { clientId: id });
     res.json({ success: true, dataAtualizacaoDados: nowISO });
   } catch (error) {
     console.error("Error confirming client data update:", error);
@@ -2204,7 +2242,7 @@ app.delete("/api/clients/:id", requireAdmin, async (req, res) => {
       mockClients = mockClients.filter((c) => c.id !== id);
       syncData();
       invalidateClientsCache();
-      broadcastUpdate('UPDATE_CLIENTS');
+      broadcastUpdate('UPDATE_CLIENTS', { clientId: id });
       return res.json({ success: true });
     }
 
@@ -2226,7 +2264,7 @@ app.delete("/api/clients/:id", requireAdmin, async (req, res) => {
     await deleteDoc(doc(db, "clients", id));
       
     invalidateClientsCache();
-    broadcastUpdate('UPDATE_CLIENTS');
+    broadcastUpdate('UPDATE_CLIENTS', { clientId: id });
     res.json({ success: true });
   } catch (error) {
     console.error("Error deleting client:", error);
@@ -2255,12 +2293,12 @@ app.post("/api/clients/:id/restore", requireAdmin, async (req, res) => {
       }
       syncData();
       invalidateClientsCache();
-      broadcastUpdate('UPDATE_CLIENTS');
+      broadcastUpdate('UPDATE_CLIENTS', { clientId: id });
       return res.json({ success: true });
     }
     await setDoc(doc(db, "clients", id), sanitizeForFirestore(clientData));
     invalidateClientsCache();
-    broadcastUpdate('UPDATE_CLIENTS');
+    broadcastUpdate('UPDATE_CLIENTS', { clientId: id });
     res.json({ success: true });
   } catch (error) {
     console.error("Error restoring client:", error);
