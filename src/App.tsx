@@ -1048,10 +1048,41 @@ export default function App() {
     () => safeStorageGet("gm_clientes_year") || "all",
   );
   const [selectedClient, setSelectedClient] = useState<any | null>(null);
+  const lembretesSectionRef = useRef<HTMLDivElement | null>(null);
   const selectedClientRef = useRef<any | null>(null);
   const viewRef = useRef(view);
   const adminTokenRef = useRef(adminToken);
   const clientTokenRef = useRef(clientToken);
+
+  const scrollToLembretesSection = () => {
+    setTimeout(() => {
+      lembretesSectionRef.current?.scrollIntoView({
+        behavior: "smooth",
+        block: "start",
+      });
+    }, 80);
+  };
+
+  const openFreeze7DaysInLembretes = () => {
+    setView("admin");
+    setAdminTab("lembretes");
+    setSelectedClient(null);
+    setLembretesScope("todos");
+    safeStorageSet("gm_lembretes_scope", "todos");
+    setLembretesYear("all");
+    safeStorageSet("gm_lembretes_year", "all");
+    setLembretesMonth("all");
+    safeStorageSet("gm_lembretes_month", "all");
+    setLembretesDateFilter("");
+    safeStorageSet("gm_lembretes_date_filter", "");
+    setLembretesClientFilter("");
+    safeStorageSet("gm_lembretes_client_filter", "");
+    setLembretesClientIdFilter("all");
+    safeStorageSet("gm_lembretes_client_id_filter", "all");
+    setLembretesStatusFilter("congelado_e_pos_7d");
+    safeStorageSet("gm_lembretes_status_filter", "congelado_e_pos_7d");
+    scrollToLembretesSection();
+  };
 
   useEffect(() => {
     selectedClientRef.current = selectedClient;
@@ -2750,6 +2781,7 @@ export default function App() {
               setView("admin");
               setAdminTab("lembretes");
               setSelectedClient(null);
+              scrollToLembretesSection();
             },
           },
         },
@@ -2899,9 +2931,7 @@ export default function App() {
           action: {
             label: "Ver Lembretes",
             onClick: () => {
-              setView("admin");
-              setAdminTab("lembretes");
-              setSelectedClient(null);
+              openFreeze7DaysInLembretes();
             },
           },
         },
@@ -9154,10 +9184,12 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
     simIndex: number,
     parcelaIndex: number,
     cobrarJurosApos7Dias: boolean,
+    clientIdOverride?: string,
   ) => {
-    if (!selectedClient) return;
+    const targetClientId = clientIdOverride || selectedClient?.id;
+    if (!targetClientId) return;
     try {
-      const res = await fetch(`/api/clients/${selectedClient.id}`, {
+      const res = await fetch(`/api/clients/${targetClientId}`, {
         headers: {
           Authorization: `Bearer ${adminToken}`,
         },
@@ -9196,7 +9228,9 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
         setClients((prev) =>
           prev.map((c) => (c.id === latestClient.id ? updatedClient : c)),
         );
-        setSelectedClient(updatedClient);
+        if (selectedClient?.id === latestClient.id) {
+          setSelectedClient(updatedClient);
+        }
         toast.success(
           cobrarJurosApos7Dias
             ? "Juros diários após os 7 dias ativados para esta parcela."
@@ -9799,17 +9833,33 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                 })
                 .flatMap(({ s, sIdx }: any) => {
                   const simAtiva = isSimulacaoAtiva(s);
+                  const simNaoArquivada =
+                    Boolean(s) &&
+                    !s.arquivado &&
+                    s.status !== "renegociado" &&
+                    s.status !== "reprovado" &&
+                    s.status !== "cancelado_pelo_cliente" &&
+                    s.status !== "pendente" &&
+                    s.clientAccepted !== "nao";
                   return (Array.isArray(s.parcelas) ? s.parcelas : [])
                     .map((p: any, pIdx: number) => {
                       const isPago = Boolean(p.paga || p.status === "pago");
-                      // Do not list unpaid installments from archived/renegotiated loans
-                      if (!isPago && !simAtiva) return null;
-
                       const calc = calculateParcelaDetails(p, {
                         sim: s,
                         taxaGlobal: adminSettings.taxaAtrasoDia,
                         hoje,
                       });
+                      const isFreezeTracked = Boolean(
+                        p.jurosCongelados ||
+                          p.isCongelamento ||
+                          calc.isCongelado7DiasAtivo ||
+                          calc.isPrazo7DiasVencido ||
+                          calc.freezeStartDateISO,
+                      );
+                      // Do not list unpaid installments from archived/renegotiated loans
+                      if (!isPago && !simAtiva && !(simNaoArquivada && isFreezeTracked)) {
+                        return null;
+                      }
                       const abatimentosTotal = calc.abatimentosTotal;
                       const diasAtraso = isPago ? 0 : calc.diasJurosCobrados;
                       const valorComJuros = calc.valorTotalSemAbatimentos;
@@ -9913,9 +9963,15 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
 
           const periodAndClientFiltered = allReminders.filter((r: any) => {
             const dateStr = r.dataVencimentoClean;
-            if (!dateStr) return false;
-
-            if (lembretesDateFilter) {
+            if (!dateStr) {
+              if (
+                lembretesDateFilter ||
+                lembretesYear !== "all" ||
+                lembretesMonth !== "all"
+              ) {
+                return false;
+              }
+            } else if (lembretesDateFilter) {
               if (dateStr !== lembretesDateFilter) return false;
             } else {
               const [y, m] = dateStr.split("-");
@@ -9952,6 +10008,16 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
             if (lembretesStatusFilter === "all") return true;
             if (lembretesStatusFilter === "pendente") return !r.isPago;
             if (lembretesStatusFilter === "pos_7d") return !r.isPago && r.isPrazo7DiasVencido;
+            if (lembretesStatusFilter === "congelado_e_pos_7d") {
+              return (
+                !r.isPago &&
+                (r.isCongelado ||
+                  r.isPrazo7DiasVencido ||
+                  Boolean(r.jurosCongelados) ||
+                  Boolean(r.isCongelamento) ||
+                  Boolean(r.freezeStartDateISO))
+              );
+            }
             return r.statusKey === lembretesStatusFilter;
           });
 
@@ -11341,6 +11407,8 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
           hoje: "Vence Hoje",
           a_vencer: "A Vencer",
           congelado: "Congelados",
+          pos_7d: "Pós-7d (Prazo 7d Encerrado)",
+          congelado_e_pos_7d: "Congelados + Pós-7d (Prazo 7d)",
           pago: "Pagos",
         };
 
@@ -11872,14 +11940,8 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                     </h3>
                     <button
                       type="button"
-                      onClick={() => {
-                        setAdminTab("lembretes");
-                        setLembretesStatusFilter(
-                          urgentCount > 0 ? "pos_7d" : "congelado",
-                        );
-                        setSelectedClient(null);
-                      }}
-                      className="text-xs font-semibold text-slate-700 hover:text-slate-900 bg-white/80 hover:bg-white border border-slate-200 px-2.5 py-1 rounded transition-colors"
+                      onClick={() => openFreeze7DaysInLembretes()}
+                      className="text-xs font-bold text-slate-800 hover:text-slate-950 bg-white hover:bg-amber-100 border border-amber-300 shadow-xs px-3 py-1.5 rounded-lg transition-colors cursor-pointer"
                     >
                       Ver em Lembretes &rarr;
                     </button>
@@ -15779,112 +15841,113 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                                                 {p.paga ? "Paga" : "Pendente"}
                                               </span>
                                             </label>
-                                            {p.paga && (
-                                              <div className="mt-2 text-sm bg-emerald-50 p-2 rounded border border-emerald-100">
-                                                <label className="block text-emerald-800 font-medium mb-1">
-                                                  Data de Pagamento:
-                                                </label>
-                                                <input
-                                                  type="date"
-                                                  value={
-                                                    p.dataPagamento
-                                                      ? p.dataPagamento.split(
-                                                          "T",
-                                                        )[0]
-                                                      : ""
-                                                  }
-                                                  onChange={async (e) => {
-                                                    const newDate =
-                                                      e.target.value;
-                                                    if (!selectedClient) return;
-                                                    try {
-                                                      const res = await fetch(
-                                                        `/api/clients/${selectedClient.id}`,
-                                                        {
-                                                          headers: {
-                                                            Authorization: `Bearer ${adminToken}`,
-                                                          },
+                                          </div>
+                                          {p.paga && (
+                                            <div className="mt-2 text-sm bg-emerald-50 p-2 rounded border border-emerald-100">
+                                              <label className="block text-emerald-800 font-medium mb-1">
+                                                Data de Pagamento:
+                                              </label>
+                                              <input
+                                                type="date"
+                                                value={
+                                                  p.dataPagamento
+                                                    ? p.dataPagamento.split(
+                                                        "T",
+                                                      )[0]
+                                                    : ""
+                                                }
+                                                onChange={async (e) => {
+                                                  const newDate =
+                                                    e.target.value;
+                                                  if (!selectedClient) return;
+                                                  try {
+                                                    const res = await fetch(
+                                                      `/api/clients/${selectedClient.id}`,
+                                                      {
+                                                        headers: {
+                                                          Authorization: `Bearer ${adminToken}`,
                                                         },
+                                                      },
+                                                    );
+                                                    if (!res.ok)
+                                                      throw new Error(
+                                                        "Failed to fetch latest client data",
                                                       );
-                                                      if (!res.ok)
-                                                        throw new Error(
-                                                          "Failed to fetch latest client data",
-                                                        );
-                                                      const latestClient =
-                                                        await res.json();
-                                                      const updatedSimulacoes =
-                                                        [
-                                                          ...(latestClient.simulacoes ||
-                                                            (latestClient.simulacao
-                                                              ? [
-                                                                  latestClient.simulacao,
-                                                                ]
-                                                              : [])),
-                                                        ];
-                                                      const novasParcelas = [
-                                                        ...updatedSimulacoes[
-                                                          simIndex
-                                                        ].parcelas,
-                                                      ];
-                                                      novasParcelas[i] = {
-                                                        ...novasParcelas[i],
-                                                        dataPagamento: newDate
-                                                          ? newDate +
-                                                            "T00:00:00.000Z"
-                                                          : null,
-                                                      };
-                                                      updatedSimulacoes[
+                                                    const latestClient =
+                                                      await res.json();
+                                                    const updatedSimulacoes = [
+                                                      ...(latestClient.simulacoes ||
+                                                        (latestClient.simulacao
+                                                          ? [
+                                                              latestClient.simulacao,
+                                                            ]
+                                                          : [])),
+                                                    ];
+                                                    const novasParcelas = [
+                                                      ...updatedSimulacoes[
                                                         simIndex
-                                                      ] = {
-                                                        ...updatedSimulacoes[
-                                                          simIndex
-                                                        ],
-                                                        parcelas: novasParcelas,
-                                                      };
-                                                      const updatedClient = {
-                                                        ...latestClient,
-                                                        simulacoes:
-                                                          updatedSimulacoes,
-                                                      };
-                                                      const success =
-                                                        await updateClientWithUndo(
-                                                          updatedClient,
-                                                          "Atualizar Data de Pagamento",
-                                                        );
-                                                      if (success) {
-                                                        setClients((prev) =>
-                                                          prev.map((c) =>
-                                                            c.id ===
-                                                            latestClient.id
-                                                              ? updatedClient
-                                                              : c,
-                                                          ),
-                                                        );
-                                                        setSelectedClient(
-                                                          updatedClient,
-                                                        );
-                                                      } else {
-                                                        throw new Error(
-                                                          "Failed to update",
-                                                        );
-                                                      }
-                                                    } catch (error) {
-                                                      console.error(
-                                                        "Error updating data pagamento:",
-                                                        error,
+                                                      ].parcelas,
+                                                    ];
+                                                    novasParcelas[i] = {
+                                                      ...novasParcelas[i],
+                                                      dataPagamento: newDate
+                                                        ? newDate +
+                                                          "T00:00:00.000Z"
+                                                        : null,
+                                                    };
+                                                    updatedSimulacoes[
+                                                      simIndex
+                                                    ] = {
+                                                      ...updatedSimulacoes[
+                                                        simIndex
+                                                      ],
+                                                      parcelas: novasParcelas,
+                                                    };
+                                                    const updatedClient = {
+                                                      ...latestClient,
+                                                      simulacoes:
+                                                        updatedSimulacoes,
+                                                    };
+                                                    const success =
+                                                      await updateClientWithUndo(
+                                                        updatedClient,
+                                                        "Atualizar Data de Pagamento",
                                                       );
-                                                      toast.error(
-                                                        "Erro ao atualizar data de pagamento",
+                                                    if (success) {
+                                                      setClients((prev) =>
+                                                        prev.map((c) =>
+                                                          c.id ===
+                                                          latestClient.id
+                                                            ? updatedClient
+                                                            : c,
+                                                        ),
+                                                      );
+                                                      setSelectedClient(
+                                                        updatedClient,
+                                                      );
+                                                    } else {
+                                                      throw new Error(
+                                                        "Failed to update",
                                                       );
                                                     }
-                                                  }}
-                                                  className="w-full px-2 py-1 border border-emerald-200 rounded text-slate-700 focus:outline-none focus:border-emerald-500 bg-white"
-                                                />
-                                              </div>
-                                            )}
+                                                  } catch (error) {
+                                                    console.error(
+                                                      "Error updating data pagamento:",
+                                                      error,
+                                                    );
+                                                    toast.error(
+                                                      "Erro ao atualizar data de pagamento",
+                                                    );
+                                                  }
+                                                }}
+                                                className="w-full px-2 py-1 border border-emerald-200 rounded text-slate-700 focus:outline-none focus:border-emerald-500 bg-white"
+                                              />
+                                            </div>
+                                          )}
 
-                                            {!p.paga && (
-                                              <label className="flex items-center gap-2 cursor-pointer mt-2">
+                                          {!p.paga && (
+                                            <div className="mt-2 mb-2 flex flex-wrap items-center justify-between gap-2">
+                                              <label className="flex items-center gap-2 cursor-pointer">
                                                 <input
                                                   type="checkbox"
                                                   checked={
@@ -15930,7 +15993,8 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                                                           isFrozen,
                                                         dataCongelamento:
                                                           isFrozen
-                                                            ? novasParcelas[i].dataCongelamento ||
+                                                            ? novasParcelas[i]
+                                                                .dataCongelamento ||
                                                               getLocalISODate()
                                                             : undefined,
                                                       };
@@ -15987,188 +16051,240 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                                                   Juros congelados
                                                 </span>
                                               </label>
-                                            )}
+                                            </div>
+                                          )}
 
-                                            {!p.paga &&
-                                              p.jurosCongelados && (
-                                                <div className="mt-2 text-sm bg-blue-50 p-2 rounded border border-blue-100">
-                                                  <label className="block text-blue-800 font-medium mb-1">
-                                                    Data de Congelamento:
-                                                  </label>
-                                                  <input
-                                                    type="date"
-                                                    value={
-                                                      p.dataCongelamento || ""
+                                          {!p.paga && p.jurosCongelados && (
+                                            <div className="mt-2 mb-2 text-sm bg-blue-50 p-2.5 rounded-lg border border-blue-200">
+                                              <label className="block text-blue-800 font-medium mb-1">
+                                                Data de Congelamento:
+                                              </label>
+                                              <input
+                                                type="date"
+                                                value={
+                                                  p.dataCongelamento || ""
+                                                }
+                                                onChange={async (e) => {
+                                                  const newDate =
+                                                    e.target.value;
+                                                  if (!selectedClient) return;
+                                                  try {
+                                                    const res = await fetch(
+                                                      `/api/clients/${selectedClient.id}`,
+                                                      {
+                                                        headers: {
+                                                          Authorization: `Bearer ${adminToken}`,
+                                                        },
+                                                      },
+                                                    );
+                                                    if (!res.ok)
+                                                      throw new Error(
+                                                        "Failed to fetch latest client data",
+                                                      );
+                                                    const latestClient =
+                                                      await res.json();
+
+                                                    const updatedSimulacoes = [
+                                                      ...(latestClient.simulacoes ||
+                                                        (latestClient.simulacao
+                                                          ? [
+                                                              latestClient.simulacao,
+                                                            ]
+                                                          : [])),
+                                                    ];
+                                                    const novasParcelas = [
+                                                      ...updatedSimulacoes[
+                                                        simIndex
+                                                      ].parcelas,
+                                                    ];
+                                                    novasParcelas[i] = {
+                                                      ...novasParcelas[i],
+                                                      dataCongelamento: newDate,
+                                                    };
+                                                    updatedSimulacoes[
+                                                      simIndex
+                                                    ] = {
+                                                      ...updatedSimulacoes[
+                                                        simIndex
+                                                      ],
+                                                      parcelas: novasParcelas,
+                                                    };
+
+                                                    const updatedClient = {
+                                                      ...latestClient,
+                                                      simulacoes:
+                                                        updatedSimulacoes,
+                                                    };
+
+                                                    const success =
+                                                      await updateClientWithUndo(
+                                                        updatedClient,
+                                                        "Atualizar Data de Congelamento",
+                                                      );
+                                                    if (success) {
+                                                      setClients((prev) =>
+                                                        prev.map((c) =>
+                                                          c.id ===
+                                                          latestClient.id
+                                                            ? updatedClient
+                                                            : c,
+                                                        ),
+                                                      );
+                                                      setSelectedClient(
+                                                        updatedClient,
+                                                      );
+                                                    } else {
+                                                      throw new Error(
+                                                        "Failed to update",
+                                                      );
                                                     }
-                                                    onChange={async (e) => {
-                                                      const newDate =
-                                                        e.target.value;
-                                                      if (!selectedClient)
-                                                        return;
-                                                      try {
-                                                        const res = await fetch(
-                                                          `/api/clients/${selectedClient.id}`,
-                                                          {
-                                                            headers: {
-                                                              Authorization: `Bearer ${adminToken}`,
-                                                            },
-                                                          },
-                                                        );
-                                                        if (!res.ok)
-                                                          throw new Error(
-                                                            "Failed to fetch latest client data",
-                                                          );
-                                                        const latestClient =
-                                                          await res.json();
-
-                                                        const updatedSimulacoes =
-                                                          [
-                                                            ...(latestClient.simulacoes ||
-                                                              (latestClient.simulacao
-                                                                ? [
-                                                                    latestClient.simulacao,
-                                                                  ]
-                                                                : [])),
-                                                          ];
-                                                        const novasParcelas = [
-                                                          ...updatedSimulacoes[
-                                                            simIndex
-                                                          ].parcelas,
-                                                        ];
-                                                        novasParcelas[i] = {
-                                                          ...novasParcelas[i],
-                                                          dataCongelamento:
-                                                            newDate,
-                                                        };
-                                                        updatedSimulacoes[
-                                                          simIndex
-                                                        ] = {
-                                                          ...updatedSimulacoes[
-                                                            simIndex
-                                                          ],
-                                                          parcelas:
-                                                            novasParcelas,
-                                                        };
-
-                                                        const updatedClient = {
-                                                          ...latestClient,
-                                                          simulacoes:
-                                                            updatedSimulacoes,
-                                                        };
-
-                                                        const success =
-                                                          await updateClientWithUndo(
-                                                            updatedClient,
-                                                            "Atualizar Data de Congelamento",
-                                                          );
-                                                        if (success) {
-                                                          setClients((prev) =>
-                                                            prev.map((c) =>
-                                                              c.id ===
-                                                              latestClient.id
-                                                                ? updatedClient
-                                                                : c,
-                                                            ),
-                                                          );
-                                                          setSelectedClient(
-                                                            updatedClient,
-                                                          );
-                                                        } else {
-                                                          throw new Error(
-                                                            "Failed to update",
-                                                          );
+                                                  } catch (error) {
+                                                    console.error(
+                                                      "Error updating dataCongelamento:",
+                                                      error,
+                                                    );
+                                                    toast.error(
+                                                      "Erro ao atualizar data de congelamento",
+                                                    );
+                                                  }
+                                                }}
+                                                className="w-full px-2 py-1 border border-blue-200 rounded focus:ring-2 focus:ring-blue-500 outline-none bg-white text-slate-700"
+                                              />
+                                              {calc.freezeStartDateISO &&
+                                                calc.freezeEndDateISO && (
+                                                  <div
+                                                    className={`mt-1.5 p-1.5 rounded text-xs leading-tight ${calc.isPrazo7DiasVencido ? "bg-amber-100/80 text-amber-950 border border-amber-200" : "bg-blue-100/70 text-blue-900"}`}
+                                                  >
+                                                    <div className="font-semibold">
+                                                      {calc.isPrazo7DiasVencido
+                                                        ? `⏱️ Prazo de 7 dias encerrou em ${formatISOToBR(calc.freezeEndDateISO)}`
+                                                        : `❄️ Contagem de 7 dias: ${formatISOToBR(calc.freezeStartDateISO)} até ${formatISOToBR(calc.freezeEndDateISO)} (${calc.diasRestantesCongelamento === 0 ? "encerra hoje" : `resta(m) ${calc.diasRestantesCongelamento} dia(s)`})`}
+                                                    </div>
+                                                    {calc.isPrazo7DiasVencido && (
+                                                      <div className="mt-0.5">
+                                                        {calc.cobrarJurosApos7Dias
+                                                          ? `Abatido: ${formatCurrency(calc.abatimentosTotal)} · Saldo base: ${formatCurrency(calc.saldoAposUltimoAbatimento)} · Juros retomados: +${calc.diasJurosAposCongelamento}d (+${formatCurrency(calc.jurosAposCongelamento)})`
+                                                          : `Abatido: ${formatCurrency(calc.abatimentosTotal)} · Saldo mantido sem juros após os 7 dias: ${formatCurrency(calc.saldoAposUltimoAbatimento)}`}
+                                                      </div>
+                                                    )}
+                                                    {calc.diasJurosAntesAbatimentos >
+                                                      0 && (
+                                                      <div className="mt-0.5">
+                                                        Antes do congelamento: +
+                                                        {
+                                                          calc.diasJurosAntesAbatimentos
                                                         }
-                                                      } catch (error) {
-                                                        console.error(
-                                                          "Error updating dataCongelamento:",
-                                                          error,
-                                                        );
-                                                        toast.error(
-                                                          "Erro ao atualizar data de congelamento",
+                                                        d × {calc.taxaDia}% (+
+                                                        {formatCurrency(
+                                                          calc.jurosAntesAbatimentos,
+                                                        )}
+                                                        )
+                                                      </div>
+                                                    )}
+                                                  </div>
+                                                )}
+                                            </div>
+                                          )}
+
+                                          {!p.paga &&
+                                            (p.jurosCongelados ||
+                                              p.isCongelamento ||
+                                              calc.isCongeladoEfetivo ||
+                                              calc.isPrazo7DiasVencido ||
+                                              Boolean(
+                                                calc.freezeStartDateISO,
+                                              )) && (
+                                              <div className="mt-2 mb-3 text-xs bg-slate-50 p-2.5 rounded-lg border border-slate-200">
+                                                <div className="flex items-center justify-between gap-2 mb-2">
+                                                  <span className="font-semibold text-slate-700">
+                                                    Juros diários após os 7 dias:
+                                                  </span>
+                                                  <button
+                                                    type="button"
+                                                    onClick={() =>
+                                                      handleUpdateParcelaFreezePolicy(
+                                                        simIndex,
+                                                        i,
+                                                        !calc.cobrarJurosApos7Dias,
+                                                      )
+                                                    }
+                                                    role="switch"
+                                                    aria-checked={
+                                                      calc.cobrarJurosApos7Dias
+                                                    }
+                                                    className={`inline-flex items-center gap-2 px-2.5 py-1 rounded-md border font-bold transition-colors cursor-pointer ${
+                                                      calc.cobrarJurosApos7Dias
+                                                        ? "bg-amber-100 text-amber-900 border-amber-300 hover:bg-amber-200"
+                                                        : "bg-emerald-100 text-emerald-900 border-emerald-300 hover:bg-emerald-200"
+                                                    }`}
+                                                  >
+                                                    <span
+                                                      className={`w-7 h-4 flex items-center rounded-full p-0.5 transition-colors ${
+                                                        calc.cobrarJurosApos7Dias
+                                                          ? "bg-amber-600 justify-end"
+                                                          : "bg-emerald-600 justify-start"
+                                                      }`}
+                                                    >
+                                                      <span className="w-3 h-3 rounded-full bg-white shadow-xs" />
+                                                    </span>
+                                                    <span>
+                                                      {calc.cobrarJurosApos7Dias
+                                                        ? "Cobrar após 7d"
+                                                        : "Sem juros após 7d"}
+                                                    </span>
+                                                  </button>
+                                                </div>
+                                                <div className="grid grid-cols-2 gap-1.5">
+                                                  <button
+                                                    type="button"
+                                                    onClick={() => {
+                                                      if (
+                                                        !calc.cobrarJurosApos7Dias
+                                                      ) {
+                                                        handleUpdateParcelaFreezePolicy(
+                                                          simIndex,
+                                                          i,
+                                                          true,
                                                         );
                                                       }
                                                     }}
-                                                    className="w-full px-2 py-1 border border-blue-200 rounded focus:ring-2 focus:ring-blue-500 outline-none bg-white text-slate-700"
-                                                  />
-                                                  {calc.freezeStartDateISO && calc.freezeEndDateISO && (
-                                                    <div className={`mt-1.5 p-1.5 rounded text-xs leading-tight ${calc.isPrazo7DiasVencido ? "bg-amber-100/80 text-amber-950 border border-amber-200" : "bg-blue-100/70 text-blue-900"}`}>
-                                                      <div className="font-semibold">
-                                                        {calc.isPrazo7DiasVencido
-                                                          ? `⏱️ Prazo de 7 dias encerrou em ${formatISOToBR(calc.freezeEndDateISO)}`
-                                                          : `❄️ Contagem de 7 dias: ${formatISOToBR(calc.freezeStartDateISO)} até ${formatISOToBR(calc.freezeEndDateISO)} (${calc.diasRestantesCongelamento === 0 ? "encerra hoje" : `resta(m) ${calc.diasRestantesCongelamento} dia(s)`})`}
-                                                      </div>
-                                                      {calc.isPrazo7DiasVencido && (
-                                                        <div className="mt-0.5">
-                                                          {calc.cobrarJurosApos7Dias
-                                                            ? `Abatido: ${formatCurrency(calc.abatimentosTotal)} · Saldo base: ${formatCurrency(calc.saldoAposUltimoAbatimento)} · Juros retomados: +${calc.diasJurosAposCongelamento}d (+${formatCurrency(calc.jurosAposCongelamento)})`
-                                                            : `Abatido: ${formatCurrency(calc.abatimentosTotal)} · Saldo mantido sem juros após os 7 dias: ${formatCurrency(calc.saldoAposUltimoAbatimento)}`}
-                                                        </div>
-                                                      )}
-                                                      {calc.diasJurosAntesAbatimentos > 0 && (
-                                                        <div className="mt-0.5">
-                                                          Antes do congelamento: +{calc.diasJurosAntesAbatimentos}d × {calc.taxaDia}% (+{formatCurrency(calc.jurosAntesAbatimentos)})
-                                                        </div>
-                                                      )}
-                                                    </div>
-                                                  )}
-                                                </div>
-                                              )}
-
-                                            {!p.paga &&
-                                              (p.jurosCongelados ||
-                                                Boolean(calc.freezeStartDateISO)) && (
-                                                <div className="mt-2 text-xs bg-slate-50 p-2 rounded border border-slate-200">
-                                                  <div className="font-semibold text-slate-700 mb-1.5">
-                                                    Após os 7 dias do congelamento:
-                                                  </div>
-                                                  <div className="grid grid-cols-2 gap-1.5">
-                                                    <button
-                                                      type="button"
-                                                      onClick={() => {
-                                                        if (!calc.cobrarJurosApos7Dias) {
-                                                          handleUpdateParcelaFreezePolicy(
-                                                            simIndex,
-                                                            i,
-                                                            true,
-                                                          );
-                                                        }
-                                                      }}
-                                                      className={`px-2 py-1.5 rounded border font-semibold transition-colors ${
+                                                    className={`px-2 py-1.5 rounded border font-semibold transition-colors cursor-pointer ${
+                                                      calc.cobrarJurosApos7Dias
+                                                        ? "bg-amber-600 text-white border-amber-600 shadow-xs"
+                                                        : "bg-white text-slate-600 border-slate-300 hover:bg-slate-100"
+                                                    }`}
+                                                  >
+                                                    Cobrar juros diários
+                                                  </button>
+                                                  <button
+                                                    type="button"
+                                                    onClick={() => {
+                                                      if (
                                                         calc.cobrarJurosApos7Dias
-                                                          ? "bg-amber-600 text-white border-amber-600 shadow-xs"
-                                                          : "bg-white text-slate-600 border-slate-300 hover:bg-slate-100"
-                                                      }`}
-                                                    >
-                                                      Cobrar juros diários
-                                                    </button>
-                                                    <button
-                                                      type="button"
-                                                      onClick={() => {
-                                                        if (calc.cobrarJurosApos7Dias) {
-                                                          handleUpdateParcelaFreezePolicy(
-                                                            simIndex,
-                                                            i,
-                                                            false,
-                                                          );
-                                                        }
-                                                      }}
-                                                      className={`px-2 py-1.5 rounded border font-semibold transition-colors ${
-                                                        !calc.cobrarJurosApos7Dias
-                                                          ? "bg-emerald-600 text-white border-emerald-600 shadow-xs"
-                                                          : "bg-white text-slate-600 border-slate-300 hover:bg-slate-100"
-                                                      }`}
-                                                    >
-                                                      Não cobrar juros
-                                                    </button>
-                                                  </div>
-                                                  <p className="mt-1.5 text-[11px] text-slate-600 leading-tight">
-                                                    {calc.cobrarJurosApos7Dias
-                                                      ? "Se não quitar até o 7º dia, os juros diários passam a incidir sobre o saldo restante."
-                                                      : "Mesmo após o 7º dia sem quitação, nenhum juro diário adicional será cobrado."}
-                                                  </p>
+                                                      ) {
+                                                        handleUpdateParcelaFreezePolicy(
+                                                          simIndex,
+                                                          i,
+                                                          false,
+                                                        );
+                                                      }
+                                                    }}
+                                                    className={`px-2 py-1.5 rounded border font-semibold transition-colors cursor-pointer ${
+                                                      !calc.cobrarJurosApos7Dias
+                                                        ? "bg-emerald-600 text-white border-emerald-600 shadow-xs"
+                                                        : "bg-white text-slate-600 border-slate-300 hover:bg-slate-100"
+                                                    }`}
+                                                  >
+                                                    Não cobrar juros
+                                                  </button>
                                                 </div>
-                                              )}
-                                          </div>
+                                                <p className="mt-1.5 text-[11px] text-slate-600 leading-tight">
+                                                  {calc.cobrarJurosApos7Dias
+                                                    ? "Se não quitar até o 7º dia, os juros diários passam a incidir sobre o saldo restante."
+                                                    : "Mesmo após o 7º dia sem quitação, nenhum juro diário adicional será cobrado."}
+                                                </p>
+                                              </div>
+                                            )}
                                           {isEditing ? (
                                             <div className="grid grid-cols-2 gap-2 text-sm mt-2 bg-slate-50 p-2 rounded border border-slate-200">
                                               {sim.prazo === "abater" && (
@@ -18336,6 +18452,37 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                                           A Vencer
                                         </span>
                                       )}
+                                      {(p.isCongeladoEfetivo ||
+                                        p.isPrazo7DiasVencido ||
+                                        Boolean(p.jurosCongelados) ||
+                                        Boolean(p.isCongelamento) ||
+                                        Boolean(p.freezeStartDateISO)) && (
+                                        <div className="mt-1">
+                                          <button
+                                            type="button"
+                                            onClick={() =>
+                                              handleUpdateParcelaFreezePolicy(
+                                                p.simIndex,
+                                                p.parcelaIndex,
+                                                !p.calcDetails?.cobrarJurosApos7Dias,
+                                                p.clientId,
+                                              )
+                                            }
+                                            className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded border text-[11px] font-semibold transition-colors cursor-pointer ${
+                                              p.calcDetails?.cobrarJurosApos7Dias !== false
+                                                ? "bg-amber-50 text-amber-800 border-amber-300 hover:bg-amber-100"
+                                                : "bg-emerald-50 text-emerald-800 border-emerald-300 hover:bg-emerald-100"
+                                            }`}
+                                            title="Clique para alternar se os juros diários serão cobrados após os 7 dias"
+                                          >
+                                            <span>
+                                              {p.calcDetails?.cobrarJurosApos7Dias !== false
+                                                ? "Pós-7d: Cobrar juros"
+                                                : "Pós-7d: Sem juros"}
+                                            </span>
+                                          </button>
+                                        </div>
+                                      )}
                                     </td>
                                     <td className="py-3 px-6 text-slate-600">
                                       {formatCurrency(p.valorRestante)}
@@ -18607,7 +18754,7 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
           )}
 
           {!selectedClient && adminTab === "lembretes" && (
-            <div className="bg-white rounded-2xl shadow-xl p-6 mb-8">
+            <div ref={lembretesSectionRef} className="bg-white rounded-2xl shadow-xl p-6 mb-8 scroll-mt-6">
               <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 mb-6">
                 <div>
                   <h2 className="text-xl font-bold text-slate-800 flex items-center gap-2">
@@ -19572,7 +19719,8 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                     <option value="hoje">Vencendo Hoje</option>
                     <option value="a_vencer">A Vencer</option>
                     <option value="congelado">Congelados (7d ativos)</option>
-                    <option value="pos_7d">Pós-7d (Juros Retomados)</option>
+                    <option value="pos_7d">Pós-7d (Prazo 7d Encerrado)</option>
+                    <option value="congelado_e_pos_7d">Congelados + Pós-7d (Prazo 7d)</option>
                   </select>
                 </div>
 
@@ -19872,6 +20020,38 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                                   A Vencer
                                 </span>
                               )}
+                              {!item.isPago &&
+                                (item.isCongelado ||
+                                  item.isPrazo7DiasVencido ||
+                                  Boolean(item.jurosCongelados) ||
+                                  Boolean(item.isCongelamento) ||
+                                  Boolean(item.freezeStartDateISO)) && (
+                                  <div className="mt-1.5">
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        handleUpdateParcelaFreezePolicy(
+                                          item.simIndex,
+                                          item.parcelaIndex,
+                                          !item.cobrarJurosApos7Dias,
+                                          item.clientId,
+                                        )
+                                      }
+                                      className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded border text-[11px] font-semibold transition-colors cursor-pointer ${
+                                        item.cobrarJurosApos7Dias
+                                          ? "bg-amber-50 text-amber-900 border-amber-300 hover:bg-amber-100"
+                                          : "bg-emerald-50 text-emerald-900 border-emerald-300 hover:bg-emerald-100"
+                                      }`}
+                                      title="Clique para alternar cobrança de juros diários após os 7 dias"
+                                    >
+                                      <span>
+                                        {item.cobrarJurosApos7Dias
+                                          ? "Juros pós-7d: Cobrar"
+                                          : "Juros pós-7d: Não cobrar"}
+                                      </span>
+                                    </button>
+                                  </div>
+                                )}
                             </td>
                             <td className="py-3 px-4 align-top text-right tabular-nums">
                               <div className="font-bold text-slate-900">
