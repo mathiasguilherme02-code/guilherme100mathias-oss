@@ -38,6 +38,7 @@ export interface ParcelaCalculationResult {
   isCongelado7DiasAtivo: boolean;
   isCongeladoEfetivo: boolean;
   isPrazo7DiasVencido: boolean;
+  cobrarJurosApos7Dias: boolean;
   freezeStartDateISO: string | null;
   freezeEndDateISO: string | null;
   diasRestantesCongelamento: number;
@@ -169,6 +170,7 @@ export const calculateParcelaDetails = (
   const vencimentoISO = toISODateOnly(p?.dataVencimento) || hojeISO;
   const valorOriginal = Math.max(0, parseMonetaryNumber(p?.valor || 0));
   const isPago = Boolean(p?.paga || p?.status === "pago");
+  const cobrarJurosApos7Dias = p?.cobrarJurosApos7Dias !== false;
   const { hasDailyInterest, taxaDia } = resolveParcelaDailyRate(
     p,
     options?.sim,
@@ -225,6 +227,7 @@ export const calculateParcelaDetails = (
       isCongelado7DiasAtivo: false,
       isCongeladoEfetivo: false,
       isPrazo7DiasVencido: false,
+      cobrarJurosApos7Dias,
       freezeStartDateISO: null,
       freezeEndDateISO: null,
       diasRestantesCongelamento: 0,
@@ -282,15 +285,18 @@ export const calculateParcelaDetails = (
           ? countBillableSegments(cursorISO, targetForInterest)
           : { preFreezeDays: 0, postFreezeDays: 0, totalBillableDays: 0 };
 
+      const effectivePostDays = cobrarJurosApos7Dias ? seg.postFreezeDays : 0;
       const diasEntre =
-        hasDailyInterest && taxaDia > 0 ? seg.totalBillableDays : 0;
+        hasDailyInterest && taxaDia > 0
+          ? seg.preFreezeDays + effectivePostDays
+          : 0;
       const jurosPreEv =
         hasDailyInterest && taxaDia > 0 && seg.preFreezeDays > 0
           ? saldo * (taxaDia / 100) * seg.preFreezeDays
           : 0;
       const jurosPostEv =
-        hasDailyInterest && taxaDia > 0 && seg.postFreezeDays > 0
-          ? saldo * (taxaDia / 100) * seg.postFreezeDays
+        hasDailyInterest && taxaDia > 0 && effectivePostDays > 0
+          ? saldo * (taxaDia / 100) * effectivePostDays
           : 0;
       const jurosPeriodo = jurosPreEv + jurosPostEv;
       const saldoAntes = saldo + jurosPeriodo;
@@ -299,7 +305,7 @@ export const calculateParcelaDetails = (
         jurosAntes += jurosPreEv;
         diasAntes += seg.preFreezeDays;
         jurosApos += jurosPostEv;
-        diasApos += seg.postFreezeDays;
+        diasApos += effectivePostDays;
       }
 
       const percParcela = valorOriginal > 0 ? (ev.valor / valorOriginal) * 100 : 0;
@@ -335,20 +341,21 @@ export const calculateParcelaDetails = (
         ? countBillableSegments(cursorISO, hojeISO)
         : { preFreezeDays: 0, postFreezeDays: 0, totalBillableDays: 0 };
 
+    const tailPostDays = cobrarJurosApos7Dias ? tailSeg.postFreezeDays : 0;
     const tailJurosPre =
       hasDailyInterest && taxaDia > 0 && tailSeg.preFreezeDays > 0
         ? saldo * (taxaDia / 100) * tailSeg.preFreezeDays
         : 0;
     const tailJurosPost =
-      hasDailyInterest && taxaDia > 0 && tailSeg.postFreezeDays > 0
-        ? saldo * (taxaDia / 100) * tailSeg.postFreezeDays
+      hasDailyInterest && taxaDia > 0 && tailPostDays > 0
+        ? saldo * (taxaDia / 100) * tailPostDays
         : 0;
 
     if (hasDailyInterest && taxaDia > 0) {
       jurosAntes += tailJurosPre;
       diasAntes += tailSeg.preFreezeDays;
       jurosApos += tailJurosPost;
-      diasApos += tailSeg.postFreezeDays;
+      diasApos += tailPostDays;
     }
 
     const diasJurosCobrados = diasAntes + diasApos;
@@ -388,6 +395,7 @@ export const calculateParcelaDetails = (
       isCongelado7DiasAtivo,
       isCongeladoEfetivo: isCongelado7DiasAtivo,
       isPrazo7DiasVencido,
+      cobrarJurosApos7Dias,
       freezeStartDateISO: freezeStartISO,
       freezeEndDateISO: freezeEndISO,
       diasRestantesCongelamento,
@@ -476,10 +484,15 @@ export const calculateParcelaDetails = (
       hojeISO > maxISO(vencimentoISO, last40FreezeEndISO),
   );
 
-  const diasAposCursor =
+  const rawDiasAposCursor =
     saldo > 0 && hojeISO > cursorISO
       ? Math.max(0, diffDaysISO(hojeISO, cursorISO))
       : 0;
+
+  const suppressPostFreezeInterest = Boolean(
+    last40FreezeEndISO && !cobrarJurosApos7Dias,
+  );
+  const diasAposCursor = suppressPostFreezeInterest ? 0 : rawDiasAposCursor;
 
   const jurosAposCursor =
     diasAposCursor > 0 && taxaDia > 0
@@ -520,6 +533,7 @@ export const calculateParcelaDetails = (
     isCongelado7DiasAtivo,
     isCongeladoEfetivo: isCongelado7DiasAtivo,
     isPrazo7DiasVencido,
+    cobrarJurosApos7Dias,
     freezeStartDateISO: last40FreezeStartISO,
     freezeEndDateISO: last40FreezeEndISO,
     diasRestantesCongelamento,
@@ -556,6 +570,7 @@ export interface Freeze7DaysAdminAlert {
   valorAtualizado: number;
   taxaDia: number;
   isManualFrozen: boolean;
+  cobrarJurosApos7Dias: boolean;
   phase: Freeze7DaysAlertPhase;
 }
 
@@ -632,6 +647,7 @@ export const evaluateFreeze7DaysAdminAlerts = (
           valorAtualizado: calc.valorAtualizado,
           taxaDia: calc.taxaDia,
           isManualFrozen: calc.isManualFrozen,
+          cobrarJurosApos7Dias: calc.cobrarJurosApos7Dias,
           phase,
         });
       });

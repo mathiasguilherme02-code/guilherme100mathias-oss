@@ -555,12 +555,20 @@ export const generateVencidaMessageShared = (
         mensagem += `• Dia: ${dataStr} | Valor: ${formatCurrencyShared(a.valor)}\n`;
       });
       if (calc.isPrazo7DiasVencido && calc.freezeStartDateISO && calc.freezeEndDateISO) {
-        mensagem += `\nO prazo de congelamento de 7 dias (de ${formatISOToBR(calc.freezeStartDateISO)} até ${formatISOToBR(calc.freezeEndDateISO)}) encerrou. O valor já pago foi abatido e os juros diários foram retomados sobre o saldo restante de ${formatCurrencyShared(calc.saldoAposUltimoAbatimento)} (${calc.diasJurosAposCongelamento} ${calc.diasJurosAposCongelamento === 1 ? "dia" : "dias"} após o prazo).\n`;
+        if (calc.cobrarJurosApos7Dias) {
+          mensagem += `\nO prazo de congelamento de 7 dias (de ${formatISOToBR(calc.freezeStartDateISO)} até ${formatISOToBR(calc.freezeEndDateISO)}) encerrou. O valor já pago foi abatido e os juros diários foram retomados sobre o saldo restante de ${formatCurrencyShared(calc.saldoAposUltimoAbatimento)} (${calc.diasJurosAposCongelamento} ${calc.diasJurosAposCongelamento === 1 ? "dia" : "dias"} após o prazo).\n`;
+        } else {
+          mensagem += `\nO prazo de congelamento de 7 dias (de ${formatISOToBR(calc.freezeStartDateISO)} até ${formatISOToBR(calc.freezeEndDateISO)}) encerrou. O valor já pago foi abatido e o saldo restante permanece sem novos juros após os 7 dias.\n`;
+        }
       }
       mensagem += `\nRestando ainda o saldo de: ${formatCurrencyShared(valorAtualizado)}.\n`;
     } else {
       if (calc.isPrazo7DiasVencido && calc.freezeStartDateISO && calc.freezeEndDateISO) {
-        mensagem += `O prazo de congelamento de 7 dias (de ${formatISOToBR(calc.freezeStartDateISO)} até ${formatISOToBR(calc.freezeEndDateISO)}) encerrou e os juros diários foram retomados (${calc.diasJurosAposCongelamento} ${calc.diasJurosAposCongelamento === 1 ? "dia" : "dias"} após o prazo).\n`;
+        if (calc.cobrarJurosApos7Dias) {
+          mensagem += `O prazo de congelamento de 7 dias (de ${formatISOToBR(calc.freezeStartDateISO)} até ${formatISOToBR(calc.freezeEndDateISO)}) encerrou e os juros diários foram retomados (${calc.diasJurosAposCongelamento} ${calc.diasJurosAposCongelamento === 1 ? "dia" : "dias"} após o prazo).\n`;
+        } else {
+          mensagem += `O prazo de congelamento de 7 dias (de ${formatISOToBR(calc.freezeStartDateISO)} até ${formatISOToBR(calc.freezeEndDateISO)}) encerrou (sem cobrança de novos juros após os 7 dias).\n`;
+        }
       }
       mensagem += `O valor total da sua dívida (vencida há ${diasAtraso} dias) é de ${formatCurrencyShared(valorAtualizado)}.\n`;
     }
@@ -586,11 +594,19 @@ export const generateVencidaMessageShared = (
       mensagem += `- ${dataStr}: ${formatCurrencyShared(a.valor)} (há ${dias} dia${dias !== 1 ? "s" : ""})\n`;
     });
     if (calc.isPrazo7DiasVencido && calc.freezeStartDateISO && calc.freezeEndDateISO) {
-      mensagem += `\n⚠️ O prazo de 7 dias corridos de congelamento (${formatISOToBR(calc.freezeStartDateISO)} até ${formatISOToBR(calc.freezeEndDateISO)}) encerrou. O valor já pago foi abatido (saldo restante de ${formatCurrencyShared(calc.saldoAposUltimoAbatimento)}) e os juros diários foram retomados (${calc.diasJurosAposCongelamento} ${calc.diasJurosAposCongelamento === 1 ? "dia" : "dias"} após o prazo).\n`;
+      if (calc.cobrarJurosApos7Dias) {
+        mensagem += `\n⚠️ O prazo de 7 dias corridos de congelamento (${formatISOToBR(calc.freezeStartDateISO)} até ${formatISOToBR(calc.freezeEndDateISO)}) encerrou. O valor já pago foi abatido (saldo restante de ${formatCurrencyShared(calc.saldoAposUltimoAbatimento)}) e os juros diários foram retomados (${calc.diasJurosAposCongelamento} ${calc.diasJurosAposCongelamento === 1 ? "dia" : "dias"} após o prazo).\n`;
+      } else {
+        mensagem += `\n⚠️ O prazo de 7 dias corridos de congelamento (${formatISOToBR(calc.freezeStartDateISO)} até ${formatISOToBR(calc.freezeEndDateISO)}) encerrou. O valor já pago foi abatido (saldo restante de ${formatCurrencyShared(calc.saldoAposUltimoAbatimento)}), sem cobrança de juros adicionais após os 7 dias.\n`;
+      }
     }
     mensagem += `\n`;
   } else if (calc.isPrazo7DiasVencido && calc.freezeStartDateISO && calc.freezeEndDateISO) {
-    mensagem += `⚠️ O prazo de 7 dias corridos de congelamento (${formatISOToBR(calc.freezeStartDateISO)} até ${formatISOToBR(calc.freezeEndDateISO)}) encerrou e os juros diários foram retomados (${calc.diasJurosAposCongelamento} ${calc.diasJurosAposCongelamento === 1 ? "dia" : "dias"} após o prazo).\n\n`;
+    if (calc.cobrarJurosApos7Dias) {
+      mensagem += `⚠️ O prazo de 7 dias corridos de congelamento (${formatISOToBR(calc.freezeStartDateISO)} até ${formatISOToBR(calc.freezeEndDateISO)}) encerrou e os juros diários foram retomados (${calc.diasJurosAposCongelamento} ${calc.diasJurosAposCongelamento === 1 ? "dia" : "dias"} após o prazo).\n\n`;
+    } else {
+      mensagem += `⚠️ O prazo de 7 dias corridos de congelamento (${formatISOToBR(calc.freezeStartDateISO)} até ${formatISOToBR(calc.freezeEndDateISO)}) encerrou, sem cobrança de juros adicionais após os 7 dias.\n\n`;
+    }
   }
 
   if (calc.isCongeladoEfetivo) {
@@ -608,6 +624,8 @@ export const generateVencidaMessageShared = (
     } else {
       mensagem += `O valor acordado com juros congelados para pagamento é de ${formatCurrencyShared(valorAtualizado)}.\n`;
     }
+  } else if (calc.isPrazo7DiasVencido && !calc.cobrarJurosApos7Dias) {
+    mensagem += `O valor restante atualizado (sem cobrança de juros após os 7 dias) é de ${formatCurrencyShared(valorAtualizado)}.\n`;
   } else {
     mensagem += `O valor restante, atualizado com juros de atraso (${diasAtraso} ${diasAtraso === 1 ? "dia" : "dias"} de juros calculados) é de ${formatCurrencyShared(valorAtualizado)}.\n`;
   }

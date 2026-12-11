@@ -2813,15 +2813,19 @@ export default function App() {
       .map((item) => {
         const title =
           item.phase === "vencido_pos_7d"
-            ? `⏱️ Prazo 7d Encerrou (Juros Retomados): ${item.clientName}`
+            ? item.cobrarJurosApos7Dias
+              ? `⏱️ Prazo 7d Encerrou (Juros Retomados): ${item.clientName}`
+              : `⏱️ Prazo 7d Encerrou (Sem Juros Pós-7d): ${item.clientName}`
             : item.phase === "encerra_hoje"
               ? `⏳ Último Dia do Congelamento (7d): ${item.clientName}`
               : `❄️ Falta 1 Dia do Congelamento (7d): ${item.clientName}`;
         const message =
           item.phase === "vencido_pos_7d"
-            ? `${item.referencia} encerrou os 7 dias em ${formatISOToBR(item.freezeEndISO)}. Abatido: ${formatCurrency(item.abatimentosTotal)} · Saldo base: ${formatCurrency(item.saldoRestante)} · Juros diários (${item.taxaDia}%/dia): +${formatCurrency(item.jurosAposCongelamento)} · Atual: ${formatCurrency(item.valorAtualizado)}.`
+            ? item.cobrarJurosApos7Dias
+              ? `${item.referencia} encerrou os 7 dias em ${formatISOToBR(item.freezeEndISO)}. Abatido: ${formatCurrency(item.abatimentosTotal)} · Saldo base: ${formatCurrency(item.saldoRestante)} · Juros diários (${item.taxaDia}%/dia): +${formatCurrency(item.jurosAposCongelamento)} · Atual: ${formatCurrency(item.valorAtualizado)}.`
+              : `${item.referencia} encerrou os 7 dias em ${formatISOToBR(item.freezeEndISO)}. Abatido: ${formatCurrency(item.abatimentosTotal)} · Saldo mantido sem novos juros pós-7d: ${formatCurrency(item.valorAtualizado)}.`
             : item.phase === "encerra_hoje"
-              ? `${item.referencia} completa 7 dias hoje (${formatISOToBR(item.freezeEndISO)}). Saldo restante: ${formatCurrency(item.saldoRestante)}. Se não quitar hoje, os juros diários (${item.taxaDia}%/dia) retornam automaticamente.`
+              ? `${item.referencia} completa 7 dias hoje (${formatISOToBR(item.freezeEndISO)}). Saldo restante: ${formatCurrency(item.saldoRestante)}. ${item.cobrarJurosApos7Dias ? `Se não quitar hoje, os juros diários (${item.taxaDia}%/dia) retornam automaticamente.` : "Sem cobrança de juros após os 7 dias."}`
               : `${item.referencia} encerra o prazo de 7 dias amanhã (${formatISOToBR(item.freezeEndISO)}). Saldo restante: ${formatCurrency(item.saldoRestante)}.`;
         return {
           id: `freeze-7d-${item.id}-${item.phase}-${todayISO}`,
@@ -2863,7 +2867,9 @@ export default function App() {
           id: `freeze-7d-toast-${first.id}-${first.phase}-${todayISO}`,
           description:
             first.phase === "vencido_pos_7d"
-              ? `${first.referencia}: saldo abatido para ${formatCurrency(first.saldoRestante)} com juros diários retomados (${formatCurrency(first.valorAtualizado)}).`
+              ? first.cobrarJurosApos7Dias
+                ? `${first.referencia}: saldo abatido para ${formatCurrency(first.saldoRestante)} com juros diários retomados (${formatCurrency(first.valorAtualizado)}).`
+                : `${first.referencia}: saldo abatido para ${formatCurrency(first.saldoRestante)} (sem cobrança de juros após os 7 dias).`
               : `${first.referencia}: saldo restante de ${formatCurrency(first.saldoRestante)} até ${formatISOToBR(first.freezeEndISO)}.`,
           duration: 12000,
           action: {
@@ -8694,7 +8700,9 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                                       <div className={`bg-white rounded-lg p-3 border ${isCongeladaAtiva ? "border-blue-100" : "border-red-100"}`}>
                                         {calc.isPrazo7DiasVencido && calc.freezeEndDateISO && (
                                           <div className="text-xs text-amber-700 bg-amber-50 border border-amber-200 rounded px-2 py-1 mb-2">
-                                            Prazo de 7 dias encerrou em {formatISOToBR(calc.freezeEndDateISO)}. Juros retomados sobre o saldo restante ({formatCurrency(calc.saldoAposUltimoAbatimento)}).
+                                            {calc.cobrarJurosApos7Dias
+                                              ? `Prazo de 7 dias encerrou em ${formatISOToBR(calc.freezeEndDateISO)}. Juros retomados sobre o saldo restante (${formatCurrency(calc.saldoAposUltimoAbatimento)}).`
+                                              : `Prazo de 7 dias encerrou em ${formatISOToBR(calc.freezeEndDateISO)}. Saldo restante mantido sem novos juros após os 7 dias (${formatCurrency(calc.saldoAposUltimoAbatimento)}).`}
                                           </div>
                                         )}
                                         <div className={`flex justify-between text-sm mb-1 ${isCongeladaAtiva ? "text-blue-800" : "text-red-800"}`}>
@@ -9140,6 +9148,67 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
         }
       },
     });
+  };
+
+  const handleUpdateParcelaFreezePolicy = async (
+    simIndex: number,
+    parcelaIndex: number,
+    cobrarJurosApos7Dias: boolean,
+  ) => {
+    if (!selectedClient) return;
+    try {
+      const res = await fetch(`/api/clients/${selectedClient.id}`, {
+        headers: {
+          Authorization: `Bearer ${adminToken}`,
+        },
+      });
+      if (!res.ok) throw new Error("Failed to fetch latest client data");
+      const latestClient = await res.json();
+
+      const updatedSimulacoes = [
+        ...(latestClient.simulacoes ||
+          (latestClient.simulacao ? [latestClient.simulacao] : [])),
+      ];
+      const novasParcelas = [...(updatedSimulacoes[simIndex]?.parcelas || [])];
+      if (!novasParcelas[parcelaIndex]) return;
+
+      novasParcelas[parcelaIndex] = {
+        ...novasParcelas[parcelaIndex],
+        cobrarJurosApos7Dias,
+      };
+      updatedSimulacoes[simIndex] = {
+        ...updatedSimulacoes[simIndex],
+        parcelas: novasParcelas,
+      };
+
+      const updatedClient = {
+        ...latestClient,
+        simulacoes: updatedSimulacoes,
+      };
+
+      const success = await updateClientWithUndo(
+        updatedClient,
+        cobrarJurosApos7Dias
+          ? "Cobrar juros após 7 dias"
+          : "Não cobrar juros após 7 dias",
+      );
+      if (success) {
+        setClients((prev) =>
+          prev.map((c) => (c.id === latestClient.id ? updatedClient : c)),
+        );
+        setSelectedClient(updatedClient);
+        toast.success(
+          cobrarJurosApos7Dias
+            ? "Juros diários após os 7 dias ativados para esta parcela."
+            : "Sem cobrança de juros diários após os 7 dias para esta parcela.",
+        );
+      } else {
+        throw new Error("Failed to update");
+      }
+    } catch (error) {
+      console.error("Error updating cobrarJurosApos7Dias:", error);
+      toast.error("Erro ao atualizar regra de juros após os 7 dias");
+    }
   };
 
   const handleRemoveAbatimento = async (
@@ -9787,6 +9856,7 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                         calcDetails: calc,
                         isCongelado7DiasAtivo: calc.isCongelado7DiasAtivo,
                         isPrazo7DiasVencido: calc.isPrazo7DiasVencido,
+                        cobrarJurosApos7Dias: calc.cobrarJurosApos7Dias,
                         freezeStartDateISO: calc.freezeStartDateISO,
                         freezeEndDateISO: calc.freezeEndDateISO,
                         uniqueKey: `${c.id}-${sIdx}-${pIdx}`,
@@ -11031,6 +11101,9 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
             dataCongelamento: existingParcela
               ? existingParcela.dataCongelamento
               : undefined,
+            cobrarJurosApos7Dias: existingParcela
+              ? existingParcela.cobrarJurosApos7Dias
+              : undefined,
           });
         }
 
@@ -11823,8 +11896,12 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                       const phaseBadge =
                         item.phase === "vencido_pos_7d"
                           ? {
-                              label: `Prazo 7d encerrou (+${item.diasAposPrazo}d juros)`,
-                              cls: "bg-red-100 text-red-800 border-red-200",
+                              label: item.cobrarJurosApos7Dias
+                                ? `Prazo 7d encerrou (+${item.diasAposPrazo}d juros)`
+                                : "Prazo 7d encerrou (Sem juros pós-7d)",
+                              cls: item.cobrarJurosApos7Dias
+                                ? "bg-red-100 text-red-800 border-red-200"
+                                : "bg-amber-100 text-amber-900 border-amber-300",
                             }
                           : item.phase === "encerra_hoje"
                             ? {
@@ -16022,7 +16099,9 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                                                       </div>
                                                       {calc.isPrazo7DiasVencido && (
                                                         <div className="mt-0.5">
-                                                          Abatido: {formatCurrency(calc.abatimentosTotal)} · Saldo base: {formatCurrency(calc.saldoAposUltimoAbatimento)} · Juros retomados: +{calc.diasJurosAposCongelamento}d (+{formatCurrency(calc.jurosAposCongelamento)})
+                                                          {calc.cobrarJurosApos7Dias
+                                                            ? `Abatido: ${formatCurrency(calc.abatimentosTotal)} · Saldo base: ${formatCurrency(calc.saldoAposUltimoAbatimento)} · Juros retomados: +${calc.diasJurosAposCongelamento}d (+${formatCurrency(calc.jurosAposCongelamento)})`
+                                                            : `Abatido: ${formatCurrency(calc.abatimentosTotal)} · Saldo mantido sem juros após os 7 dias: ${formatCurrency(calc.saldoAposUltimoAbatimento)}`}
                                                         </div>
                                                       )}
                                                       {calc.diasJurosAntesAbatimentos > 0 && (
@@ -16032,6 +16111,61 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                                                       )}
                                                     </div>
                                                   )}
+                                                </div>
+                                              )}
+
+                                            {!p.paga &&
+                                              (p.jurosCongelados ||
+                                                Boolean(calc.freezeStartDateISO)) && (
+                                                <div className="mt-2 text-xs bg-slate-50 p-2 rounded border border-slate-200">
+                                                  <div className="font-semibold text-slate-700 mb-1.5">
+                                                    Após os 7 dias do congelamento:
+                                                  </div>
+                                                  <div className="grid grid-cols-2 gap-1.5">
+                                                    <button
+                                                      type="button"
+                                                      onClick={() => {
+                                                        if (!calc.cobrarJurosApos7Dias) {
+                                                          handleUpdateParcelaFreezePolicy(
+                                                            simIndex,
+                                                            i,
+                                                            true,
+                                                          );
+                                                        }
+                                                      }}
+                                                      className={`px-2 py-1.5 rounded border font-semibold transition-colors ${
+                                                        calc.cobrarJurosApos7Dias
+                                                          ? "bg-amber-600 text-white border-amber-600 shadow-xs"
+                                                          : "bg-white text-slate-600 border-slate-300 hover:bg-slate-100"
+                                                      }`}
+                                                    >
+                                                      Cobrar juros diários
+                                                    </button>
+                                                    <button
+                                                      type="button"
+                                                      onClick={() => {
+                                                        if (calc.cobrarJurosApos7Dias) {
+                                                          handleUpdateParcelaFreezePolicy(
+                                                            simIndex,
+                                                            i,
+                                                            false,
+                                                          );
+                                                        }
+                                                      }}
+                                                      className={`px-2 py-1.5 rounded border font-semibold transition-colors ${
+                                                        !calc.cobrarJurosApos7Dias
+                                                          ? "bg-emerald-600 text-white border-emerald-600 shadow-xs"
+                                                          : "bg-white text-slate-600 border-slate-300 hover:bg-slate-100"
+                                                      }`}
+                                                    >
+                                                      Não cobrar juros
+                                                    </button>
+                                                  </div>
+                                                  <p className="mt-1.5 text-[11px] text-slate-600 leading-tight">
+                                                    {calc.cobrarJurosApos7Dias
+                                                      ? "Se não quitar até o 7º dia, os juros diários passam a incidir sobre o saldo restante."
+                                                      : "Mesmo após o 7º dia sem quitação, nenhum juro diário adicional será cobrado."}
+                                                  </p>
                                                 </div>
                                               )}
                                           </div>
@@ -16550,7 +16684,9 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
 
                                                 {calc.isPrazo7DiasVencido && calc.freezeEndDateISO && calc.steps.length === 0 && (
                                                   <div className="text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded px-2 py-1.5 my-1.5 font-medium">
-                                                    ⏱️ Prazo de 7 dias encerrou em {formatISOToBR(calc.freezeEndDateISO)}. Retomado: +{calc.diasJurosAposCongelamento} {calc.diasJurosAposCongelamento === 1 ? "dia" : "dias"} × {calc.taxaDia}% sobre o saldo restante ({formatCurrency(calc.saldoAposUltimoAbatimento)}) = +{formatCurrency(calc.jurosAposCongelamento)}.
+                                                    {calc.cobrarJurosApos7Dias
+                                                      ? `⏱️ Prazo de 7 dias encerrou em ${formatISOToBR(calc.freezeEndDateISO)}. Retomado: +${calc.diasJurosAposCongelamento} ${calc.diasJurosAposCongelamento === 1 ? "dia" : "dias"} × ${calc.taxaDia}% sobre o saldo restante (${formatCurrency(calc.saldoAposUltimoAbatimento)}) = +${formatCurrency(calc.jurosAposCongelamento)}.`
+                                                      : `⏱️ Prazo de 7 dias encerrou em ${formatISOToBR(calc.freezeEndDateISO)}. Sem cobrança de juros após os 7 dias (configurado pelo admin). Saldo mantido em ${formatCurrency(calc.saldoAposUltimoAbatimento)}.`}
                                                   </div>
                                                 )}
 
@@ -16596,7 +16732,9 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                                                     ))}
                                                     {calc.isPrazo7DiasVencido && calc.freezeEndDateISO && (
                                                       <div className="text-amber-800 bg-amber-50 border border-amber-200 rounded px-2 py-1 mt-1 font-medium">
-                                                        ⏱️ Prazo de 7 dias encerrou em {formatISOToBR(calc.freezeEndDateISO)}. Retomado: +{calc.diasJurosAposCongelamento} {calc.diasJurosAposCongelamento === 1 ? "dia" : "dias"} × {calc.taxaDia}% sobre o saldo restante ({formatCurrency(calc.saldoAposUltimoAbatimento)}) = +{formatCurrency(calc.jurosAposCongelamento)}.
+                                                        {calc.cobrarJurosApos7Dias
+                                                          ? `⏱️ Prazo de 7 dias encerrou em ${formatISOToBR(calc.freezeEndDateISO)}. Retomado: +${calc.diasJurosAposCongelamento} ${calc.diasJurosAposCongelamento === 1 ? "dia" : "dias"} × ${calc.taxaDia}% sobre o saldo restante (${formatCurrency(calc.saldoAposUltimoAbatimento)}) = +${formatCurrency(calc.jurosAposCongelamento)}.`
+                                                          : `⏱️ Prazo de 7 dias encerrou em ${formatISOToBR(calc.freezeEndDateISO)}. Sem cobrança de juros após os 7 dias (configurado pelo admin). Saldo mantido em ${formatCurrency(calc.saldoAposUltimoAbatimento)}.`}
                                                       </div>
                                                     )}
                                                   </div>
@@ -19720,7 +19858,7 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                                   </span>
                                   {item.isPrazo7DiasVencido && item.freezeEndDateISO && (
                                     <div className="text-[11px] text-amber-700">
-                                      Pós-7d (encerrou {formatISOToBR(item.freezeEndDateISO)})
+                                      Pós-7d ({item.cobrarJurosApos7Dias ? "Juros ativos" : "Sem juros"} · encerrou {formatISOToBR(item.freezeEndDateISO)})
                                     </div>
                                   )}
                                 </div>

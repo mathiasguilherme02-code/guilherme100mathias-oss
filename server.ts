@@ -3917,10 +3917,14 @@ const runPaymentReminderPushCheck = async (options: {
           const res = await sendAdminWebPushNotification(
             {
               title: isExpired
-                ? `⏱️ Prazo 7d Encerrou — Juros Retomados: ${item.clientName}`
+                ? item.cobrarJurosApos7Dias
+                  ? `⏱️ Prazo 7d Encerrou — Juros Retomados: ${item.clientName}`
+                  : `⏱️ Prazo 7d Encerrou (Sem Juros Pós-7d): ${item.clientName}`
                 : `⏳ Último Dia do Congelamento (7d): ${item.clientName}`,
               body: isExpired
-                ? `${item.referencia} (${formatISOToBR(item.freezeEndISO)}): saldo base ${fmtBRL(item.saldoRestante)} com juros diários (${item.taxaDia}%/dia) → ${fmtBRL(item.valorAtualizado)}.`
+                ? item.cobrarJurosApos7Dias
+                  ? `${item.referencia} (${formatISOToBR(item.freezeEndISO)}): saldo base ${fmtBRL(item.saldoRestante)} com juros diários (${item.taxaDia}%/dia) → ${fmtBRL(item.valorAtualizado)}.`
+                  : `${item.referencia} (${formatISOToBR(item.freezeEndISO)}): saldo mantido sem juros após 7 dias → ${fmtBRL(item.valorAtualizado)}.`
                 : `${item.referencia} encerra 7 dias hoje (${formatISOToBR(item.freezeEndISO)}). Saldo restante: ${fmtBRL(item.saldoRestante)}.`,
               tag: `gm-freeze7d-${targetDateISO}-${item.id}-${item.phase}`,
               type: "payment_reminder",
