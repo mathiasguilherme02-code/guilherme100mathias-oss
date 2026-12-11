@@ -221,25 +221,33 @@ const initFirebaseAdmin = async (): Promise<void> => {
     }
 
     if (!admin.apps.length) {
-      const adcApp = admin.initializeApp({
-        credential: admin.credential.applicationDefault(),
-        projectId: firebaseProjectId,
-        storageBucket: firebaseStorageBucket,
-      });
-      try {
-        const candidateDb = adcApp.firestore();
-        await Promise.race([
-          candidateDb.collection("produtos").limit(1).get(),
-          new Promise((_, reject) =>
-            setTimeout(() => reject(new Error("Firestore ADC probe timeout")), 3000),
-          ),
-        ]);
-        db = candidateDb;
-        await probeStorageBucket(adcApp);
-        console.log("Firebase Admin initialized via Application Default Credentials");
-        return;
-      } catch {
-        await adcApp.delete().catch(() => {});
+      const hasAdcHint = Boolean(
+        process.env.GOOGLE_APPLICATION_CREDENTIALS ||
+          process.env.K_SERVICE ||
+          process.env.CLOUD_RUN_JOB ||
+          process.env.GCE_METADATA_HOST,
+      );
+      if (hasAdcHint) {
+        const adcApp = admin.initializeApp({
+          credential: admin.credential.applicationDefault(),
+          projectId: firebaseProjectId,
+          storageBucket: firebaseStorageBucket,
+        });
+        try {
+          const candidateDb = adcApp.firestore();
+          await Promise.race([
+            candidateDb.collection("produtos").limit(1).get(),
+            new Promise((_, reject) =>
+              setTimeout(() => reject(new Error("Firestore ADC probe timeout")), 1500),
+            ),
+          ]);
+          db = candidateDb;
+          await probeStorageBucket(adcApp);
+          console.log("Firebase Admin initialized via Application Default Credentials");
+          return;
+        } catch {
+          await adcApp.delete().catch(() => {});
+        }
       }
     }
 
@@ -662,16 +670,17 @@ app.get("/api/produtos", async (req, res) => {
   res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
   try {
     const forceFresh = req.query.fresh === '1' || req.query.fresh === 'true';
-    if (!db) {
-      const restProdutos = await fetchPublicFirestoreProdutosRest();
-      if (restProdutos) {
-        return res.json(restProdutos);
-      }
-      return res.json(mockProdutos);
-    }
     const now = Date.now();
     if (!forceFresh && cachedProdutosList && now - lastProdutosFetchTime < PRODUTOS_CACHE_TTL_MS) {
       return res.json(cachedProdutosList);
+    }
+    if (!db) {
+      const restProdutos = await fetchPublicFirestoreProdutosRest();
+      const resultProdutos = restProdutos || mockProdutos;
+      cachedProdutosList = resultProdutos;
+      lastKnownProdutosList = resultProdutos;
+      lastProdutosFetchTime = now;
+      return res.json(resultProdutos);
     }
     const querySnapshot = await db.collection("produtos").get();
     let produtos = querySnapshot.docs.map((doc: any) => ({ ...doc.data(), id: doc.id }));
@@ -1292,16 +1301,18 @@ function invalidateSettingsCache() {
 }
 
 const loadServerSettings = async (forceRefresh = false) => {
-  if (!db) {
-    const restPublic = await fetchPublicFirestoreSettingsRest();
-    if (restPublic) {
-      return normalizeLoadedSettings({ ...(mockSettings || {}), ...restPublic });
-    }
-    return normalizeLoadedSettings(mockSettings);
-  }
   const now = Date.now();
   if (!forceRefresh && cachedServerSettings && now - lastSettingsFetchTime < SETTINGS_CACHE_TTL_MS) {
     return cachedServerSettings;
+  }
+  if (!db) {
+    const restPublic = await fetchPublicFirestoreSettingsRest();
+    const normalized = restPublic
+      ? normalizeLoadedSettings({ ...(mockSettings || {}), ...restPublic })
+      : normalizeLoadedSettings(mockSettings);
+    cachedServerSettings = normalized;
+    lastSettingsFetchTime = now;
+    return normalized;
   }
   try {
     const docRef = doc(db, "admin_settings", "1");
@@ -4860,6 +4871,17 @@ if (!useProductionStaticServer && !process.env.VERCEL) {
         return next();
       });
     }
+    app.use((req, res, next) => {
+      const p = (req.path || "").toLowerCase();
+      if (
+        p.startsWith("/.env") ||
+        p === "/serviceaccountkey.json" ||
+        p === "/data.json"
+      ) {
+        return res.status(403).end();
+      }
+      return next();
+    });
     app.use(vite.middlewares);
     app.listen(PORT, "0.0.0.0", () => {
       console.log(`Server running on http://localhost:${PORT}`);

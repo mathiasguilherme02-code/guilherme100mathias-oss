@@ -25,14 +25,16 @@ if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
     window.location.reload();
   });
 
-  navigator.serviceWorker
-    .getRegistrations()
-    .then((registrations) => {
-      registrations.forEach((registration) => {
-        registration.update().catch(() => {});
-      });
-    })
-    .catch(() => {});
+  setTimeout(() => {
+    navigator.serviceWorker
+      .getRegistrations()
+      .then((registrations) => {
+        registrations.forEach((registration) => {
+          registration.update().catch(() => {});
+        });
+      })
+      .catch(() => {});
+  }, 3000);
 }
 
 // Handle Vite chunk preload errors (e.g. after app update with stale cached HTML on mobile)

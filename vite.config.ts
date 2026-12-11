@@ -96,6 +96,8 @@ export default defineConfig(({mode}) => {
             if (!id.includes('node_modules')) return;
             if (id.includes('recharts') || id.includes('d3-')) return 'vendor-charts';
             if (id.includes('xlsx')) return 'vendor-xlsx';
+            if (id.includes('@firebase/firestore') || id.includes('firebase/firestore') || id.includes('@firebase/storage') || id.includes('firebase/storage')) return 'vendor-firebase-db';
+            if (id.includes('@firebase/') || id.includes('/firebase/')) return 'vendor-firebase-auth';
             if (id.includes('lucide-react')) return 'vendor-icons';
             if (id.includes('react-dom') || id.includes('/react/')) return 'vendor-react';
           },
@@ -114,6 +116,9 @@ export default defineConfig(({mode}) => {
       // HMR is disabled in AI Studio via DISABLE_HMR env var.
       // Do not modifyâfile watching is disabled to prevent flickering during agent edits.
       hmr: process.env.DISABLE_HMR !== 'true',
+      fs: {
+        deny: ['**/.env*', '**/serviceAccountKey.json', '**/data.json'],
+      },
     },
   };
 });

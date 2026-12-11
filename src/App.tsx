@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef, useMemo } from "react";
+import React, { useState, useEffect, useRef, useMemo, lazy, Suspense } from "react";
 import { toast } from "sonner";
 import { onAuthStateChanged, signInWithPopup, signOut } from "firebase/auth";
 import { auth as cloudSqlAuth, googleAuthProvider as cloudSqlGoogleProvider } from "./lib/firebase";
@@ -116,14 +116,7 @@ import {
   Freeze7DaysAdminAlert,
 } from "./utils/installmentMath";
 import { PWAInstallButton } from "./components/PWAInstallButton";
-import { PushNotificationPanel } from "./components/PushNotificationPanel";
-import {
-  WhatsAppTemplatesControlPanel,
-  WaDynamicTagItem,
-} from "./components/WhatsAppTemplatesControlPanel";
-import { CentralizedReminderTemplatesSection } from "./components/CentralizedReminderTemplatesSection";
-import { DelinquencyEvolutionChart } from "./components/DelinquencyEvolutionChart";
-import { exportClientsToExcel } from "./utils/clientsExcelExport";
+import type { WaDynamicTagItem } from "./components/WhatsAppTemplatesControlPanel";
 import {
   CepLookupStatus,
   CepTargetKey,
@@ -131,15 +124,57 @@ import {
   formatCepMask,
 } from "./utils/cepMask";
 import { CepLookupStatusBadge } from "./components/CepLookupStatusBadge";
-import { PixQrModal, PixQrModalTarget } from "./components/PixQrModal";
-import {
-  LoanSimpleReportModal,
-  LoanSimpleReportTarget,
-} from "./components/LoanSimpleReportModal";
-import { FeriadosManagementPanel } from "./components/FeriadosManagementPanel";
-import { ReminderLeadTimePanel } from "./components/ReminderLeadTimePanel";
-import { BusinessHoursPanel } from "./components/BusinessHoursPanel";
-import { PaymentPromiseReminderPanel } from "./components/PaymentPromiseReminderPanel";
+import type { PixQrModalTarget } from "./components/PixQrModal";
+import type { LoanSimpleReportTarget } from "./components/LoanSimpleReportModal";
+
+const PushNotificationPanel = lazy(() =>
+  import("./components/PushNotificationPanel").then((m) => ({
+    default: m.PushNotificationPanel,
+  })),
+);
+const WhatsAppTemplatesControlPanel = lazy(() =>
+  import("./components/WhatsAppTemplatesControlPanel").then((m) => ({
+    default: m.WhatsAppTemplatesControlPanel,
+  })),
+);
+const CentralizedReminderTemplatesSection = lazy(() =>
+  import("./components/CentralizedReminderTemplatesSection").then((m) => ({
+    default: m.CentralizedReminderTemplatesSection,
+  })),
+);
+const DelinquencyEvolutionChart = lazy(() =>
+  import("./components/DelinquencyEvolutionChart").then((m) => ({
+    default: m.DelinquencyEvolutionChart,
+  })),
+);
+const PixQrModal = lazy(() =>
+  import("./components/PixQrModal").then((m) => ({ default: m.PixQrModal })),
+);
+const LoanSimpleReportModal = lazy(() =>
+  import("./components/LoanSimpleReportModal").then((m) => ({
+    default: m.LoanSimpleReportModal,
+  })),
+);
+const FeriadosManagementPanel = lazy(() =>
+  import("./components/FeriadosManagementPanel").then((m) => ({
+    default: m.FeriadosManagementPanel,
+  })),
+);
+const ReminderLeadTimePanel = lazy(() =>
+  import("./components/ReminderLeadTimePanel").then((m) => ({
+    default: m.ReminderLeadTimePanel,
+  })),
+);
+const BusinessHoursPanel = lazy(() =>
+  import("./components/BusinessHoursPanel").then((m) => ({
+    default: m.BusinessHoursPanel,
+  })),
+);
+const PaymentPromiseReminderPanel = lazy(() =>
+  import("./components/PaymentPromiseReminderPanel").then((m) => ({
+    default: m.PaymentPromiseReminderPanel,
+  })),
+);
 import {
   DEFAULT_PROMISE_REMINDER_TEMPLATE,
   normalizePaymentPromiseReminders,
@@ -746,7 +781,9 @@ export default function App() {
   const [editingProduto, setEditingProduto] = useState<Produto | null>(null);
   const [isSavingProduto, setIsSavingProduto] = useState(false);
 
+  const produtosLoadedRef = useRef(false);
   const fetchProdutos = async (forceFresh = false) => {
+    produtosLoadedRef.current = true;
     try {
       const res = await fetch(
         forceFresh ? `/api/produtos?fresh=1&_t=${Date.now()}` : "/api/produtos",
@@ -762,7 +799,23 @@ export default function App() {
   };
 
   useEffect(() => {
-    fetchProdutos();
+    const needsProdutosNow =
+      view === "produtos_lista" ||
+      view === "produto_detalhes" ||
+      view === "carrinho" ||
+      (view === "admin" && adminTab === "produtos");
+    if (needsProdutosNow && !produtosLoadedRef.current) {
+      void fetchProdutos();
+    }
+  }, [view, adminTab]);
+
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      if (!produtosLoadedRef.current) {
+        void fetchProdutos();
+      }
+    }, 1200);
+    return () => clearTimeout(timer);
   }, []);
 
   const [cronogramaDate, setCronogramaDate] = useState(getLocalISODate());
@@ -2125,6 +2178,7 @@ export default function App() {
   };
 
   useEffect(() => {
+    if (!adminToken) return;
     runBrowserPushDiagnostics(false);
     let permStatus: PermissionStatus | null = null;
     const handlePermChange = () => {
@@ -2150,7 +2204,7 @@ export default function App() {
         permStatus?.removeEventListener("change", handlePermChange);
       } catch {}
     };
-  }, []);
+  }, [adminToken]);
 
   const fetchPushStatus = async (tokenOverride?: string) => {
     const tokenToUse = tokenOverride || adminToken;
@@ -3350,10 +3404,19 @@ export default function App() {
     }
   };
 
+  const skipNextAdminClientsFetchRef = useRef(false);
+
   useEffect(() => {
     // Fetch initial data
     const fetchData = async () => {
       try {
+        if (adminToken && skipNextAdminClientsFetchRef.current) {
+          skipNextAdminClientsFetchRef.current = false;
+          fetchChats();
+          fetchWaSchedule(adminToken);
+          fetchPushStatus(adminToken);
+          return;
+        }
         const settingsRes = await fetch(
           `/api/settings?_t=${Date.now()}`,
           {
@@ -9529,6 +9592,7 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
 
   if (view === "admin_login" || (view === "admin" && !adminToken)) {
     const completeAdminEntry = async (token: string) => {
+      skipNextAdminClientsFetchRef.current = true;
       setAdminToken(token);
       setNeedsAdminSetup(false);
       const [clientsRes, settingsRes] = await Promise.all([
@@ -12228,7 +12292,8 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                   <button
                     type="button"
                     onClick={async () => {
-                      const ok = await copyTextSafe(getLatestFirestoreRulesText());
+                      const rulesText = await getLatestFirestoreRulesText();
+                      const ok = await copyTextSafe(rulesText);
                       if (ok) {
                         toast.success("Regras do Firebase copiadas! Cole em Firestore > Regras e clique em Publicar.");
                       } else {
@@ -12618,120 +12683,124 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                 );
                 const normalizedPush = normalizePushConfig(pushConfig);
                 return (
-                  <ReminderLeadTimePanel
-                    diasAntecipado={adminSettings.diasLembreteAntecipado ?? "3"}
-                    preVencimentoModo={autoCfg.preVencimentoModo}
-                    whatsappPreVencimentoEnabled={autoCfg.enviarPreVencimento}
-                    pushPreVencimentoEnabled={
-                      normalizedPush.alertPreferences.pre_vencimento.enabled
-                    }
-                    clients={clients}
-                    taxaAtrasoDia={adminSettings.taxaAtrasoDia}
-                    isSaving={isSavingLeadTime}
-                    hasUnsavedChanges={hasUnsavedWaChanges}
-                    onChangeDias={(dias) =>
-                      setAdminSettings((prev) => ({
-                        ...prev,
-                        diasLembreteAntecipado: dias,
-                      }))
-                    }
-                    onBlurDias={() =>
-                      setAdminSettings((prev) => ({
-                        ...prev,
-                        diasLembreteAntecipado: String(
-                          Math.min(
-                            60,
-                            Math.max(
-                              1,
-                              parseInt(
-                                String(prev.diasLembreteAntecipado || "3"),
-                                10,
-                              ) || 3,
+                  <Suspense fallback={<div className="py-4 text-center text-xs text-slate-400">Carregando painel...</div>}>
+                    <ReminderLeadTimePanel
+                      diasAntecipado={adminSettings.diasLembreteAntecipado ?? "3"}
+                      preVencimentoModo={autoCfg.preVencimentoModo}
+                      whatsappPreVencimentoEnabled={autoCfg.enviarPreVencimento}
+                      pushPreVencimentoEnabled={
+                        normalizedPush.alertPreferences.pre_vencimento.enabled
+                      }
+                      clients={clients}
+                      taxaAtrasoDia={adminSettings.taxaAtrasoDia}
+                      isSaving={isSavingLeadTime}
+                      hasUnsavedChanges={hasUnsavedWaChanges}
+                      onChangeDias={(dias) =>
+                        setAdminSettings((prev) => ({
+                          ...prev,
+                          diasLembreteAntecipado: dias,
+                        }))
+                      }
+                      onBlurDias={() =>
+                        setAdminSettings((prev) => ({
+                          ...prev,
+                          diasLembreteAntecipado: String(
+                            Math.min(
+                              60,
+                              Math.max(
+                                1,
+                                parseInt(
+                                  String(prev.diasLembreteAntecipado || "3"),
+                                  10,
+                                ) || 3,
+                              ),
                             ),
                           ),
-                        ),
-                      }))
-                    }
-                    onChangeModo={(modo) =>
-                      setAdminSettings((prev) => ({
-                        ...prev,
-                        autoScheduleConfig: {
-                          ...normalizeAutoScheduleConfig(
-                            prev.autoScheduleConfig,
+                        }))
+                      }
+                      onChangeModo={(modo) =>
+                        setAdminSettings((prev) => ({
+                          ...prev,
+                          autoScheduleConfig: {
+                            ...normalizeAutoScheduleConfig(
+                              prev.autoScheduleConfig,
+                            ),
+                            preVencimentoModo: modo,
+                          },
+                        }))
+                      }
+                      onToggleWhatsAppPreVencimento={(enabled) =>
+                        setAdminSettings((prev) => ({
+                          ...prev,
+                          autoScheduleConfig: {
+                            ...normalizeAutoScheduleConfig(
+                              prev.autoScheduleConfig,
+                            ),
+                            enviarPreVencimento: enabled,
+                          },
+                        }))
+                      }
+                      onTogglePushPreVencimento={(enabled) =>
+                        setPushConfig((prev) =>
+                          updatePushAlertPreference(
+                            normalizePushConfig(prev),
+                            "pre_vencimento",
+                            { enabled },
                           ),
-                          preVencimentoModo: modo,
-                        },
-                      }))
-                    }
-                    onToggleWhatsAppPreVencimento={(enabled) =>
-                      setAdminSettings((prev) => ({
-                        ...prev,
-                        autoScheduleConfig: {
-                          ...normalizeAutoScheduleConfig(
-                            prev.autoScheduleConfig,
-                          ),
-                          enviarPreVencimento: enabled,
-                        },
-                      }))
-                    }
-                    onTogglePushPreVencimento={(enabled) =>
-                      setPushConfig((prev) =>
-                        updatePushAlertPreference(
-                          normalizePushConfig(prev),
-                          "pre_vencimento",
-                          { enabled },
-                        ),
-                      )
-                    }
-                    onSave={handleSaveLeadTimeSettings}
-                  />
+                        )
+                      }
+                      onSave={handleSaveLeadTimeSettings}
+                    />
+                  </Suspense>
                 );
               })()}
 
-              <PaymentPromiseReminderPanel
-                clients={clients}
-                templateText={
-                  adminSettings.msgLembretePromessaPagamento ||
-                  DEFAULT_PROMISE_REMINDER_TEMPLATE
-                }
-                reminders={adminSettings.paymentPromiseReminders || []}
-                taxaJuros={adminSettings.taxaJuros}
-                hasUnsavedTemplateChanges={hasUnsavedPromiseTemplateChanges}
-                isSaving={isSavingPromiseReminder}
-                onChangeTemplate={(text) =>
-                  setAdminSettings((prev) => ({
-                    ...prev,
-                    msgLembretePromessaPagamento: text,
-                  }))
-                }
-                onSaveTemplate={handleSavePromiseTemplate}
-                onSaveRemindersList={handleSavePromiseRemindersList}
-                onSendWhatsApp={(phone, message, clientName) => {
-                  const bhCheck = shouldBlockByBusinessHours(
-                    adminSettingsRef.current.businessHoursConfig,
-                    "reminder",
-                    getBrazilTimeHHMM(),
-                    getBrazilDayOfWeek(),
-                  );
-                  if (bhCheck.blocked) {
-                    toast.warning(
-                      bhCheck.reason ||
-                        "Envio bloqueado pelo Horário Comercial configurado.",
+              <Suspense fallback={<div className="py-4 text-center text-xs text-slate-400">Carregando painel...</div>}>
+                <PaymentPromiseReminderPanel
+                  clients={clients}
+                  templateText={
+                    adminSettings.msgLembretePromessaPagamento ||
+                    DEFAULT_PROMISE_REMINDER_TEMPLATE
+                  }
+                  reminders={adminSettings.paymentPromiseReminders || []}
+                  taxaJuros={adminSettings.taxaJuros}
+                  hasUnsavedTemplateChanges={hasUnsavedPromiseTemplateChanges}
+                  isSaving={isSavingPromiseReminder}
+                  onChangeTemplate={(text) =>
+                    setAdminSettings((prev) => ({
+                      ...prev,
+                      msgLembretePromessaPagamento: text,
+                    }))
+                  }
+                  onSaveTemplate={handleSavePromiseTemplate}
+                  onSaveRemindersList={handleSavePromiseRemindersList}
+                  onSendWhatsApp={(phone, message, clientName) => {
+                    const bhCheck = shouldBlockByBusinessHours(
+                      adminSettingsRef.current.businessHoursConfig,
+                      "reminder",
+                      getBrazilTimeHHMM(),
+                      getBrazilDayOfWeek(),
+                    );
+                    if (bhCheck.blocked) {
+                      toast.warning(
+                        bhCheck.reason ||
+                          "Envio bloqueado pelo Horário Comercial configurado.",
+                      );
+                      return false;
+                    }
+                    const digits = String(phone || "").replace(/\D/g, "");
+                    if (digits.length >= 10) {
+                      return launchWhatsAppBusiness(phone, message);
+                    }
+                    openManualWhatsAppSend(
+                      clientName || "Cliente",
+                      message,
+                      phone || "",
                     );
                     return false;
-                  }
-                  const digits = String(phone || "").replace(/\D/g, "");
-                  if (digits.length >= 10) {
-                    return launchWhatsAppBusiness(phone, message);
-                  }
-                  openManualWhatsAppSend(
-                    clientName || "Cliente",
-                    message,
-                    phone || "",
-                  );
-                  return false;
-                }}
-              />
+                  }}
+                />
+              </Suspense>
 
               {(() => {
                 const customTemplates =
@@ -13137,7 +13206,7 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                 };
 
                 return (
-                  <>
+                  <Suspense fallback={<div className="py-4 text-center text-xs text-slate-400">Carregando modelos de mensagem...</div>}>
                     <CentralizedReminderTemplatesSection
                       values={{
                         msgLembreteAVencer:
@@ -13392,7 +13461,7 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                     }
                     formatWhatsAppHref={formatWhatsAppHref}
                   />
-                  </>
+                  </Suspense>
                 );
               })()}
 
@@ -13822,22 +13891,24 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
 
               {/* Gerenciamento de Feriados Nacionais e Personalizados (5º Dia Útil) */}
               <div className="mt-6 pt-6 border-t border-slate-200">
-                <FeriadosManagementPanel
-                  feriadosConfig={normalizeFeriadosConfig(
-                    adminSettings.feriadosConfig,
-                  )}
-                  previewYear={holidaysPreviewYear}
-                  onChangePreviewYear={setHolidaysPreviewYear}
-                  onUpdateConfig={(nextCfg) => {
-                    setActiveFeriadosConfig(nextCfg);
-                    setAdminSettings((prev) => ({
-                      ...prev,
-                      feriadosConfig: nextCfg,
-                    }));
-                  }}
-                  onSave={handleSaveFeriadosSettings}
-                  isSaving={isSavingFeriados}
-                />
+                <Suspense fallback={<div className="py-4 text-center text-xs text-slate-400">Carregando feriados...</div>}>
+                  <FeriadosManagementPanel
+                    feriadosConfig={normalizeFeriadosConfig(
+                      adminSettings.feriadosConfig,
+                    )}
+                    previewYear={holidaysPreviewYear}
+                    onChangePreviewYear={setHolidaysPreviewYear}
+                    onUpdateConfig={(nextCfg) => {
+                      setActiveFeriadosConfig(nextCfg);
+                      setAdminSettings((prev) => ({
+                        ...prev,
+                        feriadosConfig: nextCfg,
+                      }));
+                    }}
+                    onSave={handleSaveFeriadosSettings}
+                    isSaving={isSavingFeriados}
+                  />
+                </Suspense>
               </div>
 
               {/* Seção: Som e Alerta Visual Nativo para Novos Cadastros */}
@@ -14035,26 +14106,28 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                 );
               })()}
 
-              <BusinessHoursPanel
-                config={normalizeBusinessHoursConfig(
-                  adminSettings.businessHoursConfig,
-                )}
-                isSaving={isSavingBusinessHoursConfig}
-                hasUnsavedChanges={
-                  JSON.stringify(
-                    normalizeBusinessHoursConfig(
-                      adminSettings.businessHoursConfig,
-                    ),
-                  ) !== savedBusinessHoursSnapshot
-                }
-                onChange={(nextCfg) =>
-                  setAdminSettings((prev) => ({
-                    ...prev,
-                    businessHoursConfig: normalizeBusinessHoursConfig(nextCfg),
-                  }))
-                }
-                onSave={handleSaveBusinessHoursConfig}
-              />
+              <Suspense fallback={<div className="py-4 text-center text-xs text-slate-400">Carregando horário comercial...</div>}>
+                <BusinessHoursPanel
+                  config={normalizeBusinessHoursConfig(
+                    adminSettings.businessHoursConfig,
+                  )}
+                  isSaving={isSavingBusinessHoursConfig}
+                  hasUnsavedChanges={
+                    JSON.stringify(
+                      normalizeBusinessHoursConfig(
+                        adminSettings.businessHoursConfig,
+                      ),
+                    ) !== savedBusinessHoursSnapshot
+                  }
+                  onChange={(nextCfg) =>
+                    setAdminSettings((prev) => ({
+                      ...prev,
+                      businessHoursConfig: normalizeBusinessHoursConfig(nextCfg),
+                    }))
+                  }
+                  onSave={handleSaveBusinessHoursConfig}
+                />
+              </Suspense>
 
               {/* Seção: Janela de Silêncio (Push e Alertas Sonoros) */}
               {(() => {
@@ -14289,39 +14362,41 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                 );
               })()}
 
-              <PushNotificationPanel
-                pushSupported={pushSupported}
-                permissionState={pushPermissionState}
-                browserDiagnostics={browserPushDiagnostics}
-                isVerifyingPermission={isVerifyingPushPermission}
-                isSubscribedThisDevice={Boolean(currentPushEndpoint)}
-                isBusy={isPushBusy}
-                isSavingConfig={isSavingPushConfig}
-                isSendingTest={isSendingTestPush}
-                isSendingNewClientTest={isSendingNewClientTestPush}
-                isSendingReminders={isSendingPushReminders}
-                lastNewClientTestResult={lastNewClientPushTestResult}
-                pushConfig={pushConfig}
-                quietHoursConfig={adminSettings.quietHoursConfig}
-                businessHoursConfig={adminSettings.businessHoursConfig}
-                devices={pushDevices}
-                currentEndpoint={currentPushEndpoint}
-                onUpdateConfig={(patch) =>
-                  setPushConfig((prev) =>
-                    normalizePushConfig({ ...prev, ...patch }),
-                  )
-                }
-                onToggleNewClientsPush={handleToggleNewClientsPush}
-                onSaveConfig={handleSavePushConfig}
-                onVerifyPermission={() => runBrowserPushDiagnostics(true)}
-                onSubscribeDevice={handleSubscribePushDevice}
-                onUnsubscribeDevice={handleUnsubscribePushDevice}
-                onSendTestPush={handleSendTestPush}
-                onSendTestNewClientPush={handleSendNewClientTestPush}
-                onSendRemindersNow={handleSendPushRemindersNow}
-                onRemoveDevice={handleRemovePushDevice}
-                onRefreshStatus={() => fetchPushStatus()}
-              />
+              <Suspense fallback={<div className="py-4 text-center text-xs text-slate-400">Carregando painel Push...</div>}>
+                <PushNotificationPanel
+                  pushSupported={pushSupported}
+                  permissionState={pushPermissionState}
+                  browserDiagnostics={browserPushDiagnostics}
+                  isVerifyingPermission={isVerifyingPushPermission}
+                  isSubscribedThisDevice={Boolean(currentPushEndpoint)}
+                  isBusy={isPushBusy}
+                  isSavingConfig={isSavingPushConfig}
+                  isSendingTest={isSendingTestPush}
+                  isSendingNewClientTest={isSendingNewClientTestPush}
+                  isSendingReminders={isSendingPushReminders}
+                  lastNewClientTestResult={lastNewClientPushTestResult}
+                  pushConfig={pushConfig}
+                  quietHoursConfig={adminSettings.quietHoursConfig}
+                  businessHoursConfig={adminSettings.businessHoursConfig}
+                  devices={pushDevices}
+                  currentEndpoint={currentPushEndpoint}
+                  onUpdateConfig={(patch) =>
+                    setPushConfig((prev) =>
+                      normalizePushConfig({ ...prev, ...patch }),
+                    )
+                  }
+                  onToggleNewClientsPush={handleToggleNewClientsPush}
+                  onSaveConfig={handleSavePushConfig}
+                  onVerifyPermission={() => runBrowserPushDiagnostics(true)}
+                  onSubscribeDevice={handleSubscribePushDevice}
+                  onUnsubscribeDevice={handleUnsubscribePushDevice}
+                  onSendTestPush={handleSendTestPush}
+                  onSendTestNewClientPush={handleSendNewClientTestPush}
+                  onSendRemindersNow={handleSendPushRemindersNow}
+                  onRemoveDevice={handleRemovePushDevice}
+                  onRefreshStatus={() => fetchPushStatus()}
+                />
+              </Suspense>
 
               <div className="mt-4 pt-4 border-t border-slate-200 bg-amber-50/70 p-4 rounded-xl border border-amber-200 shadow-sm">
                 <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-2 mb-3">
@@ -17994,10 +18069,12 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
               </div>
               {showClientesDelinquencyChart && (
                 <div className="p-6 bg-slate-50/70 border-b border-slate-200">
-                  <DelinquencyEvolutionChart
-                    clients={clients}
-                    taxaAtrasoDia={adminSettings.taxaAtrasoDia}
-                  />
+                  <Suspense fallback={<div className="py-6 text-center text-xs text-slate-400">Carregando gráfico...</div>}>
+                    <DelinquencyEvolutionChart
+                      clients={clients}
+                      taxaAtrasoDia={adminSettings.taxaAtrasoDia}
+                    />
+                  </Suspense>
                 </div>
               )}
               {(() => {
@@ -18176,8 +18253,9 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                         type="button"
                         data-testid="export-clients-xlsx-btn"
                         disabled={registeredClientsCount === 0}
-                        onClick={() => {
+                        onClick={async () => {
                           try {
+                            const { exportClientsToExcel } = await import("./utils/clientsExcelExport");
                             const exportedCount = exportClientsToExcel(clients, {
                               taxaAtrasoDia: adminSettings.taxaAtrasoDia,
                               getClientStatusLabel: (c) =>
@@ -20566,11 +20644,15 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                   </div>
                 </div>
               )}
-              <PixQrModal
-                target={pixQrModalTarget}
-                onClose={() => setPixQrModalTarget(null)}
-                onCopyText={copyTextSafe}
-              />
+              {pixQrModalTarget && (
+                <Suspense fallback={null}>
+                  <PixQrModal
+                    target={pixQrModalTarget}
+                    onClose={() => setPixQrModalTarget(null)}
+                    onCopyText={copyTextSafe}
+                  />
+                </Suspense>
+              )}
             </div>
           )}
 
@@ -20891,10 +20973,12 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                 </div>
               </div>
 
-              <DelinquencyEvolutionChart
-                clients={clients}
-                taxaAtrasoDia={adminSettings.taxaAtrasoDia}
-              />
+              <Suspense fallback={<div className="py-6 text-center text-xs text-slate-400">Carregando gráfico...</div>}>
+                <DelinquencyEvolutionChart
+                  clients={clients}
+                  taxaAtrasoDia={adminSettings.taxaAtrasoDia}
+                />
+              </Suspense>
 
               <div className="bg-white rounded-2xl shadow-xl p-6">
                 <h3 className="text-lg font-bold text-slate-800 mb-4">
@@ -21764,19 +21848,23 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
             </div>
           </div>
         )}
-        <LoanSimpleReportModal
-          target={simpleReportTarget}
-          taxaAtrasoDia={adminSettings.taxaAtrasoDia}
-          getPrazoLabel={getPrazoLabel}
-          formatCurrency={formatCurrency}
-          formatWhatsAppHref={formatWhatsAppHref}
-          onCopyText={copyTextSafe}
-          onSendManualWhatsApp={(clientName, msg) => {
-            setSimpleReportTarget(null);
-            openManualWhatsAppSend(clientName, msg);
-          }}
-          onClose={() => setSimpleReportTarget(null)}
-        />
+        {simpleReportTarget && (
+          <Suspense fallback={null}>
+            <LoanSimpleReportModal
+              target={simpleReportTarget}
+              taxaAtrasoDia={adminSettings.taxaAtrasoDia}
+              getPrazoLabel={getPrazoLabel}
+              formatCurrency={formatCurrency}
+              formatWhatsAppHref={formatWhatsAppHref}
+              onCopyText={copyTextSafe}
+              onSendManualWhatsApp={(clientName, msg) => {
+                setSimpleReportTarget(null);
+                openManualWhatsAppSend(clientName, msg);
+              }}
+              onClose={() => setSimpleReportTarget(null)}
+            />
+          </Suspense>
+        )}
       </div>
     );
   }

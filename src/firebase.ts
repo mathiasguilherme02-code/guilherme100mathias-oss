@@ -8,12 +8,6 @@ import {
   signOut,
   type User,
 } from 'firebase/auth';
-import {
-  getFirestore,
-  doc,
-  getDocFromServer,
-} from 'firebase/firestore';
-import { getStorage } from 'firebase/storage';
 
 export const ADMIN_GOOGLE_EMAIL = 'gmprestadoradeservicos.10@gmail.com';
 
@@ -30,8 +24,6 @@ export const firebaseApp = getApps().some((app) => app.name === '[DEFAULT]')
   ? getApp()
   : initializeApp(firebaseConfig);
 export const firebaseAuth = getAuth(firebaseApp);
-export const firestoreDb = getFirestore(firebaseApp);
-export const firebaseStorage = getStorage(firebaseApp);
 
 export const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({
@@ -97,13 +89,17 @@ export function isAuthorizedAdminUser(user: User | null | undefined): boolean {
   return user.email.trim().toLowerCase() === ADMIN_GOOGLE_EMAIL.toLowerCase();
 }
 
-void getRedirectResult(firebaseAuth)
-  .then(async (result) => {
-    if (result?.user && !isAuthorizedAdminUser(result.user)) {
-      await signOut(firebaseAuth).catch(() => {});
-    }
-  })
-  .catch(() => {});
+try {
+  if (typeof window !== 'undefined' && window.sessionStorage?.getItem('gm_pending_google_admin') === '1') {
+    void getRedirectResult(firebaseAuth)
+      .then(async (result) => {
+        if (result?.user && !isAuthorizedAdminUser(result.user)) {
+          await signOut(firebaseAuth).catch(() => {});
+        }
+      })
+      .catch(() => {});
+  }
+} catch {}
 
 export async function signInAdminWithGoogle(): Promise<User> {
   try {
@@ -128,14 +124,3 @@ export async function signOutAdminFromFirebase(): Promise<void> {
   await signOut(firebaseAuth);
 }
 
-async function testConnection() {
-  try {
-    await getDocFromServer(doc(firestoreDb, 'test', 'connection'));
-  } catch (error) {
-    if (error instanceof Error && error.message.includes('the client is offline')) {
-      console.error('Please check your Firebase configuration.');
-    }
-  }
-}
-
-void testConnection();
