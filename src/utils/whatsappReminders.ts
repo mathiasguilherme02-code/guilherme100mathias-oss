@@ -221,8 +221,6 @@ export const isParcelaCongeladaShared = (
   options?: { sim?: any; taxaGlobal?: string | number; hoje?: Date | string },
 ): boolean => {
   if (!p || p.paga || p.status === "pago") return false;
-  if (p?.jurosCongelados || p?.isCongelamento) return true;
-  if (!Array.isArray(p?.abatimentos) || p.abatimentos.length === 0) return false;
   return calculateParcelaDetails(p, options).isCongeladoEfetivo;
 };
 
@@ -369,7 +367,7 @@ export const computeRenovacaoTags = (
     taxaJuros: taxaStr,
     valorComJuros: totalComJurosFmt,
     jurosRenovacao: jurosFmt,
-    calculoRenovacao: `${principalFmt} emprestado a ${taxaStr} vai para ${totalComJurosFmt} — para renovar, tem que pagar os juros de ${jurosFmt}`,
+    calculoRenovacao: `${principalFmt}, juros de ${jurosFmt}, para renovação`,
   };
 };
 
@@ -557,10 +555,13 @@ export const generateVencidaMessageShared = (
         mensagem += `• Dia: ${dataStr} | Valor: ${formatCurrencyShared(a.valor)}\n`;
       });
       if (calc.isPrazo7DiasVencido && calc.freezeStartDateISO && calc.freezeEndDateISO) {
-        mensagem += `\nO prazo de congelamento de 7 dias (de ${formatISOToBR(calc.freezeStartDateISO)} até ${formatISOToBR(calc.freezeEndDateISO)}) encerrou. Os juros diários foram retomados sobre o saldo restante (${calc.diasJurosAposCongelamento} ${calc.diasJurosAposCongelamento === 1 ? "dia" : "dias"} após o prazo).\n`;
+        mensagem += `\nO prazo de congelamento de 7 dias (de ${formatISOToBR(calc.freezeStartDateISO)} até ${formatISOToBR(calc.freezeEndDateISO)}) encerrou. O valor já pago foi abatido e os juros diários foram retomados sobre o saldo restante de ${formatCurrencyShared(calc.saldoAposUltimoAbatimento)} (${calc.diasJurosAposCongelamento} ${calc.diasJurosAposCongelamento === 1 ? "dia" : "dias"} após o prazo).\n`;
       }
       mensagem += `\nRestando ainda o saldo de: ${formatCurrencyShared(valorAtualizado)}.\n`;
     } else {
+      if (calc.isPrazo7DiasVencido && calc.freezeStartDateISO && calc.freezeEndDateISO) {
+        mensagem += `O prazo de congelamento de 7 dias (de ${formatISOToBR(calc.freezeStartDateISO)} até ${formatISOToBR(calc.freezeEndDateISO)}) encerrou e os juros diários foram retomados (${calc.diasJurosAposCongelamento} ${calc.diasJurosAposCongelamento === 1 ? "dia" : "dias"} após o prazo).\n`;
+      }
       mensagem += `O valor total da sua dívida (vencida há ${diasAtraso} dias) é de ${formatCurrencyShared(valorAtualizado)}.\n`;
     }
 
@@ -571,7 +572,8 @@ export const generateVencidaMessageShared = (
   const valor40Porcento = formatCurrencyShared(valorAtualizado * 0.4);
   let mensagem = `Olá, ${nome}. A GM-Empréstimo informa que sua Parcela ${p.numero} está VENCIDA desde ${dataStrVencimento}.\nNossa política de trabalho, permite congelar seus juros diários por até 7 dias, para isso precisa efetuar o pagamento de 40% do valor da parcela, que hoje é ${valor40Porcento}. Porém, se vencer esse prazo de 7 dias, seus juros serão atualizados e será abatido o que foi enviado.\n\n`;
 
-  if (p.abatimentos && p.abatimentos.length > 0) {
+  const hasAbatimentos = Boolean(p.abatimentos && p.abatimentos.length > 0);
+  if (hasAbatimentos) {
     mensagem += `Você realizou os seguintes pagamentos/abatimentos nesta parcela:\n`;
     const hoje = parseLocalDateShared(hojeDate);
     p.abatimentos.forEach((a: any) => {
@@ -587,19 +589,21 @@ export const generateVencidaMessageShared = (
       mensagem += `\n⚠️ O prazo de 7 dias corridos de congelamento (${formatISOToBR(calc.freezeStartDateISO)} até ${formatISOToBR(calc.freezeEndDateISO)}) encerrou. O valor já pago foi abatido (saldo restante de ${formatCurrencyShared(calc.saldoAposUltimoAbatimento)}) e os juros diários foram retomados (${calc.diasJurosAposCongelamento} ${calc.diasJurosAposCongelamento === 1 ? "dia" : "dias"} após o prazo).\n`;
     }
     mensagem += `\n`;
+  } else if (calc.isPrazo7DiasVencido && calc.freezeStartDateISO && calc.freezeEndDateISO) {
+    mensagem += `⚠️ O prazo de 7 dias corridos de congelamento (${formatISOToBR(calc.freezeStartDateISO)} até ${formatISOToBR(calc.freezeEndDateISO)}) encerrou e os juros diários foram retomados (${calc.diasJurosAposCongelamento} ${calc.diasJurosAposCongelamento === 1 ? "dia" : "dias"} após o prazo).\n\n`;
   }
 
-  if (p.jurosCongelados) {
-    if (p.dataCongelamento) {
-      const dataStrCongelada = String(p.dataCongelamento)
-        .split("T")[0]
-        .split("-")
-        .reverse()
-        .join("/");
+  if (calc.isCongeladoEfetivo) {
+    const prazoAteStr = calc.freezeEndDateISO
+      ? formatISOToBR(calc.freezeEndDateISO)
+      : p.dataCongelamento
+        ? formatDateShared(p.dataCongelamento)
+        : "";
+    if (prazoAteStr) {
       if (diasAtraso > 0) {
-        mensagem += `Conforme acordo com juros congelados até ${dataStrCongelada} (${diasAtraso} ${diasAtraso === 1 ? "dia" : "dias"} de juros calculados), o valor total para pagamento é de ${formatCurrencyShared(valorAtualizado)}.\n`;
+        mensagem += `Conforme acordo com juros congelados até ${prazoAteStr} (${diasAtraso} ${diasAtraso === 1 ? "dia" : "dias"} de juros calculados), o valor total para pagamento é de ${formatCurrencyShared(valorAtualizado)}.\n`;
       } else {
-        mensagem += `Conforme acordo com juros congelados até ${dataStrCongelada}, o valor total para pagamento é de ${formatCurrencyShared(valorAtualizado)}.\n`;
+        mensagem += `Conforme acordo com juros congelados até ${prazoAteStr}, o valor total para pagamento é de ${formatCurrencyShared(valorAtualizado)}.\n`;
       }
     } else {
       mensagem += `O valor acordado com juros congelados para pagamento é de ${formatCurrencyShared(valorAtualizado)}.\n`;

@@ -864,7 +864,7 @@ export const WhatsAppTemplatesControlPanel: React.FC<
                     {renewalTags.length > 0 && (
                       <div className="bg-amber-50/80 border border-amber-200 rounded-lg p-2.5 space-y-1.5">
                         <div className="text-[11px] font-bold text-amber-900">
-                          Tags de Renovação e Juros (ex: R$ 1.000,00 a 40% → R$ 1.400,00 · juros R$ 400,00):
+                          Tags de Renovação e Juros (ex: R$ 1.000,00 · juros de R$ 400,00 para renovação):
                         </div>
                         <div className="flex flex-wrap items-center gap-1.5">
                           {renewalTags.map((item) => (

@@ -112,6 +112,8 @@ import {
 import {
   calculateParcelaDetails,
   formatISOToBR,
+  evaluateFreeze7DaysAdminAlerts,
+  Freeze7DaysAdminAlert,
 } from "./utils/installmentMath";
 import { PWAInstallButton } from "./components/PWAInstallButton";
 import { PushNotificationPanel } from "./components/PushNotificationPanel";
@@ -186,7 +188,8 @@ export interface AdminNotification {
     | "new_loan"
     | "info"
     | "data_update"
-    | "data_update_summary";
+    | "data_update_summary"
+    | "freeze_7d";
   title: string;
   message: string;
   clientId?: string;
@@ -250,7 +253,7 @@ const WA_DYNAMIC_TAGS: WaDynamicTagItem[] = [
   { tag: "{valor_menos_60}", desc: "Resultado do valor total da parcela menos 60% (ex: R$ 140,00)", primary: true },
   { tag: "{calculo_menos_60}", desc: "Cálculo completo: total da parcela - 60% = resultado", primary: true },
   { tag: "{valor_60}", desc: "Valor dos 60% subtraídos do total da parcela (ex: R$ 210,00)" },
-  { tag: "{calculo_renovacao}", desc: "Cálculo completo de renovação: Ex. R$ 1.000,00 emprestado a 40% vai para R$ 1.400,00 — para renovar, pagar juros de R$ 400,00", primary: true, category: "renovacao" },
+  { tag: "{calculo_renovacao}", desc: "Resumo de renovação sem porcentagem: Ex. R$ 1.000,00, juros de R$ 400,00, para renovação", primary: true, category: "renovacao" },
   { tag: "{juros_renovacao}", desc: "Valor dos juros para renovar o empréstimo (ex: R$ 400,00)", primary: true, category: "renovacao" },
   { tag: "{valor_com_juros}", desc: "Valor emprestado + juros aplicados (ex: R$ 1.400,00)", primary: true, category: "renovacao" },
   { tag: "{valor_emprestado}", desc: "Valor principal emprestado (ex: R$ 1.000,00)", primary: true, category: "renovacao" },
@@ -428,8 +431,6 @@ const isParcelaCongelada = (
   hoje: Date = new Date(),
 ) => {
   if (!p || p.paga || p.status === "pago") return false;
-  if (p?.jurosCongelados || p?.isCongelamento) return true;
-  if (!Array.isArray(p?.abatimentos) || p.abatimentos.length === 0) return false;
   return calculateParcelaDetails(p, { sim, taxaGlobal, hoje }).isCongeladoEfetivo;
 };
 
@@ -2760,6 +2761,147 @@ export default function App() {
     pushConfig.notifyClientDataUpdateReminders,
     pushConfig.clientDataUpdateMonths,
   ]);
+
+  const freeze7DaysAlerts = useMemo<Freeze7DaysAdminAlert[]>(
+    () => evaluateFreeze7DaysAdminAlerts(clients, adminSettings),
+    [clients, adminSettings],
+  );
+
+  useEffect(() => {
+    if (!adminToken) return;
+    if (freeze7DaysAlerts.length === 0) return;
+
+    const importantAlerts = freeze7DaysAlerts.filter(
+      (a) =>
+        a.phase === "vencido_pos_7d" ||
+        a.phase === "encerra_hoje" ||
+        a.phase === "vence_amanha",
+    );
+    if (importantAlerts.length === 0) return;
+
+    const todayISO = getBrazilTodayISO();
+    let notifiedMap: Record<string, string> = {};
+    try {
+      const raw = localStorage.getItem("gm_freeze_7d_notified_map");
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === "object") {
+          notifiedMap = parsed;
+        }
+      }
+    } catch {}
+
+    const newlyTriggered = importantAlerts.filter(
+      (item) => notifiedMap[item.id] !== `${item.phase}::${todayISO}`,
+    );
+    if (newlyTriggered.length === 0) return;
+
+    const updatedMap = { ...notifiedMap };
+    newlyTriggered.forEach((item) => {
+      updatedMap[item.id] = `${item.phase}::${todayISO}`;
+    });
+    try {
+      localStorage.setItem(
+        "gm_freeze_7d_notified_map",
+        JSON.stringify(updatedMap),
+      );
+    } catch {}
+
+    const nowIso = new Date().toISOString();
+    const newNotifications: AdminNotification[] = newlyTriggered
+      .slice(0, 8)
+      .map((item) => {
+        const title =
+          item.phase === "vencido_pos_7d"
+            ? `⏱️ Prazo 7d Encerrou (Juros Retomados): ${item.clientName}`
+            : item.phase === "encerra_hoje"
+              ? `⏳ Último Dia do Congelamento (7d): ${item.clientName}`
+              : `❄️ Falta 1 Dia do Congelamento (7d): ${item.clientName}`;
+        const message =
+          item.phase === "vencido_pos_7d"
+            ? `${item.referencia} encerrou os 7 dias em ${formatISOToBR(item.freezeEndISO)}. Abatido: ${formatCurrency(item.abatimentosTotal)} · Saldo base: ${formatCurrency(item.saldoRestante)} · Juros diários (${item.taxaDia}%/dia): +${formatCurrency(item.jurosAposCongelamento)} · Atual: ${formatCurrency(item.valorAtualizado)}.`
+            : item.phase === "encerra_hoje"
+              ? `${item.referencia} completa 7 dias hoje (${formatISOToBR(item.freezeEndISO)}). Saldo restante: ${formatCurrency(item.saldoRestante)}. Se não quitar hoje, os juros diários (${item.taxaDia}%/dia) retornam automaticamente.`
+              : `${item.referencia} encerra o prazo de 7 dias amanhã (${formatISOToBR(item.freezeEndISO)}). Saldo restante: ${formatCurrency(item.saldoRestante)}.`;
+        return {
+          id: `freeze-7d-${item.id}-${item.phase}-${todayISO}`,
+          type: "freeze_7d",
+          title,
+          message,
+          clientId: item.clientId,
+          clientName: item.clientName,
+          cpf: item.clientCpf,
+          valorSolicitado: item.valorAtualizado,
+          timestamp: nowIso,
+          read: false,
+        };
+      });
+
+    setAdminNotifications((prev) => {
+      const existingIds = new Set(prev.map((n) => n.id));
+      const uniqueNew = newNotifications.filter((n) => !existingIds.has(n.id));
+      if (uniqueNew.length === 0) return prev;
+      const merged = [...uniqueNew, ...prev].slice(0, 50);
+      try {
+        localStorage.setItem("gm_admin_notifications", JSON.stringify(merged));
+      } catch {}
+      return merged;
+    });
+
+    const first = newlyTriggered[0];
+    if (newlyTriggered.length === 1) {
+      const showWarn =
+        first.phase === "vencido_pos_7d" || first.phase === "encerra_hoje";
+      const toastFn = showWarn ? toast.warning : toast.info;
+      toastFn(
+        first.phase === "vencido_pos_7d"
+          ? `⏱️ Prazo de 7 dias encerrou: ${first.clientName}`
+          : first.phase === "encerra_hoje"
+            ? `⏳ Último dia do congelamento (7d): ${first.clientName}`
+            : `❄️ Falta 1 dia do congelamento (7d): ${first.clientName}`,
+        {
+          id: `freeze-7d-toast-${first.id}-${first.phase}-${todayISO}`,
+          description:
+            first.phase === "vencido_pos_7d"
+              ? `${first.referencia}: saldo abatido para ${formatCurrency(first.saldoRestante)} com juros diários retomados (${formatCurrency(first.valorAtualizado)}).`
+              : `${first.referencia}: saldo restante de ${formatCurrency(first.saldoRestante)} até ${formatISOToBR(first.freezeEndISO)}.`,
+          duration: 12000,
+          action: {
+            label: "Ver Ficha",
+            onClick: () => {
+              const target = clients.find((c) => c.id === first.clientId);
+              setView("admin");
+              if (target) {
+                setAdminTab("clientes");
+                handleSelectClient(target);
+              } else {
+                setAdminTab("lembretes");
+                setSelectedClient(null);
+              }
+            },
+          },
+        },
+      );
+    } else {
+      toast.warning(
+        `⏱️ ${newlyTriggered.length} lembretes de congelamento (7 dias)`,
+        {
+          id: `freeze-7d-toast-batch-${todayISO}-${newlyTriggered.length}`,
+          description:
+            "Há parcelas encerrando os 7 dias ou com juros diários retomados sobre o saldo restante.",
+          duration: 12000,
+          action: {
+            label: "Ver Lembretes",
+            onClick: () => {
+              setView("admin");
+              setAdminTab("lembretes");
+              setSelectedClient(null);
+            },
+          },
+        },
+      );
+    }
+  }, [adminToken, freeze7DaysAlerts, clients]);
 
   const handleConfirmClientDataUpdate = async (clientId: string) => {
     if (!adminToken || !clientId) return;
@@ -8447,31 +8589,15 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                                         )}
                                         {calc.isCongelado7DiasAtivo && calc.freezeEndDateISO ? (
                                           <span className="ml-2 text-xs bg-blue-100 text-blue-800 px-2 py-0.5 rounded-full font-medium align-middle">
-                                            ❄️ Congelamento 40% (até {formatISOToBR(calc.freezeEndDateISO)})
+                                            ❄️ {calc.isManualFrozen ? "Juros Congelados (7d" : "Congelamento 40% ("} até {formatISOToBR(calc.freezeEndDateISO)} · {calc.diasRestantesCongelamento === 0 ? "encerra hoje" : `${calc.diasRestantesCongelamento}d`})
                                           </span>
-                                        ) : p.jurosCongelados ? (
+                                        ) : calc.isPrazo7DiasVencido && calc.freezeEndDateISO ? (
+                                          <span className="ml-2 text-xs bg-amber-100 text-amber-800 px-2 py-0.5 rounded-full font-medium align-middle">
+                                            ⏱️ Prazo 7d encerrou ({formatISOToBR(calc.freezeEndDateISO)})
+                                          </span>
+                                        ) : p.jurosCongelados && calc.isCongeladoEfetivo ? (
                                             <span className="ml-2 text-xs bg-blue-100 text-blue-800 px-2 py-0.5 rounded-full font-medium align-middle">
                                               ❄️ Congeladas{p.dataCongelamento ? ` em ${formatDate(p.dataCongelamento)}` : ""}
-                                              {(() => {
-                                                if (!p.dataCongelamento) return "";
-                                                const v = parseLocalDate(
-                                                  p.dataVencimento,
-                                                );
-                                                const c = parseLocalDate(
-                                                  p.dataCongelamento,
-                                                );
-                                                const diff = Math.max(
-                                                  0,
-                                                  Math.round(
-                                                    (c.getTime() -
-                                                      v.getTime()) /
-                                                      (1000 * 60 * 60 * 24),
-                                                  ),
-                                                );
-                                                return diff > 0
-                                                  ? ` (${diff} dias atraso)`
-                                                  : "";
-                                              })()}
                                             </span>
                                           ) : null}
                                       </span>
@@ -9755,6 +9881,7 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
           const filtered = periodAndClientFiltered.filter((r: any) => {
             if (lembretesStatusFilter === "all") return true;
             if (lembretesStatusFilter === "pendente") return !r.isPago;
+            if (lembretesStatusFilter === "pos_7d") return !r.isPago && r.isPrazo7DiasVencido;
             return r.statusKey === lembretesStatusFilter;
           });
 
@@ -11439,7 +11566,9 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                                       ? n.type === "data_update" ||
                                         n.type === "data_update_summary"
                                         ? "bg-indigo-500"
-                                        : "bg-yellow-500"
+                                        : n.type === "freeze_7d"
+                                          ? "bg-amber-500"
+                                          : "bg-yellow-500"
                                       : "bg-slate-300"
                                   }`}
                                 ></span>
@@ -11629,6 +11758,141 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
               );
             }
             return null;
+          })()}
+
+          {freeze7DaysAlerts.length > 0 && (() => {
+            const urgentCount = freeze7DaysAlerts.filter(
+              (a) => a.phase === "vencido_pos_7d" || a.phase === "encerra_hoje",
+            ).length;
+            return (
+              <div
+                className={`mb-6 border-l-4 p-4 rounded-r-lg shadow-sm flex items-start gap-3 print:hidden ${
+                  urgentCount > 0
+                    ? "bg-amber-50 border-amber-500"
+                    : "bg-blue-50 border-blue-500"
+                }`}
+              >
+                <Clock
+                  className={`mt-0.5 flex-shrink-0 ${
+                    urgentCount > 0 ? "text-amber-600" : "text-blue-600"
+                  }`}
+                  size={20}
+                />
+                <div className="w-full">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <h3
+                      className={`font-bold flex items-center gap-2 ${
+                        urgentCount > 0 ? "text-amber-950" : "text-blue-950"
+                      }`}
+                    >
+                      ⏱️ Lembrete de Congelamento (Prazo de 7 Dias)
+                      <span
+                        className={`text-xs px-2 py-0.5 rounded-full font-bold ${
+                          urgentCount > 0
+                            ? "bg-amber-200 text-amber-900"
+                            : "bg-blue-200 text-blue-900"
+                        }`}
+                      >
+                        {freeze7DaysAlerts.length}{" "}
+                        {freeze7DaysAlerts.length === 1 ? "parcela" : "parcelas"}
+                      </span>
+                    </h3>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAdminTab("lembretes");
+                        setLembretesStatusFilter(
+                          urgentCount > 0 ? "pos_7d" : "congelado",
+                        );
+                        setSelectedClient(null);
+                      }}
+                      className="text-xs font-semibold text-slate-700 hover:text-slate-900 bg-white/80 hover:bg-white border border-slate-200 px-2.5 py-1 rounded transition-colors"
+                    >
+                      Ver em Lembretes &rarr;
+                    </button>
+                  </div>
+                  <p
+                    className={`text-xs mt-1 mb-2.5 ${
+                      urgentCount > 0 ? "text-amber-800" : "text-blue-800"
+                    }`}
+                  >
+                    Contagem de 7 dias corridos após o congelamento com abatimento imediato do valor pago e retomada automática dos juros diários sobre o saldo restante caso não haja quitação:
+                  </p>
+                  <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2.5">
+                    {freeze7DaysAlerts.slice(0, 6).map((item) => {
+                      const phaseBadge =
+                        item.phase === "vencido_pos_7d"
+                          ? {
+                              label: `Prazo 7d encerrou (+${item.diasAposPrazo}d juros)`,
+                              cls: "bg-red-100 text-red-800 border-red-200",
+                            }
+                          : item.phase === "encerra_hoje"
+                            ? {
+                                label: "Encerra hoje (7º dia)",
+                                cls: "bg-amber-100 text-amber-900 border-amber-300",
+                              }
+                            : item.phase === "vence_amanha"
+                              ? {
+                                  label: "Falta 1 dia (6º dia)",
+                                  cls: "bg-amber-100 text-amber-800 border-amber-200",
+                                }
+                              : {
+                                  label: `Congelado · resta(m) ${item.diasRestantes}d`,
+                                  cls: "bg-blue-100 text-blue-800 border-blue-200",
+                                };
+                      return (
+                        <button
+                          key={item.id}
+                          type="button"
+                          onClick={() => {
+                            const target = clients.find(
+                              (c) => c.id === item.clientId,
+                            );
+                            if (target) {
+                              setAdminTab("clientes");
+                              handleSelectClient(target);
+                            }
+                          }}
+                          className="text-left bg-white/90 hover:bg-white p-3 rounded-lg border border-slate-200 hover:border-amber-400 transition-all shadow-xs"
+                        >
+                          <div className="flex items-start justify-between gap-2 mb-1">
+                            <span className="font-bold text-xs text-slate-900 truncate">
+                              {item.clientName}
+                            </span>
+                            <span
+                              className={`text-[10px] font-bold px-1.5 py-0.5 rounded border whitespace-nowrap ${phaseBadge.cls}`}
+                            >
+                              {phaseBadge.label}
+                            </span>
+                          </div>
+                          <div className="text-[11px] text-slate-600">
+                            {item.referencia} · Congelado {formatISOToBR(item.freezeStartISO)} até{" "}
+                            <span className="font-semibold">
+                              {formatISOToBR(item.freezeEndISO)}
+                            </span>
+                          </div>
+                          <div className="mt-1.5 flex items-center justify-between text-[11px] pt-1.5 border-t border-slate-100">
+                            <span className="text-slate-600">
+                              {item.abatimentosTotal > 0
+                                ? `Abatido: ${formatCurrency(item.abatimentosTotal)} · Base: ${formatCurrency(item.saldoRestante)}`
+                                : `Saldo base: ${formatCurrency(item.saldoRestante)}`}
+                            </span>
+                            <span className="font-bold text-slate-900">
+                              {formatCurrency(item.valorAtualizado)}
+                            </span>
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                  {freeze7DaysAlerts.length > 6 && (
+                    <p className="text-[11px] text-slate-600 mt-2">
+                      Mostrando 6 de {freeze7DaysAlerts.length} itens. Clique em &ldquo;Ver em Lembretes&rdquo; para acompanhar todos.
+                    </p>
+                  )}
+                </div>
+              </div>
+            );
           })()}
 
           {isClientFirestoreMode && portalRulesStatus === "needs_rules" && (
@@ -15237,42 +15501,17 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                                                 )}
                                                 {calc.isCongelado7DiasAtivo && calc.freezeEndDateISO ? (
                                                   <span className="ml-2 text-xs bg-blue-100 text-blue-800 px-2 py-0.5 rounded-full font-medium align-middle">
-                                                    ❄️ Congelamento 40% (7d até {formatISOToBR(calc.freezeEndDateISO)})
+                                                    ❄️ {calc.isManualFrozen ? "Congeladas (7d" : "Congelamento 40% (7d"} até {formatISOToBR(calc.freezeEndDateISO)} · {calc.diasRestantesCongelamento === 0 ? "encerra hoje" : `resta(m) ${calc.diasRestantesCongelamento}d`})
                                                   </span>
-                                                ) : p.jurosCongelados ? (
-                                                    <span className="ml-2 text-xs bg-blue-100 text-blue-800 px-2 py-0.5 rounded-full font-medium align-middle">
-                                                      ❄️ Congeladas{p.dataCongelamento ? ` em ${formatDate(p.dataCongelamento)}` : ""}
-                                                      {(() => {
-                                                        if (!p.dataCongelamento) return "";
-                                                        const v =
-                                                          parseLocalDate(
-                                                            p.dataVencimento,
-                                                          );
-                                                        const c =
-                                                          parseLocalDate(
-                                                            p.dataCongelamento,
-                                                          );
-                                                        const diff = Math.max(
-                                                          0,
-                                                          Math.round(
-                                                            (c.getTime() -
-                                                              v.getTime()) /
-                                                              (1000 *
-                                                                60 *
-                                                                60 *
-                                                                24),
-                                                          ),
-                                                        );
-                                                        return diff > 0
-                                                          ? ` (${diff} dias atraso)`
-                                                          : "";
-                                                      })()}
-                                                    </span>
-                                                  ) : calc.isPrazo7DiasVencido && calc.freezeEndDateISO ? (
-                                                    <span className="ml-2 text-xs bg-amber-100 text-amber-800 px-2 py-0.5 rounded-full font-medium align-middle">
-                                                      ⏱️ Prazo 7d encerrou ({formatISOToBR(calc.freezeEndDateISO)})
-                                                    </span>
-                                                  ) : null}
+                                                ) : calc.isPrazo7DiasVencido && calc.freezeEndDateISO ? (
+                                                  <span className="ml-2 text-xs bg-amber-100 text-amber-800 px-2 py-0.5 rounded-full font-medium align-middle">
+                                                    ⏱️ Prazo 7d encerrou ({formatISOToBR(calc.freezeEndDateISO)})
+                                                  </span>
+                                                ) : p.jurosCongelados && calc.isCongeladoEfetivo ? (
+                                                  <span className="ml-2 text-xs bg-blue-100 text-blue-800 px-2 py-0.5 rounded-full font-medium align-middle">
+                                                    ❄️ Congeladas{p.dataCongelamento ? ` em ${formatDate(p.dataCongelamento)}` : ""}
+                                                  </span>
+                                                ) : null}
                                               </span>
                                               {!isEditing && (
                                                 <button
@@ -15615,7 +15854,6 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                                                         dataCongelamento:
                                                           isFrozen
                                                             ? novasParcelas[i].dataCongelamento ||
-                                                              novasParcelas[i].dataVencimento ||
                                                               getLocalISODate()
                                                             : undefined,
                                                       };
@@ -15775,40 +16013,25 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                                                     }}
                                                     className="w-full px-2 py-1 border border-blue-200 rounded focus:ring-2 focus:ring-blue-500 outline-none bg-white text-slate-700"
                                                   />
-                                                  {(() => {
-                                                    if (!p.dataCongelamento) return null;
-                                                    const v = parseLocalDate(p.dataVencimento);
-                                                    const c = parseLocalDate(p.dataCongelamento);
-                                                    const diff = Math.round((c.getTime() - v.getTime()) / (1000 * 60 * 60 * 24));
-                                                    if (diff > 0) {
-                                                      const hasDaily =
-                                                        sim.prazo === "abater"
-                                                          ? Boolean(sim.aplicarJurosDiarios) ||
-                                                            (sim.aplicarJurosDiarios !== false &&
-                                                              parseFloat(sim.taxaAtrasoDia || "0") > 0)
-                                                          : true;
-                                                      const taxa = hasDaily
-                                                        ? parseFloat(sim.taxaAtrasoDia) ||
-                                                          parseFloat(adminSettings.taxaAtrasoDia) ||
-                                                          1
-                                                        : 0;
-                                                      const jurosExtra =
-                                                        Number(p.valor) * (taxa / 100) * diff;
-                                                      return (
-                                                        <div className="mt-1.5 p-1.5 bg-blue-100/70 rounded text-xs text-blue-900 leading-tight">
-                                                          <span className="font-semibold">Cálculo de juros até {formatDate(p.dataCongelamento)}:</span>
-                                                          <div className="mt-0.5">
-                                                            +{diff} {diff === 1 ? "dia" : "dias"} de atraso × {taxa}% = +{taxa * diff}% (+{formatCurrency(jurosExtra)})
-                                                          </div>
+                                                  {calc.freezeStartDateISO && calc.freezeEndDateISO && (
+                                                    <div className={`mt-1.5 p-1.5 rounded text-xs leading-tight ${calc.isPrazo7DiasVencido ? "bg-amber-100/80 text-amber-950 border border-amber-200" : "bg-blue-100/70 text-blue-900"}`}>
+                                                      <div className="font-semibold">
+                                                        {calc.isPrazo7DiasVencido
+                                                          ? `⏱️ Prazo de 7 dias encerrou em ${formatISOToBR(calc.freezeEndDateISO)}`
+                                                          : `❄️ Contagem de 7 dias: ${formatISOToBR(calc.freezeStartDateISO)} até ${formatISOToBR(calc.freezeEndDateISO)} (${calc.diasRestantesCongelamento === 0 ? "encerra hoje" : `resta(m) ${calc.diasRestantesCongelamento} dia(s)`})`}
+                                                      </div>
+                                                      {calc.isPrazo7DiasVencido && (
+                                                        <div className="mt-0.5">
+                                                          Abatido: {formatCurrency(calc.abatimentosTotal)} · Saldo base: {formatCurrency(calc.saldoAposUltimoAbatimento)} · Juros retomados: +{calc.diasJurosAposCongelamento}d (+{formatCurrency(calc.jurosAposCongelamento)})
                                                         </div>
-                                                      );
-                                                    }
-                                                    return (
-                                                      <p className="text-xs text-blue-700 mt-1 leading-tight">
-                                                        Data no vencimento ou anterior (sem juros de atraso).
-                                                      </p>
-                                                    );
-                                                  })()}
+                                                      )}
+                                                      {calc.diasJurosAntesAbatimentos > 0 && (
+                                                        <div className="mt-0.5">
+                                                          Antes do congelamento: +{calc.diasJurosAntesAbatimentos}d × {calc.taxaDia}% (+{formatCurrency(calc.jurosAntesAbatimentos)})
+                                                        </div>
+                                                      )}
+                                                    </div>
+                                                  )}
                                                 </div>
                                               )}
                                           </div>
@@ -16317,13 +16540,19 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                                                   className={`${isCongelada ? "text-blue-700" : "text-red-600"} font-semibold mb-1 text-sm flex items-center gap-1`}
                                                 >
                                                   {calc.isCongelado7DiasAtivo && calc.freezeEndDateISO
-                                                    ? `❄️ Juros Congelados (Regra 40% - até ${formatISOToBR(calc.freezeEndDateISO)} · ${calc.diasRestantesCongelamento === 0 ? "encerra hoje" : `resta(m) ${calc.diasRestantesCongelamento} dia(s)`})`
+                                                    ? `❄️ ${calc.isManualFrozen ? "Juros Congelados (Prazo 7 dias" : "Juros Congelados (Regra 40%"} - até ${formatISOToBR(calc.freezeEndDateISO)} · ${calc.diasRestantesCongelamento === 0 ? "encerra hoje" : `resta(m) ${calc.diasRestantesCongelamento} dia(s)`})`
                                                     : isCongelada
                                                       ? `❄️ Juros Congelados${p.dataCongelamento ? ` (Até ${formatDate(p.dataCongelamento)})` : ""}`
                                                       : sim.prazo === "abater"
                                                         ? "⚠️ Lembrete Vencido"
                                                         : "⚠️ Parcela Vencida"}
                                                 </div>
+
+                                                {calc.isPrazo7DiasVencido && calc.freezeEndDateISO && calc.steps.length === 0 && (
+                                                  <div className="text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded px-2 py-1.5 my-1.5 font-medium">
+                                                    ⏱️ Prazo de 7 dias encerrou em {formatISOToBR(calc.freezeEndDateISO)}. Retomado: +{calc.diasJurosAposCongelamento} {calc.diasJurosAposCongelamento === 1 ? "dia" : "dias"} × {calc.taxaDia}% sobre o saldo restante ({formatCurrency(calc.saldoAposUltimoAbatimento)}) = +{formatCurrency(calc.jurosAposCongelamento)}.
+                                                  </div>
+                                                )}
 
                                                 {calc.steps.length > 0 && (
                                                   <div className="my-2 p-2 rounded bg-white/80 border border-slate-200 text-xs space-y-1">
@@ -17336,7 +17565,11 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                                   (p: any) =>
                                     !p.paga &&
                                     p.status !== "pago" &&
-                                    p.jurosCongelados,
+                                    isParcelaCongelada(
+                                      p,
+                                      s,
+                                      adminSettings.taxaAtrasoDia,
+                                    ),
                                 ),
                             );
                           if (!isCongeladas) return false;
@@ -17949,7 +18182,7 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                                       {p.isCongeladoEfetivo ? (
                                         <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-semibold bg-blue-100 text-blue-800 border border-blue-200 whitespace-nowrap">
                                           {p.isCongelado7DiasAtivo && p.freezeEndDateISO
-                                            ? `❄️ Congelada 40% (até ${formatISOToBR(p.freezeEndDateISO)})`
+                                            ? `❄️ ${p.isManualFrozen ? "Congelada (7d" : "Congelada 40% ("} até ${formatISOToBR(p.freezeEndDateISO)})`
                                             : `❄️ Congeladas${p.dataCongelamento ? ` (${formatDate(p.dataCongelamento)})` : ""}`}
                                         </span>
                                       ) : isVencendoHoje ? (
@@ -19200,7 +19433,8 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                     <option value="vencido">Vencidos</option>
                     <option value="hoje">Vencendo Hoje</option>
                     <option value="a_vencer">A Vencer</option>
-                    <option value="congelado">Congelados</option>
+                    <option value="congelado">Congelados (7d ativos)</option>
+                    <option value="pos_7d">Pós-7d (Juros Retomados)</option>
                   </select>
                 </div>
 
@@ -19460,14 +19694,16 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                                 <div>
                                   <span className="text-xs font-semibold text-blue-700">
                                     {item.isCongelado7DiasAtivo
-                                      ? "Congelado (40% · 7d)"
+                                      ? item.calcDetails?.isManualFrozen
+                                        ? "Congelado (7d)"
+                                        : "Congelado (40% · 7d)"
                                       : "Congelado"}
                                   </span>
                                   {(item.freezeEndDateISO || item.dataCongelamento) && (
                                     <div className="text-xs text-slate-500 tabular-nums">
                                       até{" "}
                                       {item.isCongelado7DiasAtivo && item.freezeEndDateISO
-                                        ? formatISOToBR(item.freezeEndDateISO)
+                                        ? `${formatISOToBR(item.freezeEndDateISO)} (${item.calcDetails?.diasRestantesCongelamento === 0 ? "encerra hoje" : `resta(m) ${item.calcDetails?.diasRestantesCongelamento}d`})`
                                         : formatDate(item.dataCongelamento)}
                                     </div>
                                   )}

@@ -235,30 +235,72 @@ export const calculateParcelaDetails = (
 
   const isManualFrozen = Boolean(p?.jurosCongelados || p?.isCongelamento);
 
-  // Modo congelamento manual explicito pelo admin (preserva congelamento indeterminado na dataCongelamento)
+  // Modo congelamento manual pelo admin:
+  // 1) Conta 7 dias corridos a partir de dataCongelamento (ou vencimento se nao informada).
+  // 2) Abate imediatamente os valores abatidos do principal/saldo antes e durante o periodo.
+  // 3) Se nao houver quitacao ao termino dos 7 dias, retoma juros diarios sobre o saldo restante.
   if (isManualFrozen) {
-    const manualCeilingISO = p?.dataCongelamento
+    const freezeStartISO = p?.dataCongelamento
       ? toISODateOnly(p.dataCongelamento) || vencimentoISO
       : vencimentoISO;
-    const effectiveEndISO = maxISO(vencimentoISO, minISO(hojeISO, manualCeilingISO));
+    const freezeEndISO = addDaysISO(freezeStartISO, 7);
+
+    const countBillableSegments = (fromISO: string, toISO: string) => {
+      if (!fromISO || !toISO || toISO <= fromISO) {
+        return { preFreezeDays: 0, postFreezeDays: 0, totalBillableDays: 0 };
+      }
+      const totalDays = Math.max(0, diffDaysISO(toISO, fromISO));
+      const freezeOverlapStart = maxISO(fromISO, freezeStartISO);
+      const freezeOverlapEnd = minISO(toISO, freezeEndISO);
+      const frozenDays =
+        freezeOverlapEnd > freezeOverlapStart
+          ? Math.max(0, diffDaysISO(freezeOverlapEnd, freezeOverlapStart))
+          : 0;
+      const postStart = maxISO(fromISO, freezeEndISO);
+      const postFreezeDays =
+        toISO > postStart ? Math.max(0, diffDaysISO(toISO, postStart)) : 0;
+      const preFreezeDays = Math.max(0, totalDays - frozenDays - postFreezeDays);
+      return {
+        preFreezeDays,
+        postFreezeDays,
+        totalBillableDays: preFreezeDays + postFreezeDays,
+      };
+    };
 
     let saldo = valorOriginal;
     let cursorISO = vencimentoISO;
     let diasAntes = 0;
     let jurosAntes = 0;
+    let diasApos = 0;
+    let jurosApos = 0;
     const steps: AbatimentoTimelineStep[] = [];
 
     for (const ev of events) {
-      const targetForInterest = minISO(ev.dataISO, effectiveEndISO);
-      const diasEntre =
+      const targetForInterest = minISO(ev.dataISO, hojeISO);
+      const seg =
         saldo > 0 && targetForInterest > cursorISO
-          ? Math.max(0, diffDaysISO(targetForInterest, cursorISO))
+          ? countBillableSegments(cursorISO, targetForInterest)
+          : { preFreezeDays: 0, postFreezeDays: 0, totalBillableDays: 0 };
+
+      const diasEntre =
+        hasDailyInterest && taxaDia > 0 ? seg.totalBillableDays : 0;
+      const jurosPreEv =
+        hasDailyInterest && taxaDia > 0 && seg.preFreezeDays > 0
+          ? saldo * (taxaDia / 100) * seg.preFreezeDays
           : 0;
-      const jurosPeriodo =
-        diasEntre > 0 && taxaDia > 0 ? saldo * (taxaDia / 100) * diasEntre : 0;
+      const jurosPostEv =
+        hasDailyInterest && taxaDia > 0 && seg.postFreezeDays > 0
+          ? saldo * (taxaDia / 100) * seg.postFreezeDays
+          : 0;
+      const jurosPeriodo = jurosPreEv + jurosPostEv;
       const saldoAntes = saldo + jurosPeriodo;
-      jurosAntes += jurosPeriodo;
-      diasAntes += diasEntre;
+
+      if (hasDailyInterest && taxaDia > 0) {
+        jurosAntes += jurosPreEv;
+        diasAntes += seg.preFreezeDays;
+        jurosApos += jurosPostEv;
+        diasApos += seg.postFreezeDays;
+      }
 
       const percParcela = valorOriginal > 0 ? (ev.valor / valorOriginal) * 100 : 0;
       const percSaldo = saldoAntes > 0 ? (ev.valor / saldoAntes) * 100 : 0;
@@ -282,23 +324,47 @@ export const calculateParcelaDetails = (
         percentualParcela: percParcela,
         percentualSaldo: percSaldo,
         qualifica40Porcento: qualifica40,
-        dataFimCongelamentoISO: null,
+        dataFimCongelamentoISO: saldo > 0 ? freezeEndISO : null,
       });
     }
 
-    const diasRestantesAteCeiling =
-      saldo > 0 && effectiveEndISO > cursorISO
-        ? Math.max(0, diffDaysISO(effectiveEndISO, cursorISO))
+    const saldoAposUltimoAbatimento = saldo;
+
+    const tailSeg =
+      saldo > 0 && hojeISO > cursorISO
+        ? countBillableSegments(cursorISO, hojeISO)
+        : { preFreezeDays: 0, postFreezeDays: 0, totalBillableDays: 0 };
+
+    const tailJurosPre =
+      hasDailyInterest && taxaDia > 0 && tailSeg.preFreezeDays > 0
+        ? saldo * (taxaDia / 100) * tailSeg.preFreezeDays
         : 0;
-    const jurosRestantesAteCeiling =
-      diasRestantesAteCeiling > 0 && taxaDia > 0
-        ? saldo * (taxaDia / 100) * diasRestantesAteCeiling
+    const tailJurosPost =
+      hasDailyInterest && taxaDia > 0 && tailSeg.postFreezeDays > 0
+        ? saldo * (taxaDia / 100) * tailSeg.postFreezeDays
         : 0;
 
-    jurosAntes += jurosRestantesAteCeiling;
-    diasAntes += diasRestantesAteCeiling;
-    const valorAtualizado = Math.max(0, saldo + jurosRestantesAteCeiling);
+    if (hasDailyInterest && taxaDia > 0) {
+      jurosAntes += tailJurosPre;
+      diasAntes += tailSeg.preFreezeDays;
+      jurosApos += tailJurosPost;
+      diasApos += tailSeg.postFreezeDays;
+    }
+
+    const diasJurosCobrados = diasAntes + diasApos;
+    const jurosTotal = jurosAntes + jurosApos;
+    const valorAtualizado = Math.max(0, saldo + tailJurosPre + tailJurosPost);
     const valorTotalSemAbatimentos = valorAtualizado + abatimentosTotal;
+
+    const isCongelado7DiasAtivo = Boolean(saldo > 0 && hojeISO <= freezeEndISO);
+    const isPrazo7DiasVencido = Boolean(
+      saldo > 0 && hojeISO > maxISO(vencimentoISO, freezeEndISO),
+    );
+    const diasRestantesCongelamento = isCongelado7DiasAtivo
+      ? hojeISO < freezeStartISO
+        ? 7
+        : Math.max(0, diffDaysISO(freezeEndISO, hojeISO))
+      : 0;
 
     return {
       isPago: false,
@@ -310,23 +376,21 @@ export const calculateParcelaDetails = (
       hojeISO,
       diasAtrasoCalendario,
       diasJurosAntesAbatimentos: diasAntes,
-      diasJurosAposCongelamento: 0,
-      diasJurosCobrados: diasAntes,
+      diasJurosAposCongelamento: diasApos,
+      diasJurosCobrados,
       jurosAntesAbatimentos: jurosAntes,
-      jurosAposCongelamento: 0,
-      jurosTotal: jurosAntes,
+      jurosAposCongelamento: jurosApos,
+      jurosTotal,
       valorTotalSemAbatimentos,
       valorAtualizado,
-      saldoAposUltimoAbatimento: valorAtualizado,
+      saldoAposUltimoAbatimento,
       isManualFrozen: true,
-      isCongelado7DiasAtivo: false,
-      isCongeladoEfetivo: true,
-      isPrazo7DiasVencido: false,
-      freezeStartDateISO: p?.dataCongelamento
-        ? toISODateOnly(p.dataCongelamento)
-        : vencimentoISO,
-      freezeEndDateISO: null,
-      diasRestantesCongelamento: 0,
+      isCongelado7DiasAtivo,
+      isCongeladoEfetivo: isCongelado7DiasAtivo,
+      isPrazo7DiasVencido,
+      freezeStartDateISO: freezeStartISO,
+      freezeEndDateISO: freezeEndISO,
+      diasRestantesCongelamento,
       valorMinimo40PorcentoHoje: valorAtualizado * 0.4,
       steps,
     };
@@ -462,4 +526,128 @@ export const calculateParcelaDetails = (
     valorMinimo40PorcentoHoje: valorAtualizado * 0.4,
     steps,
   };
+};
+
+export type Freeze7DaysAlertPhase =
+  | "vencido_pos_7d"
+  | "encerra_hoje"
+  | "vence_amanha"
+  | "em_andamento";
+
+export interface Freeze7DaysAdminAlert {
+  id: string;
+  clientId: string;
+  clientName: string;
+  clientCpf: string;
+  clientPhone: string;
+  simIndex: number;
+  parcelaIndex: number;
+  parcelaNumero: number;
+  prazo: string;
+  referencia: string;
+  freezeStartISO: string;
+  freezeEndISO: string;
+  diasRestantes: number;
+  diasAposPrazo: number;
+  valorOriginal: number;
+  abatimentosTotal: number;
+  saldoRestante: number;
+  jurosAposCongelamento: number;
+  valorAtualizado: number;
+  taxaDia: number;
+  isManualFrozen: boolean;
+  phase: Freeze7DaysAlertPhase;
+}
+
+export const evaluateFreeze7DaysAdminAlerts = (
+  clients: any[],
+  settings?: { taxaAtrasoDia?: string | number },
+  hoje: Date | string = new Date(),
+): Freeze7DaysAdminAlert[] => {
+  const alerts: Freeze7DaysAdminAlert[] = [];
+  const taxaGlobal = settings?.taxaAtrasoDia ?? "1";
+
+  for (const c of clients || []) {
+    if (!c || c.id === "admin-transactions") continue;
+    const sims = Array.isArray(c.simulacoes)
+      ? c.simulacoes
+      : c.simulacao
+        ? [c.simulacao]
+        : [];
+
+    sims.forEach((s: any, sIdx: number) => {
+      if (!s || s.arquivado) return;
+      if (
+        s.status === "renegociado" ||
+        s.status === "reprovado" ||
+        s.status === "cancelado_pelo_cliente" ||
+        s.status === "pendente"
+      ) {
+        return;
+      }
+      if (s.clientAccepted === "nao") return;
+      const parcelas = Array.isArray(s.parcelas) ? s.parcelas : [];
+
+      parcelas.forEach((p: any, pIdx: number) => {
+        if (!p || p.paga || p.status === "pago") return;
+        const calc = calculateParcelaDetails(p, { sim: s, taxaGlobal, hoje });
+        if (!calc.freezeStartDateISO || !calc.freezeEndDateISO) return;
+        if (calc.saldoAposUltimoAbatimento <= 0) return;
+        if (!calc.isCongelado7DiasAtivo && !calc.isPrazo7DiasVencido) return;
+
+        let phase: Freeze7DaysAlertPhase = "em_andamento";
+        if (calc.isPrazo7DiasVencido) {
+          phase = "vencido_pos_7d";
+        } else if (calc.diasRestantesCongelamento === 0) {
+          phase = "encerra_hoje";
+        } else if (calc.diasRestantesCongelamento === 1) {
+          phase = "vence_amanha";
+        }
+
+        const parcelaNumero = Number(p.numero || pIdx + 1);
+        const referencia =
+          s.prazo === "abater"
+            ? `Lembrete #${parcelaNumero}`
+            : `Parcela #${parcelaNumero}`;
+
+        alerts.push({
+          id: `${c.id}_${sIdx}_${pIdx}`,
+          clientId: String(c.id),
+          clientName: String(c.nomeCompleto || "Cliente"),
+          clientCpf: String(c.cpf || ""),
+          clientPhone: String(c.telefone || ""),
+          simIndex: sIdx,
+          parcelaIndex: pIdx,
+          parcelaNumero,
+          prazo: String(s.prazo || "mensal"),
+          referencia,
+          freezeStartISO: calc.freezeStartDateISO,
+          freezeEndISO: calc.freezeEndDateISO,
+          diasRestantes: calc.diasRestantesCongelamento,
+          diasAposPrazo: calc.diasJurosAposCongelamento,
+          valorOriginal: calc.valorOriginal,
+          abatimentosTotal: calc.abatimentosTotal,
+          saldoRestante: calc.saldoAposUltimoAbatimento,
+          jurosAposCongelamento: calc.jurosAposCongelamento,
+          valorAtualizado: calc.valorAtualizado,
+          taxaDia: calc.taxaDia,
+          isManualFrozen: calc.isManualFrozen,
+          phase,
+        });
+      });
+    });
+  }
+
+  const order: Record<Freeze7DaysAlertPhase, number> = {
+    vencido_pos_7d: 0,
+    encerra_hoje: 1,
+    vence_amanha: 2,
+    em_andamento: 3,
+  };
+
+  return alerts.sort((a, b) => {
+    const diff = order[a.phase] - order[b.phase];
+    if (diff !== 0) return diff;
+    return a.freezeEndISO.localeCompare(b.freezeEndISO);
+  });
 };

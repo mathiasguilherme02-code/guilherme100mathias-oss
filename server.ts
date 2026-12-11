@@ -22,6 +22,10 @@ import {
   ScheduledWhatsAppNotification,
 } from './src/utils/whatsappReminders';
 import {
+  evaluateFreeze7DaysAdminAlerts,
+  formatISOToBR,
+} from './src/utils/installmentMath';
+import {
   DEFAULT_FERIADOS_CONFIG,
   normalizeFeriadosConfig,
 } from './src/utils/holidays';
@@ -3884,6 +3888,74 @@ const runPaymentReminderPushCheck = async (options: {
 
         for (const item of sortedPayments) {
           newSentKeys.push(`push::${targetDateISO}::${item.id}`);
+        }
+      }
+
+      if (force || readyCongelado) {
+        const freeze7dPref = pushCfg.alertPreferences.congelado_7d;
+        const freeze7dAlerts = evaluateFreeze7DaysAdminAlerts(
+          clients,
+          settings,
+          targetDateISO,
+        ).filter(
+          (a) => a.phase === "vencido_pos_7d" || a.phase === "encerra_hoje",
+        );
+        const pendingFreeze7d = freeze7dAlerts.filter(
+          (item) =>
+            !sentKeysForDate.has(
+              `push-freeze7d::${targetDateISO}::${item.id}::${item.phase}`,
+            ),
+        );
+        const fmtBRL = (v: number) =>
+          `R$ ${Number(v || 0).toLocaleString("pt-BR", {
+            minimumFractionDigits: 2,
+            maximumFractionDigits: 2,
+          })}`;
+
+        for (const item of pendingFreeze7d.slice(0, 3)) {
+          const isExpired = item.phase === "vencido_pos_7d";
+          const res = await sendAdminWebPushNotification(
+            {
+              title: isExpired
+                ? `⏱️ Prazo 7d Encerrou — Juros Retomados: ${item.clientName}`
+                : `⏳ Último Dia do Congelamento (7d): ${item.clientName}`,
+              body: isExpired
+                ? `${item.referencia} (${formatISOToBR(item.freezeEndISO)}): saldo base ${fmtBRL(item.saldoRestante)} com juros diários (${item.taxaDia}%/dia) → ${fmtBRL(item.valorAtualizado)}.`
+                : `${item.referencia} encerra 7 dias hoje (${formatISOToBR(item.freezeEndISO)}). Saldo restante: ${fmtBRL(item.saldoRestante)}.`,
+              tag: `gm-freeze7d-${targetDateISO}-${item.id}-${item.phase}`,
+              type: "payment_reminder",
+              clientId: item.clientId,
+              tab: "lembretes",
+              url: `/?view=admin&tab=lembretes&clientId=${encodeURIComponent(item.clientId)}`,
+              requireInteraction: freeze7dPref?.requireInteraction ?? true,
+            },
+            undefined,
+            { bypassQuietHours: force },
+          );
+          totalSentDeliveries += res.sent;
+        }
+
+        if (pendingFreeze7d.length > 3) {
+          const sumRes = await sendAdminWebPushNotification(
+            {
+              title: `⏱️ ${pendingFreeze7d.length} Parcelas com Prazo de 7 Dias / Juros Retomados`,
+              body: `Há ${pendingFreeze7d.length} cobranças encerrando os 7 dias hoje ou com juros diários retomados. Toque para revisar.`,
+              tag: `gm-freeze7d-summary-${targetDateISO}`,
+              type: "payment_reminder",
+              tab: "lembretes",
+              url: "/?view=admin&tab=lembretes",
+              requireInteraction: true,
+            },
+            undefined,
+            { bypassQuietHours: force },
+          );
+          totalSentDeliveries += sumRes.sent;
+        }
+
+        for (const item of pendingFreeze7d) {
+          newSentKeys.push(
+            `push-freeze7d::${targetDateISO}::${item.id}::${item.phase}`,
+          );
         }
       }
 
