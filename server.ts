@@ -659,7 +659,9 @@ const fetchPublicFirestoreSettingsRest = async (): Promise<any | null> => {
 };
 
 app.get("/api/produtos", async (req, res) => {
+  res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
   try {
+    const forceFresh = req.query.fresh === '1' || req.query.fresh === 'true';
     if (!db) {
       const restProdutos = await fetchPublicFirestoreProdutosRest();
       if (restProdutos) {
@@ -668,7 +670,7 @@ app.get("/api/produtos", async (req, res) => {
       return res.json(mockProdutos);
     }
     const now = Date.now();
-    if (cachedProdutosList && now - lastProdutosFetchTime < PRODUTOS_CACHE_TTL_MS) {
+    if (!forceFresh && cachedProdutosList && now - lastProdutosFetchTime < PRODUTOS_CACHE_TTL_MS) {
       return res.json(cachedProdutosList);
     }
     const querySnapshot = await db.collection("produtos").get();
@@ -1335,7 +1337,11 @@ const loadServerSettings = async (forceRefresh = false) => {
 
 // Get Settings (Public receives simulation/holiday parameters only; Admin receives full configuration)
 app.get("/api/settings", async (req, res) => {
+  res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
   try {
+    if (req.query.fresh === '1' || req.query.fresh === 'true') {
+      invalidateSettingsCache();
+    }
     const data = await loadServerSettings();
     if (isAdminRequest(req)) {
       return res.json(data);
@@ -1348,9 +1354,17 @@ app.get("/api/settings", async (req, res) => {
   }
 });
 
+let settingsWriteQueue: Promise<any> = Promise.resolve();
+const enqueueSettingsWrite = <T>(fn: () => Promise<T>): Promise<T> => {
+  const run = settingsWriteQueue.then(fn, fn);
+  settingsWriteQueue = run.catch(() => {});
+  return run;
+};
+
 // Update Admin Settings (Protected)
 app.put("/api/settings", requireAdmin, async (req, res) => {
   try {
+    const result = await enqueueSettingsWrite(async () => {
     const {
       taxaJuros,
       taxaAtrasoDia,
@@ -1395,7 +1409,7 @@ app.put("/api/settings", requireAdmin, async (req, res) => {
     if (mergedAutoConfig.webhookUrl) {
       const webhookValidation = await validateExternalWebhookUrl(mergedAutoConfig.webhookUrl);
       if (!webhookValidation.ok) {
-        return res.status(400).json({ error: webhookValidation.error || "URL do Webhook inválida." });
+        return { status: 400, body: { error: webhookValidation.error || "URL do Webhook inválida." } };
       }
     }
 
@@ -1611,7 +1625,9 @@ app.put("/api/settings", requireAdmin, async (req, res) => {
     }
 
     broadcastUpdate('UPDATE_SETTINGS');
-    res.json({ success: true, refreshedQueueCount });
+    return { status: 200, body: { success: true, refreshedQueueCount } };
+    });
+    return res.status(result.status).json(result.body);
   } catch (error) {
     console.error("Error updating settings:", error);
     res.status(500).json({ error: "Falha ao atualizar configurações" });
@@ -1646,6 +1662,7 @@ function sanitizeClientForList(c: any) {
 
 // Get All Clients (Protected)
 app.get("/api/clients", requireAdmin, async (req, res) => {
+  res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
   try {
     const now = Date.now();
     const forceFresh = req.query.fresh === '1' || req.query.fresh === 'true';
@@ -1965,6 +1982,48 @@ const enforceNonAdminClientUpdateBoundaries = (prevClientData: any, nextClientDa
   }
 };
 
+const restoreMissingAttachmentUrls = (incomingArquivos: any[], existingArquivos: any[]) => {
+  if (!Array.isArray(incomingArquivos) || incomingArquivos.length === 0) {
+    return Array.isArray(existingArquivos) ? existingArquivos : [];
+  }
+  if (!Array.isArray(existingArquivos) || existingArquivos.length === 0) {
+    return incomingArquivos;
+  }
+  return incomingArquivos.map((item: any, idx: number) => {
+    if (!item || typeof item !== "object" || item.url) return item;
+    const matched =
+      existingArquivos.find(
+        (ex: any) =>
+          ex &&
+          typeof ex === "object" &&
+          ex.url &&
+          ((item.name && ex.name === item.name && (!item.type || ex.type === item.type)) ||
+            (item.category && ex.category === item.category && ex.name === item.name)),
+      ) ||
+      (existingArquivos[idx] && typeof existingArquivos[idx] === "object" && existingArquivos[idx].url
+        ? existingArquivos[idx]
+        : null);
+    if (matched?.url) {
+      const { hasAttachment: _ignored, ...restItem } = item;
+      return { ...matched, ...restItem, url: matched.url };
+    }
+    return item;
+  });
+};
+
+const clientWriteQueues = new Map<string, Promise<any>>();
+const enqueueClientWrite = <T>(clientId: string, fn: () => Promise<T>): Promise<T> => {
+  const prev = clientWriteQueues.get(clientId) || Promise.resolve();
+  const next = prev.then(fn, fn);
+  const tail = next.catch(() => {}).finally(() => {
+    if (clientWriteQueues.get(clientId) === tail) {
+      clientWriteQueues.delete(clientId);
+    }
+  });
+  clientWriteQueues.set(clientId, tail);
+  return next;
+};
+
 // Update Client (Admin or authenticated owning client session)
 app.put("/api/clients/:id", async (req, res) => {
   try {
@@ -1978,25 +2037,24 @@ app.put("/api/clients/:id", async (req, res) => {
       return res.status(403).json({ error: "Não autorizado" });
     }
 
+    const result = await enqueueClientWrite(id, async () => {
     if (!db) {
       const idx = mockClients.findIndex(c => c.id === id);
       if (idx === -1) {
-        return res.status(404).json({ error: "Cliente não encontrado" });
+        return { status: 404, body: { error: "Cliente não encontrado" } };
       }
       const existing = mergeClientDocData(id, mockClients[idx]);
       let nextBody = { ...(req.body || {}) };
       if (!isAdmin) {
         if (normalizeCpfDigits(existing.cpf) !== normalizeCpfDigits(clientSession!.cpf)) {
-          return res.status(403).json({ error: "Não autorizado" });
+          return { status: 403, body: { error: "Não autorizado" } };
         }
         nextBody.cpf = existing.cpf;
         enforceNonAdminClientUpdateBoundaries(existing, nextBody);
       } else if (nextBody.cpf) {
         nextBody.cpf = normalizeCpfDigits(nextBody.cpf);
       }
-      if ((!Array.isArray(nextBody.arquivos) || nextBody.arquivos.length === 0) && Array.isArray(existing.arquivos) && existing.arquivos.length > 0) {
-        nextBody.arquivos = existing.arquivos;
-      }
+      nextBody.arquivos = restoreMissingAttachmentUrls(nextBody.arquivos, existing.arquivos || []);
       const mergedUpdated = { ...existing, ...nextBody, id };
       delete mergedUpdated.dados;
       mockClients[idx] = mergedUpdated;
@@ -2012,7 +2070,7 @@ app.put("/api/clients/:id", async (req, res) => {
           timestamp: new Date().toISOString(),
         });
       }
-      return res.json({ success: true });
+      return { status: 200, body: { success: true, id } };
     }
 
     let client = { ...(req.body || {}) };
@@ -2024,11 +2082,11 @@ app.put("/api/clients/:id", async (req, res) => {
     const docSnap = await getDoc(docRef);
     if (!isAdmin) {
       if (!docSnap.exists()) {
-        return res.status(404).json({ error: "Cliente não encontrado" });
+        return { status: 404, body: { error: "Cliente não encontrado" } };
       }
       const existingMerged = mergeClientDocData(docSnap.id, docSnap.data());
       if (normalizeCpfDigits(existingMerged.cpf) !== normalizeCpfDigits(clientSession!.cpf)) {
-        return res.status(403).json({ error: "Não autorizado" });
+        return { status: 403, body: { error: "Não autorizado" } };
       }
       client.cpf = normalizeCpfDigits(existingMerged.cpf);
       enforceNonAdminClientUpdateBoundaries(existingMerged, client);
@@ -2047,6 +2105,12 @@ app.put("/api/clients/:id", async (req, res) => {
     }
     
     if ((client.arquivos && client.arquivos.length > 0) || (client.dados && client.dados.arquivos && client.dados.arquivos.length > 0)) {
+       if (Array.isArray(client.arquivos)) {
+         client.arquivos = restoreMissingAttachmentUrls(client.arquivos, existingArquivos);
+       }
+       if (client.dados && Array.isArray(client.dados.arquivos)) {
+         client.dados.arquivos = restoreMissingAttachmentUrls(client.dados.arquivos, existingArquivos);
+       }
        client = await processClientFiles(client);
     } else {
        client.arquivos = existingArquivos;
@@ -2135,7 +2199,9 @@ app.put("/api/clients/:id", async (req, res) => {
         timestamp: new Date().toISOString(),
       });
     }
-    res.json({ success: true });
+    return { status: 200, body: { success: true, id } };
+    });
+    return res.status(result.status).json(result.body);
   } catch (error) {
     console.error("Error updating client:", error);
     res.status(500).json({ error: "Falha ao atualizar cliente" });
