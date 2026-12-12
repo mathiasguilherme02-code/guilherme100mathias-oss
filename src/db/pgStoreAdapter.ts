@@ -1,6 +1,6 @@
 import crypto from 'crypto';
-import { asc, desc, eq } from 'drizzle-orm';
-import { db } from './index.ts';
+import { and, asc, desc, eq, sql } from 'drizzle-orm';
+import { createPool, db } from './index.ts';
 import {
   adminTransactions,
   appSettings,
@@ -30,22 +30,37 @@ function isPgIncrement(val: unknown): val is { [PG_INCREMENT_KEY]: number } {
 }
 
 function normalizeJsonDados(raw: unknown): Record<string, any> {
-  if (!raw) return {};
+  let obj: Record<string, any> = {};
+  if (!raw) return obj;
   if (typeof raw === 'string') {
     try {
       const parsed = JSON.parse(raw);
-      return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+      obj = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
     } catch {
-      return {};
+      obj = {};
     }
+  } else if (typeof raw === 'object' && !Array.isArray(raw)) {
+    obj = { ...(raw as Record<string, any>) };
   }
-  if (typeof raw === 'object' && !Array.isArray(raw)) {
-    return raw as Record<string, any>;
-  }
-  return {};
+  return obj;
 }
 
-function mapClientRowToDoc(row: typeof clients.$inferSelect): Record<string, any> {
+function stripArquivosFromDados(dadosObj: Record<string, any>): Record<string, any> {
+  if (!dadosObj || !('arquivos' in dadosObj)) return dadosObj;
+  const { arquivos: _ignored, ...rest } = dadosObj;
+  return rest;
+}
+
+function mapClientRowToDoc(row: {
+  id: string;
+  cpf: string;
+  nomeCompleto: string;
+  dataCadastro: string;
+  dataAtualizacaoDados?: string | null;
+  fichaVisualizada: boolean;
+  arquivos?: any[] | unknown;
+  dados: Record<string, any> | unknown;
+}): Record<string, any> {
   const docObj: Record<string, any> = {
     id: row.id,
     cpf: row.cpf,
@@ -345,12 +360,13 @@ async function writeSingleDoc(
           return;
         }
         case 'clients': {
-          const dadosObj = normalizeJsonDados(finalPayload.dados);
+          const rawDadosObj = normalizeJsonDados(finalPayload.dados);
           const arquivosArr = Array.isArray(finalPayload.arquivos)
             ? finalPayload.arquivos
-            : Array.isArray(dadosObj.arquivos)
-              ? dadosObj.arquivos
+            : Array.isArray(rawDadosObj.arquivos)
+              ? rawDadosObj.arquivos
               : [];
+          const dadosObj = stripArquivosFromDados(rawDadosObj);
           const values = {
             id,
             cpf: String(finalPayload.cpf || dadosObj.cpf || ''),
@@ -685,11 +701,67 @@ function createCollectionRef(
       return refObj;
     },
     get: async () => {
-      let rows = await readAllCollectionDocs(collectionPath);
+      const parts = collectionPath.split('/').filter(Boolean);
+      const remainingFilters: FilterClause[] = [...filters];
+      let rows: Array<{ id: string; data: Record<string, any> }> | null = null;
 
-      if (filters.length > 0) {
+      // Push down indexed / top-level equality filters directly to PostgreSQL
+      if (parts.length === 1 && parts[0] === 'clients' && filters.length > 0) {
+        const cpfFilter = filters.find((f) => f.field === 'cpf' && f.op === '==');
+        if (cpfFilter) {
+          const matched = await db
+            .select()
+            .from(clients)
+            .where(eq(clients.cpf, String(cpfFilter.value ?? '')));
+          rows = matched.map((r) => ({ id: r.id, data: mapClientRowToDoc(r) }));
+        }
+      } else if (parts.length === 1 && parts[0] === 'push_sent_logs' && filters.length > 0) {
+        const dateFilter = filters.find((f) => f.field === 'dateISO' && f.op === '==');
+        if (dateFilter) {
+          const matched = await db
+            .select()
+            .from(pushSentLogs)
+            .where(eq(pushSentLogs.dateISO, String(dateFilter.value ?? '')));
+          rows = matched.map((r) => ({
+            id: r.id,
+            data: { id: r.id, dateISO: r.dateISO, sentAt: r.sentAt },
+          }));
+        }
+      } else if (parts.length === 1 && parts[0] === 'whatsapp_schedule_logs' && filters.length > 0) {
+        const dateFilter = filters.find((f) => f.field === 'dateISO' && f.op === '==');
+        const statusFilter = filters.find((f) => f.field === 'status' && f.op === '==');
+        const conds: any[] = [];
+        if (dateFilter) conds.push(eq(whatsappScheduleLogs.dateISO, String(dateFilter.value ?? '')));
+        if (statusFilter) conds.push(eq(whatsappScheduleLogs.status, String(statusFilter.value ?? '')));
+        if (conds.length > 0) {
+          const matched = await db
+            .select()
+            .from(whatsappScheduleLogs)
+            .where(conds.length === 1 ? conds[0] : and(...conds));
+          rows = matched.map((r) => ({ id: r.id, data: { ...(r.data || {}), id: r.id } }));
+        }
+      } else if (parts.length === 3 && parts[0] === 'chats' && parts[2] === 'messages') {
+        const clientId = parts[1];
+        const senderFilter = filters.find((f) => f.field === 'sender' && f.op === '==');
+        const readFilter = filters.find((f) => f.field === 'read' && f.op === '==');
+        const conds: any[] = [eq(chatMessages.clientId, clientId)];
+        if (senderFilter) conds.push(eq(chatMessages.sender, String(senderFilter.value ?? '')));
+        if (readFilter) conds.push(eq(chatMessages.read, Boolean(readFilter.value)));
+        const matched = await db
+          .select()
+          .from(chatMessages)
+          .where(conds.length === 1 ? conds[0] : and(...conds))
+          .orderBy(asc(chatMessages.timestamp));
+        rows = matched.map((r) => ({ id: r.id, data: mapChatMessageRowToDoc(r) }));
+      }
+
+      if (rows === null) {
+        rows = await readAllCollectionDocs(collectionPath);
+      }
+
+      if (remainingFilters.length > 0) {
         rows = rows.filter((row) =>
-          filters.every((f) => {
+          remainingFilters.every((f) => {
             const val = row.data[f.field];
             if (f.op === '==') return val === f.value;
             if (f.op === '!=') return val !== f.value;
@@ -731,9 +803,230 @@ function createCollectionRef(
   };
 }
 
+async function readClientsLightweight(): Promise<Array<{ id: string; data: Record<string, any> }>> {
+  const pool = createPool();
+  const res = await pool.query(`
+    SELECT
+      id,
+      cpf,
+      nome_completo,
+      data_cadastro,
+      data_atualizacao_dados,
+      ficha_visualizada,
+      (dados - 'arquivos') AS dados,
+      COALESCE(
+        (
+          SELECT jsonb_agg(
+            jsonb_strip_nulls(
+              jsonb_build_object(
+                'name', elem->>'name',
+                'type', elem->>'type',
+                'categoria', elem->>'categoria',
+                'category', elem->>'category',
+                'hasAttachment', (COALESCE(elem->>'url', '') <> '' OR COALESCE(elem->>'preview', '') <> ''),
+                'url', CASE WHEN COALESCE(elem->>'url', '') LIKE 'http%' THEN elem->>'url' ELSE NULL END
+              )
+            )
+          )
+          FROM jsonb_array_elements(
+            CASE WHEN jsonb_typeof(arquivos) = 'array' THEN arquivos ELSE '[]'::jsonb END
+          ) AS elem
+        ),
+        '[]'::jsonb
+      ) AS arquivos_meta
+    FROM clients
+  `);
+  return res.rows.map((r: any) => ({
+    id: r.id,
+    data: mapClientRowToDoc({
+      id: r.id,
+      cpf: r.cpf,
+      nomeCompleto: r.nome_completo,
+      dataCadastro: r.data_cadastro,
+      dataAtualizacaoDados: r.data_atualizacao_dados,
+      fichaVisualizada: Boolean(r.ficha_visualizada),
+      arquivos: Array.isArray(r.arquivos_meta) ? r.arquivos_meta : [],
+      dados: r.dados && typeof r.dados === 'object' ? r.dados : {},
+    }),
+  }));
+}
+
+async function readSingleClientLightweight(id: string): Promise<Record<string, any> | null> {
+  const pool = createPool();
+  const res = await pool.query(
+    `
+    SELECT
+      id,
+      cpf,
+      nome_completo,
+      data_cadastro,
+      data_atualizacao_dados,
+      ficha_visualizada,
+      (dados - 'arquivos') AS dados,
+      COALESCE(
+        (
+          SELECT jsonb_agg(
+            jsonb_strip_nulls(
+              jsonb_build_object(
+                'name', elem->>'name',
+                'type', elem->>'type',
+                'categoria', elem->>'categoria',
+                'category', elem->>'category',
+                'hasAttachment', (COALESCE(elem->>'url', '') <> '' OR COALESCE(elem->>'preview', '') <> ''),
+                'url', CASE WHEN COALESCE(elem->>'url', '') LIKE 'http%' THEN elem->>'url' ELSE NULL END
+              )
+            )
+          )
+          FROM jsonb_array_elements(
+            CASE WHEN jsonb_typeof(arquivos) = 'array' THEN arquivos ELSE '[]'::jsonb END
+          ) AS elem
+        ),
+        '[]'::jsonb
+      ) AS arquivos_meta
+    FROM clients
+    WHERE id = $1
+    LIMIT 1
+    `,
+    [id],
+  );
+  const r = res.rows[0];
+  if (!r) return null;
+  return mapClientRowToDoc({
+    id: r.id,
+    cpf: r.cpf,
+    nomeCompleto: r.nome_completo,
+    dataCadastro: r.data_cadastro,
+    dataAtualizacaoDados: r.data_atualizacao_dados,
+    fichaVisualizada: Boolean(r.ficha_visualizada),
+    arquivos: Array.isArray(r.arquivos_meta) ? r.arquivos_meta : [],
+    dados: r.dados && typeof r.dados === 'object' ? r.dados : {},
+  });
+}
+
+async function writeClientDocPreserveArquivos(
+  id: string,
+  payload: Record<string, any>,
+): Promise<boolean> {
+  const rawDadosObj = normalizeJsonDados(payload.dados);
+  const dadosObj = stripArquivosFromDados(rawDadosObj);
+  const cpfVal = String(payload.cpf || dadosObj.cpf || '');
+  const nomeVal = String(
+    payload.nomeCompleto ||
+      dadosObj.nomeCompleto ||
+      (id === 'admin-transactions' ? 'Admin Transactions' : 'Cliente'),
+  );
+  const dataCadVal = String(payload.dataCadastro || dadosObj.dataCadastro || '');
+  const dataAtuVal = String(
+    payload.dataAtualizacaoDados || dadosObj.dataAtualizacaoDados || '',
+  );
+  const fichaVal = Boolean(
+    payload.fichaVisualizada ?? dadosObj.fichaVisualizada ?? false,
+  );
+
+  const updated = await db
+    .update(clients)
+    .set({
+      cpf: cpfVal,
+      nomeCompleto: nomeVal,
+      dataCadastro: dataCadVal,
+      dataAtualizacaoDados: dataAtuVal,
+      fichaVisualizada: fichaVal,
+      dados: dadosObj,
+      updatedAt: new Date(),
+    })
+    .where(eq(clients.id, id))
+    .returning({ id: clients.id });
+
+  return updated.length > 0;
+}
+
+async function fastConfirmClientDataUpdateInPg(
+  id: string,
+  nowISO: string,
+): Promise<Record<string, any> | null> {
+  const pool = createPool();
+  const res = await pool.query(
+    `
+    UPDATE clients
+    SET
+      data_atualizacao_dados = $1,
+      dados = jsonb_set(COALESCE(dados, '{}'::jsonb) - 'arquivos', '{dataAtualizacaoDados}', to_jsonb($1::text), true),
+      updated_at = NOW()
+    WHERE id = $2
+    RETURNING
+      id,
+      cpf,
+      nome_completo,
+      data_cadastro,
+      data_atualizacao_dados,
+      ficha_visualizada,
+      (dados - 'arquivos') AS dados
+    `,
+    [nowISO, id],
+  );
+  const r = res.rows[0];
+  if (!r) return null;
+  return mapClientRowToDoc({
+    id: r.id,
+    cpf: r.cpf,
+    nomeCompleto: r.nome_completo,
+    dataCadastro: r.data_cadastro,
+    dataAtualizacaoDados: r.data_atualizacao_dados,
+    fichaVisualizada: Boolean(r.ficha_visualizada),
+    arquivos: [],
+    dados: r.dados && typeof r.dados === 'object' ? r.dados : {},
+  });
+}
+
+async function fastMarkClientFichaViewedInPg(id: string): Promise<boolean> {
+  const updated = await db
+    .update(clients)
+    .set({
+      fichaVisualizada: true,
+      dados: sql`jsonb_set(COALESCE(${clients.dados}, '{}'::jsonb) - 'arquivos', '{fichaVisualizada}', 'true'::jsonb, true)`,
+      updatedAt: new Date(),
+    })
+    .where(eq(clients.id, id))
+    .returning({ id: clients.id });
+  return updated.length > 0;
+}
+
+async function runClientDbMaintenance(): Promise<void> {
+  const pool = createPool();
+  try {
+    await pool.query(`
+      CREATE INDEX IF NOT EXISTS clients_cpf_idx ON clients (cpf);
+      CREATE INDEX IF NOT EXISTS chat_messages_client_id_idx ON chat_messages (client_id);
+      CREATE INDEX IF NOT EXISTS whatsapp_schedule_logs_date_idx ON whatsapp_schedule_logs (date_iso);
+      CREATE INDEX IF NOT EXISTS push_sent_logs_date_idx ON push_sent_logs (date_iso);
+    `);
+  } catch {
+    // App DB role may not own tables in managed Cloud SQL; ignore index creation errors
+  }
+  // Remove duplicated arquivos from dados JSONB while preserving arquivos column if empty
+  await pool.query(`
+    UPDATE clients
+    SET
+      arquivos = CASE
+        WHEN jsonb_array_length(COALESCE(arquivos, '[]'::jsonb)) = 0
+         AND jsonb_typeof(dados->'arquivos') = 'array'
+        THEN dados->'arquivos'
+        ELSE arquivos
+      END,
+      dados = dados - 'arquivos'
+    WHERE dados ? 'arquivos';
+  `);
+}
+
 export function createCloudSqlDbAdapter() {
   return {
     isCloudSql: true,
+    readClientsLightweight,
+    readSingleClientLightweight,
+    writeClientDocPreserveArquivos,
+    fastConfirmClientDataUpdate: fastConfirmClientDataUpdateInPg,
+    fastMarkClientFichaViewed: fastMarkClientFichaViewedInPg,
+    runClientDbMaintenance,
     collection: (pathSegment: string) => createCollectionRef(pathSegment),
     doc: (docPath: string) => createDocRef(docPath),
     batch: () => {

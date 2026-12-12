@@ -955,10 +955,36 @@ export default function App() {
   const clientMutationQueuesRef = useRef<Map<string, Promise<any>>>(new Map());
   const activeClientWritesRef = useRef<Map<string, number>>(new Map());
   const clientSaveEpochRef = useRef<Map<string, number>>(new Map());
+  const lastLocalClientSaveRef = useRef<Map<string, number>>(new Map());
   const clientsFetchSeqRef = useRef(0);
   const settingsSaveQueueRef = useRef<Promise<any>>(Promise.resolve());
   const [savingNotesKey, setSavingNotesKey] = useState<string | null>(null);
   const [savedNotesKey, setSavedNotesKey] = useState<string | null>(null);
+  const [confirmModalSubmitting, setConfirmModalSubmitting] = useState(false);
+  const [isConfirmingCongelamento, setIsConfirmingCongelamento] = useState(false);
+  const isConfirmingCongelamentoRef = useRef(false);
+  const busyActionKeysRef = useRef<Set<string>>(new Set());
+  const [busyActionKeys, setBusyActionKeys] = useState<Record<string, boolean>>({});
+
+  const runWithBusyKey = async <T,>(
+    key: string,
+    fn: () => Promise<T>,
+  ): Promise<T | undefined> => {
+    if (busyActionKeysRef.current.has(key)) return undefined;
+    busyActionKeysRef.current.add(key);
+    setBusyActionKeys((prev) => ({ ...prev, [key]: true }));
+    try {
+      return await fn();
+    } finally {
+      busyActionKeysRef.current.delete(key);
+      setBusyActionKeys((prev) => {
+        if (!prev[key]) return prev;
+        const next = { ...prev };
+        delete next[key];
+        return next;
+      });
+    }
+  };
 
   const bumpClientSaveEpoch = (clientId: string) => {
     if (!clientId) return;
@@ -966,6 +992,65 @@ export default function App() {
       clientId,
       (clientSaveEpochRef.current.get(clientId) || 0) + 1,
     );
+  };
+
+  const markLocalClientSaved = (clientId: string) => {
+    if (!clientId) return;
+    lastLocalClientSaveRef.current.set(clientId, Date.now());
+  };
+
+  const handleAdminAuthFailure = (status: number, bodyText?: string) => {
+    if (
+      adminTokenRef.current &&
+      (status === 401 ||
+        (status === 403 &&
+          (!bodyText ||
+            /ADMIN_SESSION_INVALID|Acesso negado|Não autorizado/i.test(bodyText))))
+    ) {
+      adminTokenRef.current = "";
+      setAdminToken("");
+      toast.error(
+        "Sua sessão de administrador expirou. Faça login novamente para confirmar.",
+      );
+      return true;
+    }
+    return false;
+  };
+
+  const preserveLoadedAttachments = (clientObj: any, fallbackSource?: any) => {
+    if (!clientObj || typeof clientObj !== "object") return clientObj;
+    const source =
+      fallbackSource ||
+      (selectedClientRef.current?.id === clientObj.id
+        ? selectedClientRef.current
+        : null) ||
+      clientsRef.current.find((c) => c.id === clientObj.id);
+    if (
+      source &&
+      Array.isArray(source.arquivos) &&
+      source.arquivos.some((a: any) => a?.url) &&
+      (!Array.isArray(clientObj.arquivos) ||
+        clientObj.arquivos.length === 0 ||
+        !clientObj.arquivos.some((a: any) => a?.url))
+    ) {
+      return { ...clientObj, arquivos: source.arquivos };
+    }
+    return clientObj;
+  };
+
+  const prepareClientLitePutPayload = (clientObj: any) => {
+    const liteArquivos = Array.isArray(clientObj?.arquivos)
+      ? clientObj.arquivos.map((a: any) => {
+          if (!a || typeof a !== "object") return a;
+          const { url: _u, preview: _p, ...meta } = a;
+          return { ...meta, hasAttachment: Boolean(a.url || a.hasAttachment) };
+        })
+      : [];
+    return {
+      ...clientObj,
+      arquivos: liteArquivos,
+      _preserveExistingAttachments: true,
+    };
   };
 
   const runSerializedClientMutation = <T,>(
@@ -1002,13 +1087,14 @@ export default function App() {
   const fetchLatestClientFresh = async (
     clientId: string,
     tokenOverride?: string,
+    lite: boolean = true,
   ) => {
     const activeToken =
       tokenOverride !== undefined
         ? tokenOverride
         : adminTokenRef.current || clientTokenRef.current;
     const res = await fetch(
-      `/api/clients/${encodeURIComponent(clientId)}?_t=${Date.now()}`,
+      `/api/clients/${encodeURIComponent(clientId)}?${lite ? "lite=1&" : ""}_t=${Date.now()}`,
       {
         headers: activeToken
           ? { Authorization: `Bearer ${activeToken}` }
@@ -1017,7 +1103,16 @@ export default function App() {
       },
     );
     if (!res.ok) {
-      throw new Error(`Failed to fetch latest client data (${res.status})`);
+      const errText = await res.text().catch(() => "");
+      handleAdminAuthFailure(res.status, errText);
+      let parsedMsg = errText;
+      try {
+        const parsed = JSON.parse(errText);
+        if (parsed?.error) parsedMsg = parsed.error;
+      } catch {}
+      throw new Error(
+        parsedMsg || `Failed to fetch latest client data (${res.status})`,
+      );
     }
     return await res.json();
   };
@@ -1046,6 +1141,9 @@ export default function App() {
         body: JSON.stringify(payload),
       });
       const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        handleAdminAuthFailure(res.status, data?.error || data?.code);
+      }
       return { ok: res.ok, data, payload, status: res.status };
     };
     const next = settingsSaveQueueRef.current.then(run, run);
@@ -1056,15 +1154,29 @@ export default function App() {
   const updateClientWithUndo = async (
     updatedClient: any,
     actionName: string,
+    options?: { attachmentsModified?: boolean },
   ) => {
     const currentList = clientsRef.current;
     const currentSelected = selectedClientRef.current;
-    const previousClientState =
+    const previousClientStateRaw =
       currentList.find((c) => c.id === updatedClient.id) ||
       (currentSelected?.id === updatedClient.id ? currentSelected : null);
+    const previousClientState = previousClientStateRaw
+      ? preserveLoadedAttachments(previousClientStateRaw, currentSelected)
+      : null;
 
-    const payloadClient = { ...updatedClient };
+    const attachmentsModified = Boolean(options?.attachmentsModified);
+    const localDisplayClient = preserveLoadedAttachments(
+      { ...updatedClient },
+      previousClientState || currentSelected,
+    );
+
+    const payloadClient = attachmentsModified
+      ? { ...localDisplayClient }
+      : prepareClientLitePutPayload(localDisplayClient);
+
     if (
+      attachmentsModified &&
       Array.isArray(previousClientState?.arquivos) &&
       previousClientState.arquivos.length > 0 &&
       Array.isArray(payloadClient.arquivos)
@@ -1105,34 +1217,42 @@ export default function App() {
       );
 
       if (res.ok) {
-        bumpClientSaveEpoch(payloadClient.id);
-        if (currentSelected?.id === payloadClient.id) {
-          selectedClientRef.current = payloadClient;
-          setSelectedClient(payloadClient);
+        bumpClientSaveEpoch(localDisplayClient.id);
+        markLocalClientSaved(localDisplayClient.id);
+        if (currentSelected?.id === localDisplayClient.id) {
+          selectedClientRef.current = localDisplayClient;
+          setSelectedClient(localDisplayClient);
         }
         if (adminTokenRef.current) {
           clientsRef.current = clientsRef.current.map((c) =>
-            c.id === payloadClient.id ? payloadClient : c,
+            c.id === localDisplayClient.id ? localDisplayClient : c,
           );
           setClients((prev) =>
-            prev.map((c) => (c.id === payloadClient.id ? payloadClient : c)),
+            prev.map((c) => (c.id === localDisplayClient.id ? localDisplayClient : c)),
           );
         }
 
         if (previousClientState) {
           triggerUndo(actionName, async () => {
             await runSerializedClientMutation(previousClientState.id, async () => {
+              const revertPayload = attachmentsModified
+                ? previousClientState
+                : prepareClientLitePutPayload(previousClientState);
+              const revertToken = adminTokenRef.current || clientTokenRef.current;
+              const revertHeaders: any = { "Content-Type": "application/json" };
+              if (revertToken) revertHeaders["Authorization"] = `Bearer ${revertToken}`;
               const revertRes = await fetch(
                 `/api/clients/${encodeURIComponent(previousClientState.id)}?action=revert`,
                 {
                   method: "PUT",
-                  headers,
+                  headers: revertHeaders,
                   cache: "no-store",
-                  body: JSON.stringify(previousClientState),
+                  body: JSON.stringify(revertPayload),
                 },
               );
               if (revertRes.ok) {
                 bumpClientSaveEpoch(previousClientState.id);
+                markLocalClientSaved(previousClientState.id);
                 if (selectedClientRef.current?.id === previousClientState.id) {
                   selectedClientRef.current = previousClientState;
                   setSelectedClient(previousClientState);
@@ -1152,14 +1272,21 @@ export default function App() {
         }
         return true;
       } else {
-        const text = await res.text();
+        const text = await res.text().catch(() => "");
         console.error("updateClientWithUndo failed:", res.status, text);
-        toast.error(`Falha no servidor (${res.status}): ${text}`);
+        if (!handleAdminAuthFailure(res.status, text)) {
+          let errMessage = text;
+          try {
+            const parsed = JSON.parse(text);
+            if (parsed?.error) errMessage = parsed.error;
+          } catch {}
+          toast.error(`Falha no servidor (${res.status}): ${errMessage || "tente novamente"}`);
+        }
       }
       return false;
     } catch (error: any) {
       console.error(`Error during ${actionName}:`, error);
-      toast.error(`Erro de rede ou cliente: ${error.message}`);
+      toast.error(`Erro de rede ao salvar: ${error.message}`);
       return false;
     }
   };
@@ -1369,7 +1496,11 @@ export default function App() {
     if (adminToken && client?.id) {
       const epochBefore = clientSaveEpochRef.current.get(client.id) || 0;
       try {
-        const fullClient = await fetchLatestClientFresh(client.id, adminToken);
+        const fullClient = await fetchLatestClientFresh(
+          client.id,
+          adminToken,
+          false,
+        );
         const epochAfter = clientSaveEpochRef.current.get(client.id) || 0;
         if (
           !activeClientWritesRef.current.has(client.id) &&
@@ -1390,7 +1521,7 @@ export default function App() {
     message: React.ReactNode;
     confirmText?: string;
     cancelText?: string;
-    onConfirm: () => void;
+    onConfirm: () => void | Promise<void>;
     type?: "danger" | "warning" | "info";
   } | null>(null);
   const [isEditingClientData, setIsEditingClientData] = useState(false);
@@ -1448,22 +1579,33 @@ export default function App() {
   React.useEffect(() => {
     const handleConfirmarCongelamento = async () => {
       if (!congelarModal || !selectedClient) return;
+      if (isConfirmingCongelamentoRef.current) return;
+      isConfirmingCongelamentoRef.current = true;
+      setIsConfirmingCongelamento(true);
       const targetClientId = selectedClient.id;
       const { simIndex, meses, jurosMensal } = congelarModal;
       try {
         await runSerializedClientMutation(targetClientId, async () => {
-          const latestClient = await fetchLatestClientFresh(targetClientId, adminToken);
+          const latestClient = await fetchLatestClientFresh(
+            targetClientId,
+            adminTokenRef.current,
+          );
           const clientSimulacoes =
             latestClient.simulacoes ||
             (latestClient.simulacao ? [latestClient.simulacao] : []);
           const updatedSimulacoes = [...clientSimulacoes];
           const sim = updatedSimulacoes[simIndex];
+          if (!sim) {
+            setCongelarModal(null);
+            toast.error("Empréstimo não encontrado.");
+            return;
+          }
 
           let parcelas = [...(sim.parcelas || [])];
           const unpaidParcelas = parcelas.filter((p: any) => !p.paga);
 
           if (unpaidParcelas.length === 0) {
-            alert("Não há parcelas pendentes para congelar.");
+            toast.warning("Não há parcelas pendentes para congelar.");
             setCongelarModal(null);
             return;
           }
@@ -1510,10 +1652,10 @@ export default function App() {
             parcelas: parcelas,
           };
 
-          const updatedClient = {
+          const updatedClient = preserveLoadedAttachments({
             ...latestClient,
             simulacoes: updatedSimulacoes,
-          };
+          });
 
           const success = await updateClientWithUndo(
             updatedClient,
@@ -1526,11 +1668,16 @@ export default function App() {
             setSelectedClient(updatedClient);
             setCongelarModal(null);
             toast.success("Empréstimo congelado com sucesso!");
-          } else throw new Error("Update falhou");
+          } else {
+            throw new Error("Update falhou");
+          }
         });
       } catch (error) {
         console.error("Erro ao congelar empréstimo:", error);
-        toast.error("Erro ao congelar empréstimo");
+        toast.error("Erro ao congelar empréstimo. Tente novamente.");
+      } finally {
+        isConfirmingCongelamentoRef.current = false;
+        setIsConfirmingCongelamento(false);
       }
     };
 
@@ -3124,9 +3271,11 @@ export default function App() {
       );
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
-        toast.error(
-          data.error || "Não foi possível confirmar a atualização cadastral.",
-        );
+        if (!handleAdminAuthFailure(res.status, data?.error || data?.code)) {
+          toast.error(
+            data.error || "Não foi possível confirmar a atualização cadastral.",
+          );
+        }
         return;
       }
       const updatedDate = data.dataAtualizacaoDados || getLocalISODateTime();
@@ -3529,14 +3678,14 @@ export default function App() {
         }
 
         if (adminToken) {
-          const clientsRes = await fetch(`/api/clients?fresh=1&_t=${Date.now()}`, {
+          const clientsRes = await fetch(`/api/clients?_t=${Date.now()}`, {
             headers: { Authorization: `Bearer ${adminToken}` },
             cache: "no-store",
           });
           if (clientsRes.ok) {
             const clientsData = await clientsRes.json();
             setClients(clientsData);
-          } else {
+          } else if (clientsRes.status === 401 || clientsRes.status === 403) {
             setAdminToken("");
           }
           fetchChats();
@@ -4157,21 +4306,93 @@ export default function App() {
 
   useEffect(() => {
     let isSyncingClient = false;
-    const handleUpdateClients = async () => {
+    const handleUpdateClients = async (evt?: Event) => {
       const currentAdminToken = adminTokenRef.current;
       const currentView = viewRef.current;
       const currentSelected = selectedClientRef.current;
       const currentClientToken = clientTokenRef.current;
+      const eventClientId = (evt as CustomEvent<{ clientId?: string }> | undefined)
+        ?.detail?.clientId;
 
       if (currentAdminToken) {
+        if (eventClientId) {
+          const savedAt = lastLocalClientSaveRef.current.get(eventClientId) || 0;
+          if (
+            Date.now() - savedAt < 3500 &&
+            !activeClientWritesRef.current.has(eventClientId)
+          ) {
+            return;
+          }
+          const startEp = clientSaveEpochRef.current.get(eventClientId) || 0;
+          try {
+            const oneRes = await fetch(
+              `/api/clients/${encodeURIComponent(eventClientId)}?lite=1&_t=${Date.now()}`,
+              {
+                headers: { Authorization: `Bearer ${currentAdminToken}` },
+                cache: "no-store",
+              },
+            );
+            if (!oneRes.ok) {
+              if (oneRes.status === 401 || oneRes.status === 403) {
+                handleAdminAuthFailure(oneRes.status);
+              }
+              return;
+            }
+            const incoming = await oneRes.json();
+            const nowEp = clientSaveEpochRef.current.get(eventClientId) || 0;
+            if (
+              activeClientWritesRef.current.has(eventClientId) ||
+              nowEp !== startEp
+            ) {
+              return;
+            }
+            setClients((prev) => {
+              const exists = prev.some((c: any) => c.id === incoming.id);
+              const next = exists
+                ? prev.map((c: any) =>
+                    c.id === incoming.id
+                      ? preserveLoadedAttachments(incoming, c)
+                      : c,
+                  )
+                : [incoming, ...prev];
+              return next;
+            });
+            const latestSelected = selectedClientRef.current;
+            const isEditingSelNotes =
+              typeof document !== "undefined" &&
+              (document.activeElement as HTMLElement | null)?.getAttribute?.(
+                "data-notes-client-id",
+              ) === eventClientId;
+            if (
+              latestSelected?.id === eventClientId &&
+              (currentView === "admin_dashboard" || currentView === "admin") &&
+              !isEditingSelNotes
+            ) {
+              setSelectedClient(
+                preserveLoadedAttachments(incoming, latestSelected),
+              );
+            }
+            return;
+          } catch (error) {
+            console.error("Erro ao atualizar cliente:", error);
+            return;
+          }
+        }
+
         const fetchSeq = ++clientsFetchSeqRef.current;
         const startEpochs = new Map(clientSaveEpochRef.current);
         try {
-          const clientsRes = await fetch(`/api/clients?fresh=1&_t=${Date.now()}`, {
+          const clientsRes = await fetch(`/api/clients?_t=${Date.now()}`, {
             headers: { Authorization: `Bearer ${currentAdminToken}` },
             cache: "no-store",
           });
-          if (clientsRes.ok && fetchSeq === clientsFetchSeqRef.current) {
+          if (!clientsRes.ok) {
+            if (clientsRes.status === 401 || clientsRes.status === 403) {
+              handleAdminAuthFailure(clientsRes.status);
+            }
+            return;
+          }
+          if (fetchSeq === clientsFetchSeqRef.current) {
             const clientsData = await clientsRes.json();
             const currentById = new Map(
               clientsRef.current.map((c: any) => [c.id, c]),
@@ -4213,15 +4434,9 @@ export default function App() {
                   (c: any) => c.id === latestSelected.id,
                 );
                 if (updatedSelected) {
-                  const preservedArquivos =
-                    Array.isArray(latestSelected.arquivos) &&
-                    latestSelected.arquivos.some((a: any) => a?.url)
-                      ? latestSelected.arquivos
-                      : updatedSelected.arquivos;
-                  setSelectedClient({
-                    ...updatedSelected,
-                    arquivos: preservedArquivos,
-                  });
+                  setSelectedClient(
+                    preserveLoadedAttachments(updatedSelected, latestSelected),
+                  );
                 }
               }
             }
@@ -5389,15 +5604,19 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
           const latestClient = await fetchLatestClientFresh(
             selectedClient.id,
             activeToken,
+            false,
           );
+          const editedArquivos = Array.isArray(formData.arquivos)
+            ? formData.arquivos
+            : latestClient.arquivos || [];
           clientToSave = {
             ...latestClient,
             ...formData,
             dataAtualizacaoDados: editDataTimestamp,
             arquivos:
               fileUrls.length > 0
-                ? [...(latestClient.arquivos || []), ...fileUrls]
-                : latestClient.arquivos,
+                ? [...editedArquivos, ...fileUrls]
+                : editedArquivos,
           };
         }
 
@@ -5427,6 +5646,10 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
           } catch (e) {
             errorMsg = `Status ${response.status}`;
           }
+          if (handleAdminAuthFailure(response.status, errorData?.error || errorMsg)) {
+            setIsSubmitting(false);
+            return;
+          }
           if ((response.status === 409 || errorData?.code === "CPF_EXISTS") && !isEditingClientData && !adminToken) {
             const digits = String(formData.cpf || "").replace(/\D/g, "").slice(0, 11);
             const formattedCpf =
@@ -5453,6 +5676,7 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
 
         if (isEditingClientData) {
           bumpClientSaveEpoch(selectedClient.id);
+          markLocalClientSaved(selectedClient.id);
           setClients((prev) =>
             prev.map((c) => (c.id === selectedClient.id ? clientToSave : c)),
           );
@@ -5833,7 +6057,10 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
           });
         }
 
-        const updatedClient = { ...latestClient, simulacoes: updatedSimulacoes };
+        const updatedClient = preserveLoadedAttachments({
+          ...latestClient,
+          simulacoes: updatedSimulacoes,
+        });
 
         const res = await fetch(`/api/clients/${updatedClient.id}`, {
           method: "PUT",
@@ -5842,13 +6069,14 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
             ...(activeToken ? { Authorization: `Bearer ${activeToken}` } : {}),
           },
           cache: "no-store",
-          body: JSON.stringify(updatedClient),
+          body: JSON.stringify(prepareClientLitePutPayload(updatedClient)),
         });
         if (!res.ok) {
           const errData = await res.json().catch(() => ({}));
           throw new Error(errData.error || "Failed to update client");
         }
         bumpClientSaveEpoch(updatedClient.id);
+        markLocalClientSaved(updatedClient.id);
         setSelectedClient(updatedClient);
         setClients((prev) =>
           prev.map((c) => (c.id === updatedClient.id ? updatedClient : c)),
@@ -5897,7 +6125,10 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
             `\n[${getLocalISODateTime()}] Cancelado pelo próprio cliente durante a análise.`,
         };
 
-        const updatedClient = { ...latestClient, simulacoes: updatedSimulacoes };
+        const updatedClient = preserveLoadedAttachments({
+          ...latestClient,
+          simulacoes: updatedSimulacoes,
+        });
 
         const res = await fetch(`/api/clients/${updatedClient.id}`, {
           method: "PUT",
@@ -5906,12 +6137,13 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
             ...(activeToken ? { Authorization: `Bearer ${activeToken}` } : {}),
           },
           cache: "no-store",
-          body: JSON.stringify(updatedClient),
+          body: JSON.stringify(prepareClientLitePutPayload(updatedClient)),
         });
 
         if (!res.ok) throw new Error("Failed to update client");
 
         bumpClientSaveEpoch(updatedClient.id);
+        markLocalClientSaved(updatedClient.id);
         setSelectedClient(updatedClient);
         setClients((prev) =>
           prev.map((c) => (c.id === updatedClient.id ? updatedClient : c)),
@@ -6451,21 +6683,25 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
 
               <div className="flex gap-3 w-full">
                 <button
+                  type="button"
+                  disabled={isConfirmingCongelamento}
                   onClick={() => setCongelarModal(null)}
-                  className="flex-1 bg-slate-100 hover:bg-slate-200 text-slate-700 font-medium py-3 px-4 rounded-xl transition-colors"
+                  className="flex-1 bg-slate-100 hover:bg-slate-200 disabled:opacity-50 text-slate-700 font-medium py-3 px-4 rounded-xl transition-colors"
                 >
                   Cancelar
                 </button>
                 <button
+                  type="button"
+                  disabled={isConfirmingCongelamento}
                   onClick={async () => {
-                    // Triggers the handleConfirmarCongelamento logic mapped below
+                    if (isConfirmingCongelamento) return;
                     window.dispatchEvent(
                       new CustomEvent("app:confirmar_congelamento"),
                     );
                   }}
-                  className="flex-1 bg-cyan-600 hover:bg-cyan-700 text-white font-medium py-3 px-4 rounded-xl transition-colors"
+                  className="flex-1 bg-cyan-600 hover:bg-cyan-700 disabled:opacity-60 text-white font-medium py-3 px-4 rounded-xl transition-colors"
                 >
-                  Confirmar
+                  {isConfirmingCongelamento ? "Salvando..." : "Confirmar"}
                 </button>
               </div>
             </div>
@@ -6927,17 +7163,25 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
             <div className="flex gap-3">
               <button
                 type="button"
+                disabled={confirmModalSubmitting}
                 onClick={() => setConfirmModal(null)}
-                className="flex-1 bg-slate-100 hover:bg-slate-200 text-slate-700 font-medium py-2.5 px-4 rounded-xl transition-colors"
+                className="flex-1 bg-slate-100 hover:bg-slate-200 disabled:opacity-50 text-slate-700 font-medium py-2.5 px-4 rounded-xl transition-colors"
               >
                 {confirmModal.cancelText || "Cancelar"}
               </button>
               <button
                 type="button"
-                onClick={() => {
-                  confirmModal.onConfirm();
+                disabled={confirmModalSubmitting}
+                onClick={async () => {
+                  if (confirmModalSubmitting) return;
+                  setConfirmModalSubmitting(true);
+                  try {
+                    await Promise.resolve(confirmModal.onConfirm());
+                  } finally {
+                    setConfirmModalSubmitting(false);
+                  }
                 }}
-                className={`flex-1 text-white font-medium py-2.5 px-4 rounded-xl transition-colors ${
+                className={`flex-1 text-white font-medium py-2.5 px-4 rounded-xl transition-colors disabled:opacity-60 ${
                   confirmModal.type === "danger"
                     ? "bg-red-500 hover:bg-red-600"
                     : confirmModal.type === "warning"
@@ -6945,7 +7189,9 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                       : "bg-blue-500 hover:bg-blue-600"
                 }`}
               >
-                {confirmModal.confirmText || "Confirmar"}
+                {confirmModalSubmitting
+                  ? "Confirmando..."
+                  : confirmModal.confirmText || "Confirmar"}
               </button>
             </div>
           </div>
@@ -9361,7 +9607,7 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
           await runSerializedClientMutation(targetClientId, async () => {
             const latestClient = await fetchLatestClientFresh(
               targetClientId,
-              adminToken,
+              adminTokenRef.current,
             );
 
             const latestSims =
@@ -9385,10 +9631,10 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
               quantidade: updatedParcelas.length.toString(),
             };
 
-            const updatedClient = {
+            const updatedClient = preserveLoadedAttachments({
               ...latestClient,
               simulacoes: updatedSimulacoes,
-            };
+            });
 
             const success = await updateClientWithUndo(
               updatedClient,
@@ -9408,6 +9654,8 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
         } catch (error) {
           console.error(`Error deleting ${itemType}:`, error);
           toast.error(`Erro ao excluir ${itemType}`);
+        } finally {
+          setConfirmModal(null);
         }
       },
     });
@@ -9421,60 +9669,62 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
   ) => {
     const targetClientId = clientIdOverride || selectedClient?.id;
     if (!targetClientId) return;
-    try {
-      await runSerializedClientMutation(targetClientId, async () => {
-        const latestClient = await fetchLatestClientFresh(
-          targetClientId,
-          adminToken,
-        );
-
-        const updatedSimulacoes = [
-          ...(latestClient.simulacoes ||
-            (latestClient.simulacao ? [latestClient.simulacao] : [])),
-        ];
-        const novasParcelas = [...(updatedSimulacoes[simIndex]?.parcelas || [])];
-        if (!novasParcelas[parcelaIndex]) return;
-
-        novasParcelas[parcelaIndex] = {
-          ...novasParcelas[parcelaIndex],
-          cobrarJurosApos7Dias,
-        };
-        updatedSimulacoes[simIndex] = {
-          ...updatedSimulacoes[simIndex],
-          parcelas: novasParcelas,
-        };
-
-        const updatedClient = {
-          ...latestClient,
-          simulacoes: updatedSimulacoes,
-        };
-
-        const success = await updateClientWithUndo(
-          updatedClient,
-          cobrarJurosApos7Dias
-            ? "Cobrar juros após 7 dias"
-            : "Não cobrar juros após 7 dias",
-        );
-        if (success) {
-          setClients((prev) =>
-            prev.map((c) => (c.id === latestClient.id ? updatedClient : c)),
+    await runWithBusyKey(`freeze:${targetClientId}:${simIndex}:${parcelaIndex}`, async () => {
+      try {
+        await runSerializedClientMutation(targetClientId, async () => {
+          const latestClient = await fetchLatestClientFresh(
+            targetClientId,
+            adminTokenRef.current,
           );
-          if (selectedClientRef.current?.id === latestClient.id) {
-            setSelectedClient(updatedClient);
-          }
-          toast.success(
+
+          const updatedSimulacoes = [
+            ...(latestClient.simulacoes ||
+              (latestClient.simulacao ? [latestClient.simulacao] : [])),
+          ];
+          const novasParcelas = [...(updatedSimulacoes[simIndex]?.parcelas || [])];
+          if (!novasParcelas[parcelaIndex]) return;
+
+          novasParcelas[parcelaIndex] = {
+            ...novasParcelas[parcelaIndex],
+            cobrarJurosApos7Dias,
+          };
+          updatedSimulacoes[simIndex] = {
+            ...updatedSimulacoes[simIndex],
+            parcelas: novasParcelas,
+          };
+
+          const updatedClient = preserveLoadedAttachments({
+            ...latestClient,
+            simulacoes: updatedSimulacoes,
+          });
+
+          const success = await updateClientWithUndo(
+            updatedClient,
             cobrarJurosApos7Dias
-              ? "Juros diários após os 7 dias ativados para esta parcela."
-              : "Sem cobrança de juros diários após os 7 dias para esta parcela.",
+              ? "Cobrar juros após 7 dias"
+              : "Não cobrar juros após 7 dias",
           );
-        } else {
-          throw new Error("Failed to update");
-        }
-      });
-    } catch (error) {
-      console.error("Error updating cobrarJurosApos7Dias:", error);
-      toast.error("Erro ao atualizar regra de juros após os 7 dias");
-    }
+          if (success) {
+            setClients((prev) =>
+              prev.map((c) => (c.id === latestClient.id ? updatedClient : c)),
+            );
+            if (selectedClientRef.current?.id === latestClient.id) {
+              setSelectedClient(updatedClient);
+            }
+            toast.success(
+              cobrarJurosApos7Dias
+                ? "Juros diários após os 7 dias ativados para esta parcela."
+                : "Sem cobrança de juros diários após os 7 dias para esta parcela.",
+            );
+          } else {
+            throw new Error("Failed to update");
+          }
+        });
+      } catch (error) {
+        console.error("Error updating cobrarJurosApos7Dias:", error);
+        toast.error("Erro ao atualizar regra de juros após os 7 dias");
+      }
+    });
   };
 
   const handleRemoveAbatimento = async (
@@ -9549,29 +9799,33 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
 
   const handleDeleteClient = async (id: string) => {
     const clientToDeleteData = clients.find((c) => c.id === id);
-    if (!clientToDeleteData) return;
+    if (!clientToDeleteData) {
+      setConfirmModal(null);
+      return;
+    }
 
     try {
       const res = await fetch(`/api/clients/${id}`, {
         method: "DELETE",
         headers: {
-          Authorization: `Bearer ${adminToken}`,
+          Authorization: `Bearer ${adminTokenRef.current}`,
         },
       });
 
       if (res.ok) {
+        markLocalClientSaved(id);
         setClients((prev) => prev.filter((c) => c.id !== id));
-        setConfirmModal(null);
-        if (selectedClient && selectedClient.id === id) {
+        if (selectedClientRef.current?.id === id) {
           setSelectedClient(null);
         }
+        toast.success("Cliente excluído com sucesso!");
 
         triggerUndo("Excluir Cliente", async () => {
           const revertRes = await fetch(`/api/clients/${id}/restore`, {
             method: "POST",
             headers: {
               "Content-Type": "application/json",
-              Authorization: `Bearer ${adminToken}`,
+              Authorization: `Bearer ${adminTokenRef.current}`,
             },
             body: JSON.stringify(clientToDeleteData),
           });
@@ -9582,21 +9836,27 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
           }
         });
       } else {
-        alert("Erro ao excluir cliente.");
+        const errText = await res.text().catch(() => "");
+        if (!handleAdminAuthFailure(res.status, errText)) {
+          toast.error("Erro ao excluir cliente.");
+        }
       }
     } catch (error) {
       console.error("Erro ao excluir cliente:", error);
-      alert("Erro ao excluir cliente.");
+      toast.error("Erro ao excluir cliente.");
+    } finally {
+      setConfirmModal(null);
     }
   };
 
   if (view === "admin_login" || (view === "admin" && !adminToken)) {
     const completeAdminEntry = async (token: string) => {
       skipNextAdminClientsFetchRef.current = true;
+      adminTokenRef.current = token;
       setAdminToken(token);
       setNeedsAdminSetup(false);
       const [clientsRes, settingsRes] = await Promise.all([
-        fetch(`/api/clients?fresh=1&_t=${Date.now()}`, {
+        fetch(`/api/clients?_t=${Date.now()}`, {
           headers: { Authorization: `Bearer ${token}` },
           cache: "no-store",
         }),
@@ -9608,6 +9868,11 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
       if (clientsRes.ok) {
         const clientsData = await clientsRes.json();
         setClients(clientsData);
+      } else if (clientsRes.status === 401 || clientsRes.status === 403) {
+        adminTokenRef.current = "";
+        setAdminToken("");
+        setLoginError("Sessão de administrador inválida. Tente entrar novamente.");
+        return;
       }
       if (settingsRes.ok) {
         const fullSettings = await settingsRes.json();
@@ -10352,81 +10617,83 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
         };
 
     const handleToggleLembretePago = async (item: any) => {
-      try {
-        await runSerializedClientMutation(item.clientId, async () => {
-          const latestClient = await fetchLatestClientFresh(
-            item.clientId,
-            adminToken,
-          );
+      await runWithBusyKey(`lembrete:${item.clientId}:${item.simIndex}:${item.parcelaIndex}`, async () => {
+        try {
+          await runSerializedClientMutation(item.clientId, async () => {
+            const latestClient = await fetchLatestClientFresh(
+              item.clientId,
+              adminTokenRef.current,
+            );
 
-          const updatedSimulacoes = [
-            ...(latestClient.simulacoes ||
-              (latestClient.simulacao ? [latestClient.simulacao] : [])),
-          ];
-          const targetSim = updatedSimulacoes[item.simIndex];
-          if (!targetSim || !Array.isArray(targetSim.parcelas)) {
-            throw new Error("Simulação não encontrada");
-          }
-          const novasParcelas = [...targetSim.parcelas];
-          const targetParcela = novasParcelas[item.parcelaIndex];
-          if (!targetParcela) {
-            throw new Error("Lembrete não encontrado");
-          }
+            const updatedSimulacoes = [
+              ...(latestClient.simulacoes ||
+                (latestClient.simulacao ? [latestClient.simulacao] : [])),
+            ];
+            const targetSim = updatedSimulacoes[item.simIndex];
+            if (!targetSim || !Array.isArray(targetSim.parcelas)) {
+              throw new Error("Simulação não encontrada");
+            }
+            const novasParcelas = [...targetSim.parcelas];
+            const targetParcela = novasParcelas[item.parcelaIndex];
+            if (!targetParcela) {
+              throw new Error("Lembrete não encontrado");
+            }
 
-          const isNowPaid = !Boolean(targetParcela.paga || targetParcela.status === "pago");
-          let computedDataPagamento: string | null = null;
-          if (isNowPaid) {
-            if (item.isVencido && targetParcela.dataVencimento) {
-              computedDataPagamento = targetParcela.dataVencimento;
+            const isNowPaid = !Boolean(targetParcela.paga || targetParcela.status === "pago");
+            let computedDataPagamento: string | null = null;
+            if (isNowPaid) {
+              if (item.isVencido && targetParcela.dataVencimento) {
+                computedDataPagamento = targetParcela.dataVencimento;
+              } else {
+                computedDataPagamento = getLocalISODateTime();
+              }
+            }
+
+            novasParcelas[item.parcelaIndex] = {
+              ...targetParcela,
+              paga: isNowPaid,
+              status: isNowPaid ? "pago" : "pendente",
+              dataPagamento: computedDataPagamento,
+            };
+
+            if (isNowPaid && item.isVencido) {
+              novasParcelas[item.parcelaIndex].valor = item.valorAtualizado;
+            }
+
+            updatedSimulacoes[item.simIndex] = {
+              ...targetSim,
+              parcelas: novasParcelas,
+            };
+
+            const updatedClient = preserveLoadedAttachments({
+              ...latestClient,
+              simulacoes: updatedSimulacoes,
+            });
+
+            const success = await updateClientWithUndo(
+              updatedClient,
+              `Marcar ${item.prazo === "abater" ? "Lembrete" : "Parcela"} como ${isNowPaid ? "Pago" : "Pendente"}`,
+            );
+
+            if (success) {
+              setClients((prev) =>
+                prev.map((c) => (c.id === latestClient.id ? updatedClient : c)),
+              );
+              if (selectedClientRef.current?.id === latestClient.id) {
+                setSelectedClient(updatedClient);
+              }
+              toast.success(
+                `${item.prazo === "abater" ? "Lembrete" : "Parcela"} marcado como ${isNowPaid ? "pago" : "pendente"}!`,
+              );
             } else {
-              computedDataPagamento = getLocalISODateTime();
+              throw new Error("Falha ao atualizar");
             }
-          }
-
-          novasParcelas[item.parcelaIndex] = {
-            ...targetParcela,
-            paga: isNowPaid,
-            status: isNowPaid ? "pago" : "pendente",
-            dataPagamento: computedDataPagamento,
-          };
-
-          if (isNowPaid && item.isVencido) {
-            novasParcelas[item.parcelaIndex].valor = item.valorAtualizado;
-          }
-
-          updatedSimulacoes[item.simIndex] = {
-            ...targetSim,
-            parcelas: novasParcelas,
-          };
-
-          const updatedClient = {
-            ...latestClient,
-            simulacoes: updatedSimulacoes,
-          };
-
-          const success = await updateClientWithUndo(
-            updatedClient,
-            `Marcar ${item.prazo === "abater" ? "Lembrete" : "Parcela"} como ${isNowPaid ? "Pago" : "Pendente"}`,
-          );
-
-          if (success) {
-            setClients((prev) =>
-              prev.map((c) => (c.id === latestClient.id ? updatedClient : c)),
-            );
-            if (selectedClientRef.current?.id === latestClient.id) {
-              setSelectedClient(updatedClient);
-            }
-            toast.success(
-              `${item.prazo === "abater" ? "Lembrete" : "Parcela"} marcado como ${isNowPaid ? "pago" : "pendente"}!`,
-            );
-          } else {
-            throw new Error("Falha ao atualizar");
-          }
-        });
-      } catch (error) {
-        console.error("Error toggling reminder payment:", error);
-        toast.error("Erro ao atualizar status de pagamento");
-      }
+          });
+        } catch (error) {
+          console.error("Error toggling reminder payment:", error);
+          toast.error("Erro ao atualizar status de pagamento");
+        }
+      });
     };
 
     const isFluxoTab = adminTab === "fluxo_caixa";
@@ -10857,15 +11124,18 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
               method: "PUT",
               headers: {
                 "Content-Type": "application/json",
-                Authorization: `Bearer ${adminToken}`,
+                Authorization: `Bearer ${adminTokenRef.current}`,
               },
               cache: "no-store",
-              body: JSON.stringify(updatedClient),
+              body: JSON.stringify(prepareClientLitePutPayload(updatedClient)),
             });
             if (!putRes.ok) {
+              const errText = await putRes.text().catch(() => "");
+              handleAdminAuthFailure(putRes.status, errText);
               throw new Error("Falha ao atualizar movimentação");
             }
             bumpClientSaveEpoch(updatedClient.id);
+            markLocalClientSaved(updatedClient.id);
             setClients((prev) =>
               prev.map((c) => (c.id === adminClient.id ? updatedClient : c)),
             );
@@ -11207,22 +11477,28 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
     };
 
     const saveClientUpdate = async (updatedClient: any) => {
-      const response = await fetch(`/api/clients/${updatedClient.id}`, {
+      const displayClient = preserveLoadedAttachments(updatedClient);
+      const response = await fetch(`/api/clients/${displayClient.id}`, {
         method: "PUT",
         headers: {
           "Content-Type": "application/json",
-          Authorization: `Bearer ${adminToken}`,
+          Authorization: `Bearer ${adminTokenRef.current}`,
         },
         cache: "no-store",
-        body: JSON.stringify(updatedClient),
+        body: JSON.stringify(prepareClientLitePutPayload(displayClient)),
       });
-      if (!response.ok) throw new Error("Failed to update");
-      bumpClientSaveEpoch(updatedClient.id);
+      if (!response.ok) {
+        const errText = await response.text().catch(() => "");
+        handleAdminAuthFailure(response.status, errText);
+        throw new Error("Failed to update");
+      }
+      bumpClientSaveEpoch(displayClient.id);
+      markLocalClientSaved(displayClient.id);
       setClients((prev) =>
-        prev.map((c) => (c.id === updatedClient.id ? updatedClient : c)),
+        prev.map((c) => (c.id === displayClient.id ? displayClient : c)),
       );
-      if (selectedClientRef.current?.id === updatedClient.id) {
-        setSelectedClient(updatedClient);
+      if (selectedClientRef.current?.id === displayClient.id) {
+        setSelectedClient(displayClient);
       }
     };
 
@@ -11477,11 +11753,10 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
         type: "danger",
         onConfirm: async () => {
           try {
-            toast.info("Iniciando exclusão...");
             await runSerializedClientMutation(targetClientId, async () => {
               const latestClient = await fetchLatestClientFresh(
                 targetClientId,
-                adminToken,
+                adminTokenRef.current,
               );
 
               const clientSimulacoes =
@@ -11495,10 +11770,10 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
               const updatedSimulacoes = [...clientSimulacoes];
               updatedSimulacoes.splice(simIndex, 1);
 
-              const updatedClient = {
+              const updatedClient = preserveLoadedAttachments({
                 ...latestClient,
                 simulacoes: updatedSimulacoes,
-              };
+              });
               delete updatedClient.simulacao;
 
               const success = await updateClientWithUndo(
@@ -11514,13 +11789,13 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                 prev.map((c) => (c.id === latestClient.id ? updatedClient : c)),
               );
               setSelectedClient(updatedClient);
-              setConfirmModal(null);
               toast.success("Empréstimo excluído com sucesso!");
             });
           } catch (error: any) {
             console.error("Error deleting simulacao:", error);
-            setConfirmModal(null);
             toast.error(`Erro ao excluir empréstimo: ${error.message}`);
+          } finally {
+            setConfirmModal(null);
           }
         },
       });
@@ -11537,59 +11812,61 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
 
       if (
         aprovar &&
-        (!simulacao.parcelas ||
+        (!simulacao?.parcelas ||
           (Array.isArray(simulacao.parcelas)
             ? simulacao.parcelas.length
             : 0) === 0)
       ) {
-        alert(
+        toast.warning(
           "Por favor, edite a simulação para definir a taxa de juros e gerar as parcelas antes de aprovar.",
         );
         return;
       }
 
-      try {
-        await runSerializedClientMutation(targetClientId, async () => {
-          const latestClient = await fetchLatestClientFresh(
-            targetClientId,
-            adminToken,
-          );
+      await runWithBusyKey(`approve:${targetClientId}:${simIndex}`, async () => {
+        try {
+          await runSerializedClientMutation(targetClientId, async () => {
+            const latestClient = await fetchLatestClientFresh(
+              targetClientId,
+              adminTokenRef.current,
+            );
 
-          const clientSimulacoes =
-            latestClient.simulacoes ||
-            (latestClient.simulacao ? [latestClient.simulacao] : []);
-          const updatedSimulacoes = [...clientSimulacoes];
-          updatedSimulacoes[simIndex] = {
-            ...updatedSimulacoes[simIndex],
-            status: aprovar ? "aprovado" : "reprovado",
-          };
+            const clientSimulacoes =
+              latestClient.simulacoes ||
+              (latestClient.simulacao ? [latestClient.simulacao] : []);
+            const updatedSimulacoes = [...clientSimulacoes];
+            updatedSimulacoes[simIndex] = {
+              ...updatedSimulacoes[simIndex],
+              status: aprovar ? "aprovado" : "reprovado",
+            };
 
-          const updatedClient = {
-            ...latestClient,
-            simulacoes: updatedSimulacoes,
-          };
+            const updatedClient = preserveLoadedAttachments({
+              ...latestClient,
+              simulacoes: updatedSimulacoes,
+            });
 
-          const success = await updateClientWithUndo(
-            updatedClient,
-            aprovar ? "Aprovar Empréstimo" : "Reprovar Empréstimo",
-          );
+            const success = await updateClientWithUndo(
+              updatedClient,
+              aprovar ? "Aprovar Empréstimo" : "Reprovar Empréstimo",
+            );
 
-          if (!success) {
-            throw new Error("Falha ao atualizar status no servidor");
-          }
+            if (!success) {
+              throw new Error("Falha ao atualizar status no servidor");
+            }
 
-          setClients((prev) =>
-            prev.map((c) => (c.id === latestClient.id ? updatedClient : c)),
-          );
-          setSelectedClient(updatedClient);
-          toast.success(
-            `Empréstimo ${aprovar ? "aprovado" : "reprovado"} com sucesso!`,
-          );
-        });
-      } catch (error) {
-        console.error("Erro ao atualizar status da simulação:", error);
-        toast.error("Erro ao atualizar status.");
-      }
+            setClients((prev) =>
+              prev.map((c) => (c.id === latestClient.id ? updatedClient : c)),
+            );
+            setSelectedClient(updatedClient);
+            toast.success(
+              `Empréstimo ${aprovar ? "aprovado" : "reprovado"} com sucesso!`,
+            );
+          });
+        } catch (error) {
+          console.error("Erro ao atualizar status da simulação:", error);
+          toast.error("Erro ao atualizar status.");
+        }
+      });
     };
 
     const handleGeneratePDF = async (simIndex: number) => {
@@ -15079,18 +15356,34 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                                 {sim.status === "pendente" && (
                                   <>
                                     <button
+                                      type="button"
+                                      disabled={Boolean(
+                                        busyActionKeys[
+                                          `approve:${selectedClient.id}:${simIndex}`
+                                        ],
+                                      )}
                                       onClick={() =>
                                         handleAprovarSimulacao(simIndex, true)
                                       }
-                                      className="bg-emerald-500 hover:bg-emerald-600 text-white px-4 py-2 rounded-lg font-medium text-sm transition-colors"
+                                      className="bg-emerald-500 hover:bg-emerald-600 disabled:opacity-60 text-white px-4 py-2 rounded-lg font-medium text-sm transition-colors"
                                     >
-                                      Aprovar (Sim)
+                                      {busyActionKeys[
+                                        `approve:${selectedClient.id}:${simIndex}`
+                                      ]
+                                        ? "Salvando..."
+                                        : "Aprovar (Sim)"}
                                     </button>
                                     <button
+                                      type="button"
+                                      disabled={Boolean(
+                                        busyActionKeys[
+                                          `approve:${selectedClient.id}:${simIndex}`
+                                        ],
+                                      )}
                                       onClick={() =>
                                         handleAprovarSimulacao(simIndex, false)
                                       }
-                                      className="bg-red-500 hover:bg-red-600 text-white px-4 py-2 rounded-lg font-medium text-sm transition-colors"
+                                      className="bg-red-500 hover:bg-red-600 disabled:opacity-60 text-white px-4 py-2 rounded-lg font-medium text-sm transition-colors"
                                     >
                                       Reprovar (Não)
                                     </button>
@@ -15936,130 +16229,140 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                                               <input
                                                 type="checkbox"
                                                 checked={p.paga}
+                                                disabled={Boolean(
+                                                  busyActionKeys[
+                                                    `pay:${selectedClient.id}:${simIndex}:${i}`
+                                                  ],
+                                                )}
                                                 onChange={async () => {
                                                   if (!selectedClient) return;
                                                   const targetClientId = selectedClient.id;
-                                                  try {
-                                                    await runSerializedClientMutation(targetClientId, async () => {
-                                                      const latestClient = await fetchLatestClientFresh(
-                                                        targetClientId,
-                                                        adminToken,
-                                                      );
+                                                  await runWithBusyKey(
+                                                    `pay:${targetClientId}:${simIndex}:${i}`,
+                                                    async () => {
+                                                      try {
+                                                        await runSerializedClientMutation(targetClientId, async () => {
+                                                          const latestClient = await fetchLatestClientFresh(
+                                                            targetClientId,
+                                                            adminTokenRef.current,
+                                                          );
 
-                                                      const clientSimulacoes =
-                                                        latestClient.simulacoes ||
-                                                        (latestClient.simulacao
-                                                          ? [
-                                                              latestClient.simulacao,
-                                                            ]
-                                                          : []);
-                                                      const updatedSimulacoes = [
-                                                        ...clientSimulacoes,
-                                                      ];
-                                                      const novasParcelas = [
-                                                        ...updatedSimulacoes[
-                                                          simIndex
-                                                        ].parcelas,
-                                                      ];
-                                                      const isNowPaid =
-                                                        !novasParcelas[i].paga;
+                                                          const clientSimulacoes =
+                                                            latestClient.simulacoes ||
+                                                            (latestClient.simulacao
+                                                              ? [
+                                                                  latestClient.simulacao,
+                                                                ]
+                                                              : []);
+                                                          const updatedSimulacoes = [
+                                                            ...clientSimulacoes,
+                                                          ];
+                                                          const novasParcelas = [
+                                                            ...updatedSimulacoes[
+                                                              simIndex
+                                                            ].parcelas,
+                                                          ];
+                                                          const isNowPaid =
+                                                            !novasParcelas[i].paga;
 
-                                                      let computedDataPagamento =
-                                                        null;
-                                                      if (isNowPaid) {
-                                                        const todayStr =
-                                                          getLocalISODateTime().split(
-                                                            "T",
-                                                          )[0];
-                                                        const vencimentoStr = (
-                                                          p.dataVencimento || ""
-                                                        ).split("T")[0];
+                                                          let computedDataPagamento =
+                                                            null;
+                                                          if (isNowPaid) {
+                                                            const todayStr =
+                                                              getLocalISODateTime().split(
+                                                                "T",
+                                                              )[0];
+                                                            const vencimentoStr = (
+                                                              p.dataVencimento || ""
+                                                            ).split("T")[0];
 
-                                                        if (
-                                                          vencimentoStr &&
-                                                          new Date(
-                                                            todayStr +
-                                                              "T00:00:00",
-                                                          ) >
-                                                            new Date(
-                                                              vencimentoStr +
-                                                                "T00:00:00",
-                                                            )
-                                                        ) {
-                                                          computedDataPagamento =
-                                                            p.dataVencimento; // acionado em data atrasada -> vencimento
-                                                        } else {
-                                                          computedDataPagamento =
-                                                            getLocalISODateTime(); // antecipado ou em dia -> hoje
-                                                        }
+                                                            if (
+                                                              vencimentoStr &&
+                                                              new Date(
+                                                                todayStr +
+                                                                  "T00:00:00",
+                                                              ) >
+                                                                new Date(
+                                                                  vencimentoStr +
+                                                                    "T00:00:00",
+                                                                )
+                                                            ) {
+                                                              computedDataPagamento =
+                                                                p.dataVencimento; // acionado em data atrasada -> vencimento
+                                                            } else {
+                                                              computedDataPagamento =
+                                                                getLocalISODateTime(); // antecipado ou em dia -> hoje
+                                                            }
+                                                          }
+
+                                                          novasParcelas[i] = {
+                                                            ...novasParcelas[i],
+                                                            paga: isNowPaid,
+                                                            status: isNowPaid
+                                                              ? "pago"
+                                                              : "pendente",
+                                                            dataPagamento:
+                                                              computedDataPagamento,
+                                                          };
+
+                                                          if (
+                                                            isNowPaid &&
+                                                            isVencida
+                                                          ) {
+                                                            novasParcelas[i].valor =
+                                                              valorAtualizado;
+                                                          }
+                                                          updatedSimulacoes[
+                                                            simIndex
+                                                          ] = {
+                                                            ...updatedSimulacoes[
+                                                              simIndex
+                                                            ],
+                                                            parcelas: novasParcelas,
+                                                          };
+
+                                                          const updatedClient = preserveLoadedAttachments({
+                                                            ...latestClient,
+                                                            simulacoes:
+                                                              updatedSimulacoes,
+                                                          });
+
+                                                          const success =
+                                                            await updateClientWithUndo(
+                                                              updatedClient,
+                                                              `Marcar Parcela como ${isNowPaid ? "Paga" : "Pendente"}`,
+                                                            );
+                                                          if (success) {
+                                                            setClients((prev) =>
+                                                              prev.map((c) =>
+                                                                c.id ===
+                                                                latestClient.id
+                                                                  ? updatedClient
+                                                                  : c,
+                                                              ),
+                                                            );
+                                                            setSelectedClient(
+                                                              updatedClient,
+                                                            );
+                                                          } else {
+                                                            throw new Error(
+                                                              "Failed to update",
+                                                            );
+                                                          }
+                                                        });
+                                                      } catch (error) {
+                                                        console.error(
+                                                          "Error toggling payment:",
+                                                          error,
+                                                        );
+                                                        toast.error(
+                                                          "Erro ao atualizar status da parcela",
+                                                        );
                                                       }
-
-                                                      novasParcelas[i] = {
-                                                        ...novasParcelas[i],
-                                                        paga: isNowPaid,
-                                                        status: isNowPaid
-                                                          ? "pago"
-                                                          : "pendente",
-                                                        dataPagamento:
-                                                          computedDataPagamento,
-                                                      };
-
-                                                      if (
-                                                        isNowPaid &&
-                                                        isVencida
-                                                      ) {
-                                                        novasParcelas[i].valor =
-                                                          valorAtualizado;
-                                                      }
-                                                      updatedSimulacoes[
-                                                        simIndex
-                                                      ] = {
-                                                        ...updatedSimulacoes[
-                                                          simIndex
-                                                        ],
-                                                        parcelas: novasParcelas,
-                                                      };
-
-                                                      const updatedClient = {
-                                                        ...latestClient,
-                                                        simulacoes:
-                                                          updatedSimulacoes,
-                                                      };
-
-                                                      const success =
-                                                        await updateClientWithUndo(
-                                                          updatedClient,
-                                                          `Marcar Parcela como ${isNowPaid ? "Paga" : "Pendente"}`,
-                                                        );
-                                                      if (success) {
-                                                        setClients((prev) =>
-                                                          prev.map((c) =>
-                                                            c.id ===
-                                                            latestClient.id
-                                                              ? updatedClient
-                                                              : c,
-                                                          ),
-                                                        );
-                                                        setSelectedClient(
-                                                          updatedClient,
-                                                        );
-                                                      } else {
-                                                        throw new Error(
-                                                          "Failed to update",
-                                                        );
-                                                      }
-                                                    });
-                                                  } catch (error) {
-                                                    console.error(
-                                                      "Error toggling payment:",
-                                                      error,
-                                                    );
-                                                    toast.error(
-                                                      "Erro ao atualizar status da parcela",
-                                                    );
-                                                  }
+                                                    },
+                                                  );
                                                 }}
-                                                className="w-5 h-5 text-yellow-500 rounded focus:ring-yellow-500"
+                                                className="w-5 h-5 text-yellow-500 rounded focus:ring-yellow-500 disabled:opacity-50"
                                               />
                                               <span
                                                 className={
@@ -16176,92 +16479,102 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                                                   checked={
                                                     p.jurosCongelados || false
                                                   }
+                                                  disabled={Boolean(
+                                                    busyActionKeys[
+                                                      `jurosFrozen:${selectedClient.id}:${simIndex}:${i}`
+                                                    ],
+                                                  )}
                                                   onChange={async (e) => {
                                                     const isFrozen =
                                                       e.target.checked;
                                                     if (!selectedClient) return;
                                                     const targetClientId = selectedClient.id;
-                                                    try {
-                                                      await runSerializedClientMutation(targetClientId, async () => {
-                                                        const latestClient = await fetchLatestClientFresh(
-                                                          targetClientId,
-                                                          adminToken,
-                                                        );
+                                                    await runWithBusyKey(
+                                                      `jurosFrozen:${targetClientId}:${simIndex}:${i}`,
+                                                      async () => {
+                                                        try {
+                                                          await runSerializedClientMutation(targetClientId, async () => {
+                                                            const latestClient = await fetchLatestClientFresh(
+                                                              targetClientId,
+                                                              adminTokenRef.current,
+                                                            );
 
-                                                        const updatedSimulacoes =
-                                                          [
-                                                            ...(latestClient.simulacoes ||
-                                                              (latestClient.simulacao
-                                                                ? [
-                                                                    latestClient.simulacao,
-                                                                  ]
-                                                                : [])),
-                                                          ];
-                                                        const novasParcelas = [
-                                                          ...updatedSimulacoes[
-                                                            simIndex
-                                                          ].parcelas,
-                                                        ];
-                                                        novasParcelas[i] = {
-                                                          ...novasParcelas[i],
-                                                          jurosCongelados:
-                                                            isFrozen,
-                                                          dataCongelamento:
-                                                            isFrozen
-                                                              ? novasParcelas[i]
-                                                                  .dataCongelamento ||
-                                                                getLocalISODate()
-                                                              : undefined,
-                                                        };
-                                                        updatedSimulacoes[
-                                                          simIndex
-                                                        ] = {
-                                                          ...updatedSimulacoes[
-                                                            simIndex
-                                                          ],
-                                                          parcelas: novasParcelas,
-                                                        };
+                                                            const updatedSimulacoes =
+                                                              [
+                                                                ...(latestClient.simulacoes ||
+                                                                  (latestClient.simulacao
+                                                                    ? [
+                                                                        latestClient.simulacao,
+                                                                      ]
+                                                                    : [])),
+                                                              ];
+                                                            const novasParcelas = [
+                                                              ...updatedSimulacoes[
+                                                                simIndex
+                                                              ].parcelas,
+                                                            ];
+                                                            novasParcelas[i] = {
+                                                              ...novasParcelas[i],
+                                                              jurosCongelados:
+                                                                isFrozen,
+                                                              dataCongelamento:
+                                                                isFrozen
+                                                                  ? novasParcelas[i]
+                                                                      .dataCongelamento ||
+                                                                    getLocalISODate()
+                                                                  : undefined,
+                                                            };
+                                                            updatedSimulacoes[
+                                                              simIndex
+                                                            ] = {
+                                                              ...updatedSimulacoes[
+                                                                simIndex
+                                                              ],
+                                                              parcelas: novasParcelas,
+                                                            };
 
-                                                        const updatedClient = {
-                                                          ...latestClient,
-                                                          simulacoes:
-                                                            updatedSimulacoes,
-                                                        };
+                                                            const updatedClient = preserveLoadedAttachments({
+                                                              ...latestClient,
+                                                              simulacoes:
+                                                                updatedSimulacoes,
+                                                            });
 
-                                                        const success =
-                                                          await updateClientWithUndo(
-                                                            updatedClient,
-                                                            `Juros ${isFrozen ? "Congelados" : "Descongelados"}`,
+                                                            const success =
+                                                              await updateClientWithUndo(
+                                                                updatedClient,
+                                                                `Juros ${isFrozen ? "Congelados" : "Descongelados"}`,
+                                                              );
+                                                            if (success) {
+                                                              setClients((prev) =>
+                                                                prev.map((c) =>
+                                                                  c.id ===
+                                                                  latestClient.id
+                                                                    ? updatedClient
+                                                                    : c,
+                                                                ),
+                                                              );
+                                                              setSelectedClient(
+                                                                updatedClient,
+                                                              );
+                                                            } else {
+                                                              throw new Error(
+                                                                "Failed to update",
+                                                              );
+                                                            }
+                                                          });
+                                                        } catch (error) {
+                                                          console.error(
+                                                            "Error toggling juros congelados:",
+                                                            error,
                                                           );
-                                                        if (success) {
-                                                          setClients((prev) =>
-                                                            prev.map((c) =>
-                                                              c.id ===
-                                                              latestClient.id
-                                                                ? updatedClient
-                                                                : c,
-                                                            ),
-                                                          );
-                                                          setSelectedClient(
-                                                            updatedClient,
-                                                          );
-                                                        } else {
-                                                          throw new Error(
-                                                            "Failed to update",
+                                                          toast.error(
+                                                            "Erro ao atualizar status de congelamento",
                                                           );
                                                         }
-                                                      });
-                                                    } catch (error) {
-                                                      console.error(
-                                                        "Error toggling juros congelados:",
-                                                        error,
-                                                      );
-                                                      toast.error(
-                                                        "Erro ao atualizar status de congelamento",
-                                                      );
-                                                    }
+                                                      },
+                                                    );
                                                   }}
-                                                  className="w-4 h-4 text-blue-500 rounded focus:ring-blue-500"
+                                                  className="w-4 h-4 text-blue-500 rounded focus:ring-blue-500 disabled:opacity-50"
                                                 />
                                                 <span className="text-blue-600 text-sm font-medium">
                                                   Juros congelados
@@ -17708,26 +18021,31 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                                                 ...updatedSimulacoes[simIndex],
                                                 anotacoes: latestNotes,
                                               };
-                                              const updatedClient = {
+                                              const updatedClient = preserveLoadedAttachments({
                                                 ...latestClient,
                                                 simulacoes: updatedSimulacoes,
-                                              };
+                                              });
                                               const putRes = await fetch(
                                                 `/api/clients/${encodeURIComponent(updatedClient.id)}`,
                                                 {
                                                   method: "PUT",
                                                   headers: {
                                                     "Content-Type": "application/json",
-                                                    Authorization: `Bearer ${adminToken}`,
+                                                    Authorization: `Bearer ${adminTokenRef.current}`,
                                                   },
                                                   cache: "no-store",
-                                                  body: JSON.stringify(updatedClient),
+                                                  body: JSON.stringify(
+                                                    prepareClientLitePutPayload(updatedClient),
+                                                  ),
                                                 },
                                               );
                                               if (!putRes.ok) {
+                                                const errText = await putRes.text().catch(() => "");
+                                                handleAdminAuthFailure(putRes.status, errText);
                                                 throw new Error(`Erro HTTP ${putRes.status}`);
                                               }
                                               bumpClientSaveEpoch(updatedClient.id);
+                                              markLocalClientSaved(updatedClient.id);
                                               setClients((prev) =>
                                                 prev.map((c) =>
                                                   c.id === updatedClient.id ? updatedClient : c,
@@ -17821,10 +18139,10 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                                             ...updatedSimulacoes[simIndex],
                                             anotacoes: latestNotes,
                                           };
-                                          const updatedClient = {
+                                          const updatedClient = preserveLoadedAttachments({
                                             ...latestClient,
                                             simulacoes: updatedSimulacoes,
-                                          };
+                                          });
 
                                           const putRes = await fetch(
                                             `/api/clients/${encodeURIComponent(updatedClient.id)}`,
@@ -17833,16 +18151,21 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                                               headers: {
                                                 "Content-Type":
                                                   "application/json",
-                                                Authorization: `Bearer ${adminToken}`,
+                                                Authorization: `Bearer ${adminTokenRef.current}`,
                                               },
                                               cache: "no-store",
-                                              body: JSON.stringify(updatedClient),
+                                              body: JSON.stringify(
+                                                prepareClientLitePutPayload(updatedClient),
+                                              ),
                                             },
                                           );
                                           if (!putRes.ok) {
+                                            const errText = await putRes.text().catch(() => "");
+                                            handleAdminAuthFailure(putRes.status, errText);
                                             throw new Error(`Erro HTTP ${putRes.status}`);
                                           }
                                           bumpClientSaveEpoch(updatedClient.id);
+                                          markLocalClientSaved(updatedClient.id);
                                           setClients((prev) =>
                                             prev.map((c) =>
                                               c.id === updatedClient.id ? updatedClient : c,
@@ -18772,6 +19095,11 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                                         <div className="mt-1">
                                           <button
                                             type="button"
+                                            disabled={Boolean(
+                                              busyActionKeys[
+                                                `freeze:${p.clientId}:${p.simIndex}:${p.parcelaIndex}`
+                                              ],
+                                            )}
                                             onClick={() =>
                                               handleUpdateParcelaFreezePolicy(
                                                 p.simIndex,
@@ -18780,7 +19108,7 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                                                 p.clientId,
                                               )
                                             }
-                                            className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded border text-[11px] font-semibold transition-colors cursor-pointer ${
+                                            className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded border text-[11px] font-semibold transition-colors cursor-pointer disabled:opacity-60 ${
                                               p.calcDetails?.cobrarJurosApos7Dias !== false
                                                 ? "bg-amber-50 text-amber-800 border-amber-300 hover:bg-amber-100"
                                                 : "bg-emerald-50 text-emerald-800 border-emerald-300 hover:bg-emerald-100"
@@ -20341,6 +20669,11 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                                   <div className="mt-1.5">
                                     <button
                                       type="button"
+                                      disabled={Boolean(
+                                        busyActionKeys[
+                                          `freeze:${item.clientId}:${item.simIndex}:${item.parcelaIndex}`
+                                        ],
+                                      )}
                                       onClick={() =>
                                         handleUpdateParcelaFreezePolicy(
                                           item.simIndex,
@@ -20349,7 +20682,7 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                                           item.clientId,
                                         )
                                       }
-                                      className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded border text-[11px] font-semibold transition-colors cursor-pointer ${
+                                      className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded border text-[11px] font-semibold transition-colors cursor-pointer disabled:opacity-60 ${
                                         item.cobrarJurosApos7Dias
                                           ? "bg-amber-50 text-amber-900 border-amber-300 hover:bg-amber-100"
                                           : "bg-emerald-50 text-emerald-900 border-emerald-300 hover:bg-emerald-100"
@@ -20406,8 +20739,13 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                                 )}
                                 <button
                                   type="button"
+                                  disabled={Boolean(
+                                    busyActionKeys[
+                                      `lembrete:${item.clientId}:${item.simIndex}:${item.parcelaIndex}`
+                                    ],
+                                  )}
                                   onClick={() => handleToggleLembretePago(item)}
-                                  className={`px-2.5 py-1.5 rounded-lg text-xs font-medium transition-colors whitespace-nowrap shrink-0 flex items-center gap-1 ${
+                                  className={`px-2.5 py-1.5 rounded-lg text-xs font-medium transition-colors whitespace-nowrap shrink-0 flex items-center gap-1 disabled:opacity-60 ${
                                     item.isPago
                                       ? "bg-emerald-50 text-emerald-700 hover:bg-emerald-100 border border-emerald-200"
                                       : "bg-slate-100 text-slate-700 hover:bg-emerald-600 hover:text-white border border-slate-200"
@@ -20419,7 +20757,13 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                                   }
                                 >
                                   <Check size={14} />
-                                  {item.isPago ? "Pago" : "Marcar Pago"}
+                                  {busyActionKeys[
+                                    `lembrete:${item.clientId}:${item.simIndex}:${item.parcelaIndex}`
+                                  ]
+                                    ? "Salvando..."
+                                    : item.isPago
+                                      ? "Pago"
+                                      : "Marcar Pago"}
                                 </button>
                                 {(() => {
                                   const lembreteTargetPhone = resolveWhatsAppTargetPhone(

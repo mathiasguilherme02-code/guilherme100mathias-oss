@@ -1,6 +1,6 @@
 import { Request, Response, NextFunction } from 'express';
 import { DecodedIdToken } from 'firebase-admin/auth';
-import { adminAuth } from '../lib/firebase-admin.ts';
+import { verifyAnyFirebaseIdToken } from '../lib/firebase-admin.ts';
 import { getOrCreateUser } from '../db/users.ts';
 
 export interface AuthRequest extends Request {
@@ -12,9 +12,9 @@ export const verifyFirebaseAuthToken = async (
 ): Promise<DecodedIdToken | null> => {
   if (!token || typeof token !== 'string') return null;
   try {
-    const decoded = await adminAuth.verifyIdToken(token);
+    const decoded = await verifyAnyFirebaseIdToken(token);
     if (decoded?.uid) {
-      await getOrCreateUser(decoded.uid, decoded.email || '').catch((err) => {
+      void getOrCreateUser(decoded.uid, decoded.email || '').catch((err) => {
         console.error('Error syncing authenticated user:', err);
       });
     }
@@ -36,10 +36,10 @@ export const requireAuth = async (
 
   const token = authHeader.split('Bearer ')[1];
   try {
-    const decodedToken = await adminAuth.verifyIdToken(token);
+    const decodedToken = await verifyAnyFirebaseIdToken(token);
     req.user = decodedToken;
     if (decodedToken?.uid) {
-      await getOrCreateUser(decodedToken.uid, decodedToken.email || '').catch(() => {});
+      void getOrCreateUser(decodedToken.uid, decodedToken.email || '').catch(() => {});
     }
     next();
   } catch (error) {

@@ -206,6 +206,10 @@ const initFirebaseAdmin = async (): Promise<void> => {
       db = createCloudSqlDbAdapter();
       storage = null;
       console.log("Cloud SQL (PostgreSQL) adapter configured");
+      await ensurePersistentSessionSecret();
+      void db.runClientDbMaintenance?.().catch((err: any) => {
+        console.warn("Background client DB maintenance skipped:", err?.message || err);
+      });
       return;
     }
 
@@ -216,6 +220,7 @@ const initFirebaseAdmin = async (): Promise<void> => {
       });
       db = appInstance.firestore();
       await probeStorageBucket(appInstance);
+      await ensurePersistentSessionSecret();
       console.log("Firebase Admin initialized successfully");
       return;
     }
@@ -243,6 +248,7 @@ const initFirebaseAdmin = async (): Promise<void> => {
           ]);
           db = candidateDb;
           await probeStorageBucket(adcApp);
+          await ensurePersistentSessionSecret();
           console.log("Firebase Admin initialized via Application Default Credentials");
           return;
         } catch {
@@ -251,13 +257,12 @@ const initFirebaseAdmin = async (): Promise<void> => {
       }
     }
 
+    await ensurePersistentSessionSecret();
     console.info("Firebase Admin not initialized; running with local JSON storage.");
   } catch (e) {
     console.error("Firebase Admin initialization error:", e);
   }
 };
-
-const firebaseInitPromise = initFirebaseAdmin();
 
 // --- Firebase Client SDK Mock Wrappers ---
 const collection = (db: any, ...pathSegments: string[]) => {
@@ -308,9 +313,96 @@ const getDownloadURL = async (fileRef: any) => {
 // -----------------------------------------
 
 const ENV_ADMIN_PASSWORD = (process.env.ADMIN_PASSWORD || "").trim();
-const ADMIN_TOKEN = (process.env.ADMIN_TOKEN || "").trim() || crypto.randomBytes(32).toString("hex");
-const SESSION_SIGNING_SECRET = (process.env.SESSION_SIGNING_SECRET || "").trim() || ADMIN_TOKEN;
+const ENV_ADMIN_TOKEN = (process.env.ADMIN_TOKEN || "").trim();
+let activeSessionSigningSecret =
+  (process.env.SESSION_SIGNING_SECRET || "").trim() ||
+  ENV_ADMIN_TOKEN ||
+  crypto.randomBytes(32).toString("hex");
 const CLIENT_TOKEN_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const ADMIN_TOKEN_TTL_MS = 14 * 24 * 60 * 60 * 1000;
+
+async function ensurePersistentSessionSecret(): Promise<void> {
+  if ((process.env.SESSION_SIGNING_SECRET || "").trim() || ENV_ADMIN_TOKEN) {
+    return;
+  }
+  try {
+    if (!db) {
+      if (typeof mockSettings?.sessionSecret === "string" && mockSettings.sessionSecret.length >= 32) {
+        activeSessionSigningSecret = mockSettings.sessionSecret;
+      } else {
+        mockSettings = { ...(mockSettings || {}), sessionSecret: activeSessionSigningSecret };
+        syncData();
+      }
+      return;
+    }
+    const secretRef = doc(db, "admin_settings", "session_secret");
+    const snap = await getDoc(secretRef);
+    const existingSecret = snap.exists() ? snap.data()?.secret : null;
+    if (typeof existingSecret === "string" && existingSecret.length >= 32) {
+      activeSessionSigningSecret = existingSecret;
+    } else {
+      await setDoc(secretRef, {
+        secret: activeSessionSigningSecret,
+        updatedAt: new Date().toISOString(),
+      });
+    }
+  } catch (err: any) {
+    console.warn("Could not persist session secret, using in-memory secret:", err?.message || err);
+  }
+}
+
+const safeEqualStrings = (a: string, b: string): boolean => {
+  const digestA = crypto.createHash("sha256").update(String(a || "")).digest();
+  const digestB = crypto.createHash("sha256").update(String(b || "")).digest();
+  return crypto.timingSafeEqual(digestA, digestB);
+};
+
+const issueAdminSessionToken = (): string => {
+  if (ENV_ADMIN_TOKEN) return ENV_ADMIN_TOKEN;
+  const payload = Buffer.from(
+    JSON.stringify({
+      role: "admin",
+      iat: Date.now(),
+      exp: Date.now() + ADMIN_TOKEN_TTL_MS,
+      jti: crypto.randomBytes(8).toString("hex"),
+    }),
+    "utf8",
+  ).toString("base64url");
+  const sig = crypto
+    .createHmac("sha256", activeSessionSigningSecret)
+    .update(payload)
+    .digest("base64url");
+  return `adm.${payload}.${sig}`;
+};
+
+const verifyAdminSessionToken = (token: string): boolean => {
+  if (!token || typeof token !== "string") return false;
+  if (ENV_ADMIN_TOKEN && safeEqualStrings(token, ENV_ADMIN_TOKEN)) {
+    return true;
+  }
+  if (!token.startsWith("adm.")) return false;
+  const parts = token.split(".");
+  if (parts.length !== 3) return false;
+  const [, payloadB64, sigB64] = parts;
+  if (!payloadB64 || !sigB64) return false;
+  const expectedSig = crypto
+    .createHmac("sha256", activeSessionSigningSecret)
+    .update(payloadB64)
+    .digest("base64url");
+  if (!safeEqualStrings(sigB64, expectedSig)) return false;
+  try {
+    const parsed = JSON.parse(Buffer.from(payloadB64, "base64url").toString("utf8"));
+    return Boolean(
+      parsed?.role === "admin" &&
+        typeof parsed?.exp === "number" &&
+        parsed.exp > Date.now(),
+    );
+  } catch {
+    return false;
+  }
+};
+
+const firebaseInitPromise = initFirebaseAdmin();
 
 interface StoredAdminCredential {
   salt: string;
@@ -320,12 +412,6 @@ interface StoredAdminCredential {
 
 let cachedAdminCredential: StoredAdminCredential | null | undefined = undefined;
 let isClaimingAdminSetup = false;
-
-const safeEqualStrings = (a: string, b: string): boolean => {
-  const digestA = crypto.createHash("sha256").update(String(a || "")).digest();
-  const digestB = crypto.createHash("sha256").update(String(b || "")).digest();
-  return crypto.timingSafeEqual(digestA, digestB);
-};
 
 const hashPasswordScrypt = (password: string): StoredAdminCredential => {
   const salt = crypto.randomBytes(16).toString("hex");
@@ -389,7 +475,7 @@ const createClientSessionToken = (clientId: string, cpfDigits: string): string =
     "utf8",
   ).toString("base64url");
   const sig = crypto
-    .createHmac("sha256", SESSION_SIGNING_SECRET)
+    .createHmac("sha256", activeSessionSigningSecret)
     .update(payload)
     .digest("base64url");
   return `${payload}.${sig}`;
@@ -402,7 +488,7 @@ const verifyClientSessionToken = (token: string): { clientId: string; cpf: strin
   const [payloadB64, sigB64] = parts;
   if (!payloadB64 || !sigB64) return null;
   const expectedSig = crypto
-    .createHmac("sha256", SESSION_SIGNING_SECRET)
+    .createHmac("sha256", activeSessionSigningSecret)
     .update(payloadB64)
     .digest("base64url");
   if (!safeEqualStrings(sigB64, expectedSig)) return null;
@@ -434,7 +520,7 @@ const extractBearerToken = (req: any): string => {
 const isAdminRequest = (req: any): boolean => {
   const token = extractBearerToken(req);
   if (!token) return false;
-  return safeEqualStrings(token, ADMIN_TOKEN);
+  return verifyAdminSessionToken(token);
 };
 
 const isAuthorizedClientRequest = (
@@ -452,7 +538,7 @@ const requireAdmin = (req: any, res: any, next: any) => {
   if (isAdminRequest(req)) {
     next();
   } else {
-    res.status(403).json({ error: 'Acesso negado' });
+    res.status(403).json({ error: 'Acesso negado', code: 'ADMIN_SESSION_INVALID' });
   }
 };
 
@@ -984,7 +1070,7 @@ app.post("/api/admin/setup", async (req, res) => {
     }
     const cred = hashPasswordScrypt(password);
     await saveStoredAdminCredential(cred);
-    res.status(201).json({ token: ADMIN_TOKEN });
+    res.status(201).json({ token: issueAdminSessionToken() });
   } catch (error) {
     console.error("Error claiming initial admin password:", error);
     res.status(500).json({ error: "Falha ao configurar a senha inicial do administrador." });
@@ -1001,7 +1087,7 @@ app.post("/api/admin/login", async (req, res) => {
   }
   if (ENV_ADMIN_PASSWORD) {
     if (safeEqualStrings(password, ENV_ADMIN_PASSWORD)) {
-      return res.json({ token: ADMIN_TOKEN });
+      return res.json({ token: issueAdminSessionToken() });
     }
     return res.status(401).json({ error: "Senha incorreta" });
   }
@@ -1013,9 +1099,14 @@ app.post("/api/admin/login", async (req, res) => {
     });
   }
   if (verifyPasswordScrypt(password, storedCred)) {
-    return res.json({ token: ADMIN_TOKEN });
+    return res.json({ token: issueAdminSessionToken() });
   }
   return res.status(401).json({ error: "Senha incorreta" });
+});
+
+app.get("/api/admin/session-check", requireAdmin, (_req, res) => {
+  res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
+  res.json({ ok: true });
 });
 
 app.post("/api/auth/sync", requireAuth, async (req: AuthRequest, res) => {
@@ -1034,7 +1125,7 @@ app.post("/api/admin/google-login", requireAuth, async (req: AuthRequest, res) =
     });
   }
   return res.json({
-    token: ADMIN_TOKEN,
+    token: issueAdminSessionToken(),
     user: {
       uid: req.user?.uid,
       email: req.user?.email,
@@ -1078,13 +1169,14 @@ const mergeClientDocData = (docId: string, data: any) => {
   return merged;
 };
 
-const CLIENTS_CACHE_TTL_MS = 5 * 60 * 1000; // 5 min TTL (invalidated on writes)
+const CLIENTS_CACHE_TTL_MS = 5 * 60 * 1000; // 5 min TTL (kept warm & updated in-place on writes)
 const CLIENT_LOGIN_CACHE_TTL_MS = 60 * 1000; // 1 min TTL for repeated logins/refreshes
 let cachedClientsList: any[] | null = null;
 let cachedRawClientsList: any[] | null = null;
 let lastKnownClientsList: any[] | null = null;
 let lastKnownRawClientsList: any[] | null = null;
 let lastClientsFetchTime = 0;
+let inFlightClientsRefreshPromise: Promise<any[]> | null = null;
 const clientLoginCache = new Map<string, { data: any; ts: number }>();
 
 function invalidateClientsCache() {
@@ -1094,6 +1186,48 @@ function invalidateClientsCache() {
   lastKnownRawClientsList = null;
   lastClientsFetchTime = 0;
   clientLoginCache.clear();
+}
+
+function upsertClientInCache(mergedClient: any) {
+  if (!mergedClient?.id) return;
+  const sanitized = sanitizeClientForList(mergedClient);
+  const sortByCadDesc = (arr: any[]) =>
+    [...arr].sort(
+      (a: any, b: any) =>
+        new Date(b.dataCadastro || 0).getTime() - new Date(a.dataCadastro || 0).getTime(),
+    );
+
+  const upsertInto = (arr: any[] | null, item: any) => {
+    if (!Array.isArray(arr)) return null;
+    const idx = arr.findIndex((c) => c.id === item.id);
+    const next = [...arr];
+    if (idx >= 0) next[idx] = { ...next[idx], ...item };
+    else next.unshift(item);
+    return sortByCadDesc(next);
+  };
+
+  cachedClientsList = upsertInto(cachedClientsList, sanitized);
+  lastKnownClientsList = upsertInto(lastKnownClientsList, sanitized);
+  cachedRawClientsList = upsertInto(cachedRawClientsList, mergedClient);
+  lastKnownRawClientsList = upsertInto(lastKnownRawClientsList, mergedClient);
+
+  const cpfDigits = normalizeCpfDigits(mergedClient.cpf);
+  if (cpfDigits) {
+    clientLoginCache.delete(cpfDigits);
+  }
+}
+
+function removeClientFromCache(clientId: string) {
+  if (!clientId) return;
+  const filterOut = (arr: any[] | null) =>
+    Array.isArray(arr) ? arr.filter((c) => c.id !== clientId) : null;
+  cachedClientsList = filterOut(cachedClientsList);
+  lastKnownClientsList = filterOut(lastKnownClientsList);
+  cachedRawClientsList = filterOut(cachedRawClientsList);
+  lastKnownRawClientsList = filterOut(lastKnownRawClientsList);
+  for (const [k, v] of clientLoginCache.entries()) {
+    if (v?.data?.id === clientId) clientLoginCache.delete(k);
+  }
 }
 
 const findClientInArrayByCpf = (list: any[] | null | undefined, cpfDigits: string) => {
@@ -1671,6 +1805,47 @@ function sanitizeClientForList(c: any) {
   return shallow;
 }
 
+async function refreshClientsListFromStore(): Promise<any[]> {
+  if (inFlightClientsRefreshPromise) {
+    return inFlightClientsRefreshPromise;
+  }
+  inFlightClientsRefreshPromise = (async () => {
+    const now = Date.now();
+    if (db?.readClientsLightweight) {
+      const liteRows = await db.readClientsLightweight();
+      const rawLite = liteRows
+        .map((d: any) => mergeClientDocData(d.id, d.data))
+        .sort(
+          (a: any, b: any) =>
+            new Date(b.dataCadastro || 0).getTime() - new Date(a.dataCadastro || 0).getTime(),
+        );
+      const parsedClients = rawLite.map(sanitizeClientForList);
+      cachedRawClientsList = rawLite;
+      lastKnownRawClientsList = rawLite;
+      cachedClientsList = parsedClients;
+      lastKnownClientsList = parsedClients;
+      lastClientsFetchTime = now;
+      return parsedClients;
+    }
+
+    const querySnapshot = await getDocs(collection(db, "clients"));
+    const rawClients = querySnapshot.docs
+      .map((doc: any) => mergeClientDocData(doc.id, doc.data()))
+      .sort((a: any, b: any) => new Date(b.dataCadastro || 0).getTime() - new Date(a.dataCadastro || 0).getTime());
+    const parsedClients = rawClients.map(sanitizeClientForList);
+
+    cachedRawClientsList = rawClients;
+    lastKnownRawClientsList = rawClients;
+    cachedClientsList = parsedClients;
+    lastKnownClientsList = parsedClients;
+    lastClientsFetchTime = now;
+    return parsedClients;
+  })().finally(() => {
+    inFlightClientsRefreshPromise = null;
+  });
+  return inFlightClientsRefreshPromise;
+}
+
 // Get All Clients (Protected)
 app.get("/api/clients", requireAdmin, async (req, res) => {
   res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
@@ -1691,18 +1866,7 @@ app.get("/api/clients", requireAdmin, async (req, res) => {
       return res.json(parsedMock);
     }
 
-    const querySnapshot = await getDocs(collection(db, "clients"));
-
-    const rawClients = querySnapshot.docs
-      .map((doc: any) => mergeClientDocData(doc.id, doc.data()))
-      .sort((a: any, b: any) => new Date(b.dataCadastro || 0).getTime() - new Date(a.dataCadastro || 0).getTime());
-    const parsedClients = rawClients.map(sanitizeClientForList);
-
-    cachedRawClientsList = rawClients;
-    lastKnownRawClientsList = rawClients;
-    cachedClientsList = parsedClients;
-    lastKnownClientsList = parsedClients;
-    lastClientsFetchTime = now;
+    const parsedClients = await refreshClientsListFromStore();
     res.json(parsedClients);
   } catch (error) {
     console.error("Error fetching clients:", error);
@@ -1733,6 +1897,8 @@ app.get("/api/clients/:id", async (req, res) => {
       return res.status(403).json({ error: "Acesso negado" });
     }
 
+    const isLite = req.query.lite === '1' || req.query.lite === 'true';
+
     if (!db) {
       const client = mockClients.find((c) => c.id === id);
       if (client) {
@@ -1740,9 +1906,21 @@ app.get("/api/clients/:id", async (req, res) => {
         if (!isAdmin && normalizeCpfDigits(merged.cpf) !== normalizeCpfDigits(clientSession!.cpf)) {
           return res.status(403).json({ error: "Acesso negado" });
         }
-        return res.json(merged);
+        return res.json(isLite ? sanitizeClientForList(merged) : merged);
       }
       return res.status(404).json({ error: "Cliente não encontrado" });
+    }
+
+    if (isLite && db?.readSingleClientLightweight) {
+      const liteData = await db.readSingleClientLightweight(id);
+      if (!liteData) {
+        return res.status(404).json({ error: "Cliente não encontrado" });
+      }
+      const mergedLite = mergeClientDocData(id, liteData);
+      if (!isAdmin && normalizeCpfDigits(mergedLite.cpf) !== normalizeCpfDigits(clientSession!.cpf)) {
+        return res.status(403).json({ error: "Acesso negado" });
+      }
+      return res.json(mergedLite);
     }
 
     const docRef = doc(db, "clients", id);
@@ -1908,22 +2086,25 @@ app.post("/api/clients", async (req, res) => {
     
     // Process files (upload to Firebase Storage)
     const processedClient = await processClientFiles(client);
-    
-    await setDoc(doc(db, "clients", safeId), sanitizeForFirestore({
+    const { arquivos: processedArquivos, ...dadosWithoutArquivos } = processedClient;
+    const savedDoc = sanitizeForFirestore({
       id: safeId,
       nomeCompleto: client.nomeCompleto,
       cpf: formattedCpf,
       dataCadastro: pgDate,
-      dados: processedClient
-    }));
-      
-    invalidateClientsCache();
+      arquivos: Array.isArray(processedArquivos) ? processedArquivos : [],
+      dados: dadosWithoutArquivos,
+    });
+
+    await setDoc(doc(db, "clients", safeId), savedDoc);
+
+    upsertClientInCache(mergeClientDocData(safeId, savedDoc));
     const valorSol =
       client.simulacoes?.[0]?.valorSolicitado ||
       client.simulacao?.valorSolicitado ||
       client.valorSolicitado ||
       null;
-    broadcastUpdate('UPDATE_CLIENTS');
+    broadcastUpdate('UPDATE_CLIENTS', { clientId: safeId });
     broadcastUpdate('NEW_CLIENT', {
       id: safeId,
       nomeCompleto: client.nomeCompleto,
@@ -2085,11 +2266,101 @@ app.put("/api/clients/:id", async (req, res) => {
     }
 
     let client = { ...(req.body || {}) };
+    const preserveExistingAttachments = Boolean(client._preserveExistingAttachments);
+    delete client._preserveExistingAttachments;
     if (client.cpf) {
       client.cpf = normalizeCpfDigits(client.cpf);
     }
 
     const docRef = doc(db, "clients", id);
+
+    // Fast path for Cloud SQL when attachments are untouched (installments, approvals, freeze, notes, etc.)
+    if (preserveExistingAttachments && db?.writeClientDocPreserveArquivos && db?.readSingleClientLightweight) {
+      const existingLite = await db.readSingleClientLightweight(id);
+      if (!isAdmin) {
+        if (!existingLite) {
+          return { status: 404, body: { error: "Cliente não encontrado" } };
+        }
+        const existingMerged = mergeClientDocData(id, existingLite);
+        if (normalizeCpfDigits(existingMerged.cpf) !== normalizeCpfDigits(clientSession!.cpf)) {
+          return { status: 403, body: { error: "Não autorizado" } };
+        }
+        client.cpf = normalizeCpfDigits(existingMerged.cpf);
+        enforceNonAdminClientUpdateBoundaries(existingMerged, client);
+      }
+
+      if (existingLite) {
+        const prevDadosObj: any =
+          existingLite.dados && typeof existingLite.dados === "object" ? existingLite.dados : {};
+        const existingUpdateDate =
+          prevDadosObj?.dataAtualizacaoDados || existingLite.dataAtualizacaoDados || "";
+
+        const updateData: any = {
+          ...client,
+          ...(client.dataAtualizacaoDados
+            ? { dataAtualizacaoDados: String(client.dataAtualizacaoDados).slice(0, 64) }
+            : existingUpdateDate
+              ? { dataAtualizacaoDados: String(existingUpdateDate).slice(0, 64) }
+              : {}),
+        };
+        if (updateData.dataCadastro && typeof updateData.dataCadastro === "string" && updateData.dataCadastro.includes('/')) {
+          const parts = updateData.dataCadastro.split('/');
+          if (parts.length === 3) {
+            updateData.dataCadastro = `${parts[2]}-${parts[1]}-${parts[0]}`;
+          }
+        }
+        const sanitized = sanitizeForFirestore(updateData);
+        const topLevelFields = ['id', 'nomeCompleto', 'cpf', 'dataCadastro', 'dataAtualizacaoDados', 'fichaVisualizada', 'arquivos'];
+        const dados: any = {};
+        const finalData: any = {};
+        for (const key of Object.keys(sanitized)) {
+          if (key === 'arquivos') continue;
+          if (topLevelFields.includes(key)) {
+            finalData[key] = sanitized[key];
+          } else {
+            dados[key] = sanitized[key];
+          }
+        }
+        finalData.dados = dados;
+
+        const prevSims = prevDadosObj?.simulacoes || existingLite.simulacoes || [];
+        const newSims = dados.simulacoes || finalData.simulacoes || [];
+        if (prevSims.length > newSims.length || prevSims.some((ps: any, idx: number) => ps.anotacoes && !newSims[idx]?.anotacoes)) {
+          const now = new Date();
+          void db.collection("audit_history").add({
+            type: "simulation_or_note_modified",
+            clientId: id,
+            clientName: finalData.nomeCompleto || existingLite.nomeCompleto || "Cliente",
+            timestamp: now.toISOString(),
+            data: now.toISOString().split("T")[0],
+            hora: now.toTimeString().split(" ")[0].slice(0, 5),
+            previousSimulacoes: prevSims,
+            newSimulacoes: newSims,
+          }).catch(() => {});
+        }
+
+        const didUpdate = await db.writeClientDocPreserveArquivos(id, finalData);
+        if (didUpdate) {
+          const mergedCacheObj = mergeClientDocData(id, {
+            ...finalData,
+            arquivos: existingLite.arquivos || [],
+          });
+          upsertClientInCache(mergedCacheObj);
+          broadcastUpdate('UPDATE_CLIENTS', { clientId: id });
+          if (!isAdmin) {
+            broadcastUpdate('CLIENT_DATA_UPDATED', {
+              id,
+              nomeCompleto: finalData.nomeCompleto || existingLite.nomeCompleto || "Cliente",
+              cpf: finalData.cpf || existingLite.cpf || "",
+              dataAtualizacaoDados: finalData.dataAtualizacaoDados || new Date().toISOString(),
+              timestamp: new Date().toISOString(),
+            });
+          }
+          return { status: 200, body: { success: true, id } };
+        }
+      }
+    }
+
     const docSnap = await getDoc(docRef);
     if (!isAdmin) {
       if (!docSnap.exists()) {
@@ -2164,7 +2435,7 @@ app.put("/api/clients/:id", async (req, res) => {
     const sanitized = sanitizeForFirestore(updateData);
     
     // we want to nest everything except top level fields in 'dados' to match the existing schema
-    const topLevelFields = ['id', 'nomeCompleto', 'cpf', 'dataCadastro', 'dataAtualizacaoDados', 'arquivos'];
+    const topLevelFields = ['id', 'nomeCompleto', 'cpf', 'dataCadastro', 'dataAtualizacaoDados', 'fichaVisualizada', 'arquivos'];
     const dados: any = {};
     const finalData: any = {};
     for (const key of Object.keys(sanitized)) {
@@ -2174,32 +2445,31 @@ app.put("/api/clients/:id", async (req, res) => {
             dados[key] = sanitized[key];
         }
     }
+    delete dados.arquivos;
     finalData.dados = dados;
 
     if (docSnap.exists()) {
-      try {
-        const prevData = prevDataSnapshot;
-        const prevSims = prevDadosObj?.simulacoes || prevData.simulacoes || [];
-        const newSims = dados.simulacoes || finalData.simulacoes || [];
-        if (prevSims.length > newSims.length || prevSims.some((ps: any, idx: number) => ps.anotacoes && !newSims[idx]?.anotacoes)) {
-          const now = new Date();
-          await db.collection("audit_history").add({
-            type: "simulation_or_note_modified",
-            clientId: id,
-            clientName: finalData.nomeCompleto || prevData.nomeCompleto || "Cliente",
-            timestamp: now.toISOString(),
-            data: now.toISOString().split("T")[0],
-            hora: now.toTimeString().split(" ")[0].slice(0, 5),
-            previousSimulacoes: prevSims,
-            newSimulacoes: newSims,
-          });
-        }
-      } catch (e) {}
+      const prevData = prevDataSnapshot;
+      const prevSims = prevDadosObj?.simulacoes || prevData.simulacoes || [];
+      const newSims = dados.simulacoes || finalData.simulacoes || [];
+      if (prevSims.length > newSims.length || prevSims.some((ps: any, idx: number) => ps.anotacoes && !newSims[idx]?.anotacoes)) {
+        const now = new Date();
+        void db.collection("audit_history").add({
+          type: "simulation_or_note_modified",
+          clientId: id,
+          clientName: finalData.nomeCompleto || prevData.nomeCompleto || "Cliente",
+          timestamp: now.toISOString(),
+          data: now.toISOString().split("T")[0],
+          hora: now.toTimeString().split(" ")[0].slice(0, 5),
+          previousSimulacoes: prevSims,
+          newSimulacoes: newSims,
+        }).catch(() => {});
+      }
     }
 
     await setDoc(docRef, finalData);
     
-    invalidateClientsCache();
+    upsertClientInCache(mergeClientDocData(id, finalData));
     broadcastUpdate('UPDATE_CLIENTS', { clientId: id });
     if (!isAdmin) {
       broadcastUpdate('CLIENT_DATA_UPDATED', {
@@ -2238,44 +2508,63 @@ app.post("/api/clients/:id/confirm-data-update", requireAdmin, async (req, res) 
         dataAtualizacaoDados: nowISO,
       };
       syncData();
-      invalidateClientsCache();
+      upsertClientInCache(mergeClientDocData(id, mockClients[idx]));
       broadcastUpdate("UPDATE_CLIENTS", { clientId: id });
       return res.json({ success: true, dataAtualizacaoDados: nowISO });
     }
 
-    const docRef = doc(db, "clients", id);
-    const docSnap = await getDoc(docRef);
-    if (!docSnap.exists()) {
-      return res.status(404).json({ error: "Cliente não encontrado" });
-    }
-
-    const prevData = docSnap.data();
-    let prevDados: any = {};
-    if (typeof prevData?.dados === "string") {
-      try {
-        prevDados = JSON.parse(prevData.dados);
-      } catch {
-        prevDados = {};
+    const result = await enqueueClientWrite(id, async () => {
+      if (db?.fastConfirmClientDataUpdate) {
+        const updatedRow = await db.fastConfirmClientDataUpdate(id, nowISO);
+        if (!updatedRow) {
+          return { status: 404, body: { error: "Cliente não encontrado" } };
+        }
+        upsertClientInCache(mergeClientDocData(id, updatedRow));
+        broadcastUpdate("UPDATE_CLIENTS", { clientId: id });
+        return { status: 200, body: { success: true, dataAtualizacaoDados: nowISO } };
       }
-    } else if (prevData?.dados && typeof prevData.dados === "object") {
-      prevDados = { ...prevData.dados };
-    }
 
-    await setDoc(
-      docRef,
-      sanitizeForFirestore({
-        dataAtualizacaoDados: nowISO,
-        dados: {
-          ...prevDados,
+      const docRef = doc(db, "clients", id);
+      const docSnap = await getDoc(docRef);
+      if (!docSnap.exists()) {
+        return { status: 404, body: { error: "Cliente não encontrado" } };
+      }
+
+      const prevData = docSnap.data();
+      let prevDados: any = {};
+      if (typeof prevData?.dados === "string") {
+        try {
+          prevDados = JSON.parse(prevData.dados);
+        } catch {
+          prevDados = {};
+        }
+      } else if (prevData?.dados && typeof prevData.dados === "object") {
+        prevDados = { ...prevData.dados };
+      }
+
+      await setDoc(
+        docRef,
+        sanitizeForFirestore({
           dataAtualizacaoDados: nowISO,
-        },
-      }),
-      { merge: true },
-    );
+          dados: {
+            ...prevDados,
+            dataAtualizacaoDados: nowISO,
+          },
+        }),
+        { merge: true },
+      );
 
-    invalidateClientsCache();
-    broadcastUpdate("UPDATE_CLIENTS", { clientId: id });
-    res.json({ success: true, dataAtualizacaoDados: nowISO });
+      upsertClientInCache(
+        mergeClientDocData(id, {
+          ...prevData,
+          dataAtualizacaoDados: nowISO,
+          dados: { ...prevDados, dataAtualizacaoDados: nowISO },
+        }),
+      );
+      broadcastUpdate("UPDATE_CLIENTS", { clientId: id });
+      return { status: 200, body: { success: true, dataAtualizacaoDados: nowISO } };
+    });
+    return res.status(result.status).json(result.body);
   } catch (error) {
     console.error("Error confirming client data update:", error);
     res.status(500).json({ error: "Falha ao confirmar atualização de dados do cliente" });
@@ -2294,13 +2583,24 @@ app.post("/api/clients/:id/view-ficha", requireAdmin, async (req, res) => {
       if (idx !== -1) {
         mockClients[idx].fichaVisualizada = true;
         syncData();
-        invalidateClientsCache();
+        upsertClientInCache(mergeClientDocData(id, mockClients[idx]));
+      }
+      return res.json({ success: true });
+    }
+    if (db?.fastMarkClientFichaViewed) {
+      await db.fastMarkClientFichaViewed(id);
+      const existingCached = (cachedClientsList || []).find((c) => c.id === id);
+      if (existingCached) {
+        upsertClientInCache({ ...existingCached, fichaVisualizada: true });
       }
       return res.json({ success: true });
     }
     const docRef = doc(db, "clients", id);
     await setDoc(docRef, { fichaVisualizada: true }, { merge: true });
-    invalidateClientsCache();
+    const existingCached = (cachedClientsList || []).find((c) => c.id === id);
+    if (existingCached) {
+      upsertClientInCache({ ...existingCached, fichaVisualizada: true });
+    }
     res.json({ success: true });
   } catch (error) {
     console.error("Error marking ficha as viewed:", error);
@@ -2322,29 +2622,27 @@ app.delete("/api/clients/:id", requireAdmin, async (req, res) => {
       }
       mockClients = mockClients.filter((c) => c.id !== id);
       syncData();
-      invalidateClientsCache();
+      removeClientFromCache(id);
       broadcastUpdate('UPDATE_CLIENTS', { clientId: id });
       return res.json({ success: true });
     }
 
     const clientSnap = await getDoc(doc(db, "clients", id));
     if (clientSnap.exists()) {
-      try {
-        const now = new Date();
-        await db.collection("audit_history").add({
-          type: "client_deleted",
-          clientId: id,
-          clientData: clientSnap.data(),
-          timestamp: now.toISOString(),
-          data: now.toISOString().split("T")[0],
-          hora: now.toTimeString().split(" ")[0].slice(0, 5),
-        });
-      } catch (e) {}
+      const now = new Date();
+      void db.collection("audit_history").add({
+        type: "client_deleted",
+        clientId: id,
+        clientData: clientSnap.data(),
+        timestamp: now.toISOString(),
+        data: now.toISOString().split("T")[0],
+        hora: now.toTimeString().split(" ")[0].slice(0, 5),
+      }).catch(() => {});
     }
 
     await deleteDoc(doc(db, "clients", id));
       
-    invalidateClientsCache();
+    removeClientFromCache(id);
     broadcastUpdate('UPDATE_CLIENTS', { clientId: id });
     res.json({ success: true });
   } catch (error) {
@@ -2373,12 +2671,13 @@ app.post("/api/clients/:id/restore", requireAdmin, async (req, res) => {
         mockClients.push(normalizedClient);
       }
       syncData();
-      invalidateClientsCache();
+      upsertClientInCache(normalizedClient);
       broadcastUpdate('UPDATE_CLIENTS', { clientId: id });
       return res.json({ success: true });
     }
-    await setDoc(doc(db, "clients", id), sanitizeForFirestore(clientData));
-    invalidateClientsCache();
+    const sanitized = sanitizeForFirestore(clientData);
+    await setDoc(doc(db, "clients", id), sanitized);
+    upsertClientInCache(mergeClientDocData(id, sanitized));
     broadcastUpdate('UPDATE_CLIENTS', { clientId: id });
     res.json({ success: true });
   } catch (error) {
@@ -3003,14 +3302,8 @@ const loadAllClientsForSchedule = async (): Promise<any[]> => {
     return cachedRawClientsList;
   }
   try {
-    const snap = await db.collection("clients").get();
-    const rawClients = snap.docs.map((d: any) => mergeClientDocData(d.id, d.data()));
-    cachedRawClientsList = rawClients;
-    lastKnownRawClientsList = rawClients;
-    cachedClientsList = rawClients.map(sanitizeClientForList);
-    lastKnownClientsList = cachedClientsList;
-    lastClientsFetchTime = now;
-    return rawClients;
+    await refreshClientsListFromStore();
+    return cachedRawClientsList || [];
   } catch (err) {
     if (lastKnownRawClientsList) {
       return lastKnownRawClientsList;
