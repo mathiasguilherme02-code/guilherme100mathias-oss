@@ -1169,8 +1169,8 @@ const mergeClientDocData = (docId: string, data: any) => {
   return merged;
 };
 
-const CLIENTS_CACHE_TTL_MS = 5 * 60 * 1000; // 5 min TTL (kept warm & updated in-place on writes)
-const CLIENT_LOGIN_CACHE_TTL_MS = 60 * 1000; // 1 min TTL for repeated logins/refreshes
+const CLIENTS_CACHE_TTL_MS = 25 * 1000; // 25s TTL (kept warm & updated in-place on writes, fast PG read on cross-instance refresh)
+const CLIENT_LOGIN_CACHE_TTL_MS = 15 * 1000; // 15s TTL for repeated logins/refreshes
 let cachedClientsList: any[] | null = null;
 let cachedRawClientsList: any[] | null = null;
 let lastKnownClientsList: any[] | null = null;
@@ -1201,16 +1201,33 @@ function upsertClientInCache(mergedClient: any) {
     if (!Array.isArray(arr)) return null;
     const idx = arr.findIndex((c) => c.id === item.id);
     const next = [...arr];
-    if (idx >= 0) next[idx] = { ...next[idx], ...item };
+    if (idx >= 0) next[idx] = item;
     else next.unshift(item);
     return sortByCadDesc(next);
   };
 
   cachedClientsList = upsertInto(cachedClientsList, sanitized);
   lastKnownClientsList = upsertInto(lastKnownClientsList, sanitized);
-  cachedRawClientsList = upsertInto(cachedRawClientsList, mergedClient);
-  lastKnownRawClientsList = upsertInto(lastKnownRawClientsList, mergedClient);
 
+  // Only keep full unstripped records in cachedRawClientsList (never lite records missing attachment URLs)
+  const hasStrippedAttachmentMeta =
+    Array.isArray(mergedClient.arquivos) &&
+    mergedClient.arquivos.some((a: any) => a && typeof a === "object" && a.hasAttachment && !a.url);
+  if (hasStrippedAttachmentMeta) {
+    if (Array.isArray(cachedRawClientsList)) {
+      cachedRawClientsList = cachedRawClientsList.filter((c) => c.id !== mergedClient.id);
+    }
+    if (Array.isArray(lastKnownRawClientsList)) {
+      lastKnownRawClientsList = lastKnownRawClientsList.filter((c) => c.id !== mergedClient.id);
+    }
+  } else {
+    cachedRawClientsList = upsertInto(cachedRawClientsList, mergedClient);
+    lastKnownRawClientsList = upsertInto(lastKnownRawClientsList, mergedClient);
+  }
+
+  for (const [k, v] of clientLoginCache.entries()) {
+    if (v?.data?.id === mergedClient.id) clientLoginCache.delete(k);
+  }
   const cpfDigits = normalizeCpfDigits(mergedClient.cpf);
   if (cpfDigits) {
     clientLoginCache.delete(cpfDigits);
@@ -1308,14 +1325,21 @@ app.post("/api/clients/login", async (req, res) => {
       });
     }
 
-    // Fallback: check full client list in case cpf was stored with extra spaces or nested only in dados.cpf
+    // Fallback: locate matching client ID in lightweight list, then fetch full doc with attachments
     const allClients = await loadAllClientsForSchedule();
     const fallbackMatch = findClientInArrayByCpf(allClients, formattedCpf);
     if (fallbackMatch) {
-      clientLoginCache.set(formattedCpf, { data: fallbackMatch, ts: now });
+      let fullFallback = fallbackMatch;
+      try {
+        const fullSnap = await getDoc(doc(db, "clients", fallbackMatch.id));
+        if (fullSnap.exists()) {
+          fullFallback = mergeClientDocData(fullSnap.id, fullSnap.data());
+        }
+      } catch {}
+      clientLoginCache.set(formattedCpf, { data: fullFallback, ts: now });
       return res.json({
-        ...fallbackMatch,
-        clientToken: createClientSessionToken(fallbackMatch.id, formattedCpf),
+        ...fullFallback,
+        clientToken: createClientSessionToken(fullFallback.id, formattedCpf),
       });
     }
 
@@ -1348,6 +1372,29 @@ app.post("/api/clients/login", async (req, res) => {
   }
 });
 
+const normalizePixConfig = (raw: any) => {
+  const validTypes = new Set(['auto', 'telefone', 'cpf_cnpj', 'email', 'aleatoria']);
+  const keyType =
+    typeof raw?.keyType === 'string' && validTypes.has(raw.keyType)
+      ? raw.keyType
+      : 'telefone';
+  return {
+    pixKey:
+      typeof raw?.pixKey === 'string' && raw.pixKey.trim()
+        ? raw.pixKey.trim().slice(0, 120)
+        : '31972323040',
+    keyType,
+    merchantName:
+      typeof raw?.merchantName === 'string' && raw.merchantName.trim()
+        ? raw.merchantName.trim().slice(0, 25)
+        : 'SILMARA GM EMPRESTIMO',
+    merchantCity:
+      typeof raw?.merchantCity === 'string' && raw.merchantCity.trim()
+        ? raw.merchantCity.trim().slice(0, 15)
+        : 'BELO HORIZONTE',
+  };
+};
+
 const buildDefaultSettings = () => ({
   taxaJuros: '40',
   taxaAtrasoDia: '8',
@@ -1366,6 +1413,7 @@ const buildDefaultSettings = () => ({
   newClientAlertConfig: { ...DEFAULT_NEW_CLIENT_ALERT_CONFIG },
   quietHoursConfig: { ...DEFAULT_QUIET_HOURS_CONFIG },
   businessHoursConfig: { ...DEFAULT_BUSINESS_HOURS_CONFIG },
+  pixConfig: normalizePixConfig(null),
 });
 
 const normalizeLoadedSettings = (raw: any) => {
@@ -1407,6 +1455,7 @@ const normalizeLoadedSettings = (raw: any) => {
   data.newClientAlertConfig = normalizeNewClientAlertConfig(data.newClientAlertConfig);
   data.quietHoursConfig = normalizeQuietHoursConfig(data.quietHoursConfig);
   data.businessHoursConfig = normalizeBusinessHoursConfig(data.businessHoursConfig);
+  data.pixConfig = normalizePixConfig(data.pixConfig);
   data.msgLembretePromessaPagamento =
     typeof data.msgLembretePromessaPagamento === 'string' &&
     data.msgLembretePromessaPagamento.trim()
@@ -1426,7 +1475,7 @@ const pickPublicSettings = (data: any) => ({
   feriadosConfig: normalizeFeriadosConfig(data?.feriadosConfig),
 });
 
-const SETTINGS_CACHE_TTL_MS = 5 * 60 * 1000;
+const SETTINGS_CACHE_TTL_MS = 25 * 1000;
 let cachedServerSettings: any = null;
 let lastSettingsFetchTime = 0;
 
@@ -1533,9 +1582,10 @@ app.put("/api/settings", requireAdmin, async (req, res) => {
       newClientAlertConfig,
       quietHoursConfig,
       businessHoursConfig,
+      pixConfig,
     } = req.body;
 
-    const currentSettings = await loadServerSettings();
+    const currentSettings = await loadServerSettings(true);
     const mergedAutoConfig = autoScheduleConfig
       ? normalizeAutoScheduleConfig({
           ...currentSettings.autoScheduleConfig,
@@ -1661,6 +1711,9 @@ app.put("/api/settings", requireAdmin, async (req, res) => {
       ...(businessHoursConfig !== undefined
         ? { businessHoursConfig: normalizeBusinessHoursConfig(businessHoursConfig) }
         : {}),
+      ...(pixConfig !== undefined
+        ? { pixConfig: normalizePixConfig(pixConfig) }
+        : {}),
     };
 
     const mergedSettings = normalizeLoadedSettings({
@@ -1770,7 +1823,7 @@ app.put("/api/settings", requireAdmin, async (req, res) => {
     }
 
     broadcastUpdate('UPDATE_SETTINGS');
-    return { status: 200, body: { success: true, refreshedQueueCount } };
+    return { status: 200, body: { success: true, refreshedQueueCount, settings: mergedSettings } };
     });
     return res.status(result.status).json(result.body);
   } catch (error) {
@@ -1820,8 +1873,8 @@ async function refreshClientsListFromStore(): Promise<any[]> {
             new Date(b.dataCadastro || 0).getTime() - new Date(a.dataCadastro || 0).getTime(),
         );
       const parsedClients = rawLite.map(sanitizeClientForList);
-      cachedRawClientsList = rawLite;
-      lastKnownRawClientsList = rawLite;
+      // Do NOT store stripped rawLite into cachedRawClientsList (login/raw cache requires full attachment URLs)
+      cachedRawClientsList = null;
       cachedClientsList = parsedClients;
       lastKnownClientsList = parsedClients;
       lastClientsFetchTime = now;
@@ -2267,7 +2320,9 @@ app.put("/api/clients/:id", async (req, res) => {
 
     let client = { ...(req.body || {}) };
     const preserveExistingAttachments = Boolean(client._preserveExistingAttachments);
+    const syncArquivos = Boolean(client._syncArquivos);
     delete client._preserveExistingAttachments;
+    delete client._syncArquivos;
     if (client.cpf) {
       client.cpf = normalizeCpfDigits(client.cpf);
     }
@@ -2394,6 +2449,8 @@ app.put("/api/clients/:id", async (req, res) => {
          client.dados.arquivos = restoreMissingAttachmentUrls(client.dados.arquivos, existingArquivos);
        }
        client = await processClientFiles(client);
+    } else if (syncArquivos && Array.isArray(client.arquivos)) {
+       client.arquivos = [];
     } else {
        client.arquivos = existingArquivos;
     }
@@ -2584,6 +2641,7 @@ app.post("/api/clients/:id/view-ficha", requireAdmin, async (req, res) => {
         mockClients[idx].fichaVisualizada = true;
         syncData();
         upsertClientInCache(mergeClientDocData(id, mockClients[idx]));
+        broadcastUpdate('UPDATE_CLIENTS', { clientId: id });
       }
       return res.json({ success: true });
     }
@@ -2593,6 +2651,7 @@ app.post("/api/clients/:id/view-ficha", requireAdmin, async (req, res) => {
       if (existingCached) {
         upsertClientInCache({ ...existingCached, fichaVisualizada: true });
       }
+      broadcastUpdate('UPDATE_CLIENTS', { clientId: id });
       return res.json({ success: true });
     }
     const docRef = doc(db, "clients", id);
@@ -2601,6 +2660,7 @@ app.post("/api/clients/:id/view-ficha", requireAdmin, async (req, res) => {
     if (existingCached) {
       upsertClientInCache({ ...existingCached, fichaVisualizada: true });
     }
+    broadcastUpdate('UPDATE_CLIENTS', { clientId: id });
     res.json({ success: true });
   } catch (error) {
     console.error("Error marking ficha as viewed:", error);
@@ -2714,6 +2774,7 @@ app.post("/api/admin/restore-deleted-simulations", requireAdmin, async (req, res
 
 // Get Chat Messages (Admin or owning client session)
 app.get("/api/chat/:clientId", async (req, res) => {
+  res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
   try {
     const { clientId } = req.params;
     if (!clientId || typeof clientId !== "string" || clientId.includes("/") || clientId.length > 128) {
@@ -2879,7 +2940,7 @@ app.put("/api/chat/:clientId/read", async (req, res) => {
   }
 });
 
-const CHATS_CACHE_TTL_MS = 2 * 60 * 1000;
+const CHATS_CACHE_TTL_MS = 20 * 1000;
 let cachedChatsList: any[] | null = null;
 let lastKnownChatsList: any[] | null = null;
 let lastChatsFetchTime = 0;
@@ -2891,6 +2952,7 @@ function invalidateChatsCache() {
 
 // Get all chats summary for admin
 app.get("/api/chats", requireAdmin, async (req, res) => {
+  res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
   try {
     if (!db) {
       const chats = Object.entries(mockChats)
@@ -2900,8 +2962,9 @@ app.get("/api/chats", requireAdmin, async (req, res) => {
         );
       return res.json(chats);
     }
+    const forceFresh = req.query.fresh === '1' || req.query.fresh === 'true';
     const now = Date.now();
-    if (cachedChatsList && now - lastChatsFetchTime < CHATS_CACHE_TTL_MS) {
+    if (!forceFresh && cachedChatsList && now - lastChatsFetchTime < CHATS_CACHE_TTL_MS) {
       return res.json(cachedChatsList);
     }
     const querySnapshot = await getDocs(collection(db, "chats"));
@@ -3298,21 +3361,20 @@ const loadAllClientsForSchedule = async (): Promise<any[]> => {
     return mockClients.map((c) => mergeClientDocData(c.id, c));
   }
   const now = Date.now();
-  if (cachedRawClientsList && now - lastClientsFetchTime < CLIENTS_CACHE_TTL_MS) {
-    return cachedRawClientsList;
+  if (cachedClientsList && now - lastClientsFetchTime < CLIENTS_CACHE_TTL_MS) {
+    return cachedClientsList;
   }
   try {
-    await refreshClientsListFromStore();
-    return cachedRawClientsList || [];
+    return await refreshClientsListFromStore();
   } catch (err) {
-    if (lastKnownRawClientsList) {
-      return lastKnownRawClientsList;
+    if (lastKnownClientsList) {
+      return lastKnownClientsList;
     }
     throw err;
   }
 };
 
-const SCHEDULE_LOGS_CACHE_TTL_MS = 2 * 60 * 1000;
+const SCHEDULE_LOGS_CACHE_TTL_MS = 30 * 1000;
 let cachedScheduleLogs: ScheduledWhatsAppNotification[] | null = null;
 let lastKnownScheduleLogs: ScheduledWhatsAppNotification[] | null = null;
 let lastScheduleLogsFetchTime = 0;
@@ -4448,6 +4510,7 @@ const runPaymentReminderPushCheck = async (options: {
 };
 
 app.get("/api/push/status", requireAdmin, async (req, res) => {
+  res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
   try {
     const vapid = await ensureVapidKeys();
     const settings = await loadServerSettings();
@@ -4661,7 +4724,12 @@ app.all("/api/push/send-reminders-now", (_req, res) => {
 });
 
 app.get("/api/whatsapp-schedule", requireAdmin, async (req, res) => {
+  res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
   try {
+    if (req.query.fresh === '1' || req.query.fresh === 'true') {
+      invalidateSettingsCache();
+      invalidateScheduleLogsCache();
+    }
     const settings = await loadServerSettings();
     const logs = await loadScheduleLogsFromStore();
     const todayISO = getBrazilTodayISO();

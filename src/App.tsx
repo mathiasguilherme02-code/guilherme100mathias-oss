@@ -125,6 +125,7 @@ import {
 } from "./utils/cepMask";
 import { CepLookupStatusBadge } from "./components/CepLookupStatusBadge";
 import type { PixQrModalTarget } from "./components/PixQrModal";
+import { DEFAULT_PIX_CONFIG, PixConfig } from "./utils/pixPayload";
 import type { LoanSimpleReportTarget } from "./components/LoanSimpleReportModal";
 
 const PushNotificationPanel = lazy(() =>
@@ -1119,6 +1120,7 @@ export default function App() {
 
   const saveSettingsSerialized = async (
     buildPayload: (current: any) => any,
+    buildPatch?: (nextState: any) => Record<string, any>,
   ): Promise<{
     ok: boolean;
     data?: any;
@@ -1128,9 +1130,10 @@ export default function App() {
     const token = adminTokenRef.current;
     if (!token) return { ok: false };
     const run = async () => {
-      const payload = buildPayload(adminSettingsRef.current);
-      adminSettingsRef.current = payload;
-      setAdminSettings(payload);
+      const nextState = buildPayload(adminSettingsRef.current);
+      adminSettingsRef.current = nextState;
+      setAdminSettings(nextState);
+      const requestBody = buildPatch ? buildPatch(nextState) : nextState;
       const res = await fetch("/api/settings", {
         method: "PUT",
         headers: {
@@ -1138,13 +1141,49 @@ export default function App() {
           Authorization: `Bearer ${token}`,
         },
         cache: "no-store",
-        body: JSON.stringify(payload),
+        body: JSON.stringify(requestBody),
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
         handleAdminAuthFailure(res.status, data?.error || data?.code);
+        return { ok: false, data, payload: nextState, status: res.status };
       }
-      return { ok: res.ok, data, payload, status: res.status };
+      let finalMerged = nextState;
+      if (data?.settings && typeof data.settings === "object") {
+        const s = data.settings;
+        const patchKeys = buildPatch ? Object.keys(requestBody) : null;
+        const preserveUnsavedWa =
+          hasUnsavedWaChangesRef.current &&
+          (!patchKeys || !patchKeys.some((k) => k.startsWith("msg") || k === "diasLembreteAntecipado" || k === "whatsappAppMode" || k === "customWhatsAppTemplates"));
+        const preserveUnsavedPromise =
+          hasUnsavedPromiseTemplateChangesRef.current &&
+          (!patchKeys || !patchKeys.includes("msgLembretePromessaPagamento"));
+        finalMerged = {
+          ...nextState,
+          ...s,
+          ...(preserveUnsavedWa
+            ? {
+                diasLembreteAntecipado: nextState.diasLembreteAntecipado,
+                whatsappAppMode: nextState.whatsappAppMode,
+                msgLembreteAVencer: nextState.msgLembreteAVencer,
+                msgLembretePreVencimento: nextState.msgLembretePreVencimento,
+                msgLembreteVenceHoje: nextState.msgLembreteVenceHoje,
+                msgLembreteCongelado: nextState.msgLembreteCongelado,
+                msgLembreteConfirmacao: nextState.msgLembreteConfirmacao,
+                msgLembreteVencido: nextState.msgLembreteVencido,
+                msgLembreteRecadastro: nextState.msgLembreteRecadastro,
+                msgTelefones: nextState.msgTelefones,
+                customWhatsAppTemplates: nextState.customWhatsAppTemplates,
+              }
+            : {}),
+          ...(preserveUnsavedPromise
+            ? { msgLembretePromessaPagamento: nextState.msgLembretePromessaPagamento }
+            : {}),
+        };
+        adminSettingsRef.current = finalMerged;
+        setAdminSettings(finalMerged);
+      }
+      return { ok: true, data, payload: finalMerged, status: res.status };
     };
     const next = settingsSaveQueueRef.current.then(run, run);
     settingsSaveQueueRef.current = next.catch(() => {});
@@ -1480,11 +1519,19 @@ export default function App() {
       return updated;
     });
 
-    if (adminToken) {
-      fetch(`/api/clients/${clientId}/view-ficha`, {
+    const activeAdminToken = adminTokenRef.current;
+    if (activeAdminToken) {
+      fetch(`/api/clients/${encodeURIComponent(clientId)}/view-ficha`, {
         method: "POST",
-        headers: { Authorization: `Bearer ${adminToken}` },
-      }).catch(() => {});
+        headers: { Authorization: `Bearer ${activeAdminToken}` },
+        cache: "no-store",
+      })
+        .then((res) => {
+          if (res.status === 401 || res.status === 403) {
+            handleAdminAuthFailure(res.status);
+          }
+        })
+        .catch(() => {});
     }
   };
 
@@ -1715,6 +1762,7 @@ export default function App() {
     } as BusinessHoursConfig,
     msgLembretePromessaPagamento: DEFAULT_PROMISE_REMINDER_TEMPLATE,
     paymentPromiseReminders: [] as PaymentPromiseReminder[],
+    pixConfig: { ...DEFAULT_PIX_CONFIG } as PixConfig,
   });
   const adminSettingsRef = useRef(adminSettings);
   useEffect(() => {
@@ -2153,24 +2201,30 @@ export default function App() {
   };
 
   const handleSaveAutoScheduleSettings = async () => {
-    if (!adminToken) return;
+    if (!adminTokenRef.current) return;
     setIsSavingAutoSchedule(true);
     try {
-      const { ok, payload } = await saveSettingsSerialized((current) => {
-        const normalizedDias = String(
-          Math.min(
-            60,
-            Math.max(
-              1,
-              parseInt(String(current.diasLembreteAntecipado || "3"), 10) || 3,
+      const { ok, payload } = await saveSettingsSerialized(
+        (current) => {
+          const normalizedDias = String(
+            Math.min(
+              60,
+              Math.max(
+                1,
+                parseInt(String(current.diasLembreteAntecipado || "3"), 10) || 3,
+              ),
             ),
-          ),
-        );
-        return {
-          ...current,
-          diasLembreteAntecipado: normalizedDias,
-        };
-      });
+          );
+          return {
+            ...current,
+            diasLembreteAntecipado: normalizedDias,
+          };
+        },
+        (next) => ({
+          autoScheduleConfig: next.autoScheduleConfig,
+          diasLembreteAntecipado: next.diasLembreteAntecipado,
+        }),
+      );
       if (ok && payload) {
         setLastSavedWaSnapshot(extractWaSettingsSnapshot(payload));
         toast.success("Configurações de agendamento automático salvas!");
@@ -2186,28 +2240,34 @@ export default function App() {
   };
 
   const handleSaveLeadTimeSettings = async () => {
-    if (!adminToken) return;
+    if (!adminTokenRef.current) return;
     setIsSavingLeadTime(true);
     try {
       const normalizedPush = normalizePushConfig(pushConfig);
       setPushConfig(normalizedPush);
       let savedDias = "3";
-      const { ok, data, payload } = await saveSettingsSerialized((current) => {
-        savedDias = String(
-          Math.min(
-            60,
-            Math.max(
-              1,
-              parseInt(String(current.diasLembreteAntecipado || "3"), 10) || 3,
+      const { ok, data, payload } = await saveSettingsSerialized(
+        (current) => {
+          savedDias = String(
+            Math.min(
+              60,
+              Math.max(
+                1,
+                parseInt(String(current.diasLembreteAntecipado || "3"), 10) || 3,
+              ),
             ),
-          ),
-        );
-        return {
-          ...current,
-          diasLembreteAntecipado: savedDias,
-          pushConfig: normalizedPush,
-        };
-      });
+          );
+          return {
+            ...current,
+            diasLembreteAntecipado: savedDias,
+            pushConfig: normalizedPush,
+          };
+        },
+        (next) => ({
+          diasLembreteAntecipado: next.diasLembreteAntecipado,
+          pushConfig: next.pushConfig,
+        }),
+      );
 
       if (ok && payload) {
         setLastSavedWaSnapshot(extractWaSettingsSnapshot(payload));
@@ -2232,12 +2292,17 @@ export default function App() {
   };
 
   const handleSaveFeriadosSettings = async () => {
-    if (!adminToken) return;
+    if (!adminTokenRef.current) return;
     setIsSavingFeriados(true);
     try {
-      const { ok, payload } = await saveSettingsSerialized((current) => ({
-        ...current,
-      }));
+      const { ok, payload } = await saveSettingsSerialized(
+        (current) => ({
+          ...current,
+        }),
+        (next) => ({
+          feriadosConfig: next.feriadosConfig,
+        }),
+      );
       if (ok && payload) {
         setLastSavedWaSnapshot(extractWaSettingsSnapshot(payload));
         toast.success("Feriados salvos e aplicados ao cálculo do 5º dia útil!");
@@ -2575,10 +2640,13 @@ export default function App() {
     }
     setIsSavingBusinessHoursConfig(true);
     try {
-      const { ok, payload } = await saveSettingsSerialized((current) => ({
-        ...current,
-        businessHoursConfig: cfgToSave,
-      }));
+      const { ok, payload } = await saveSettingsSerialized(
+        (current) => ({
+          ...current,
+          businessHoursConfig: cfgToSave,
+        }),
+        (next) => ({ businessHoursConfig: next.businessHoursConfig }),
+      );
       if (ok && payload) {
         setLastSavedWaSnapshot(extractWaSettingsSnapshot(payload));
         setSavedBusinessHoursSnapshot(JSON.stringify(cfgToSave));
@@ -2600,7 +2668,7 @@ export default function App() {
     const templateToSave =
       String(adminSettingsRef.current.msgLembretePromessaPagamento || "").trim() ||
       DEFAULT_PROMISE_REMINDER_TEMPLATE;
-    if (!adminToken) {
+    if (!adminTokenRef.current) {
       setAdminSettings((prev) => ({
         ...prev,
         msgLembretePromessaPagamento: templateToSave,
@@ -2609,10 +2677,15 @@ export default function App() {
     }
     setIsSavingPromiseReminder(true);
     try {
-      const { ok } = await saveSettingsSerialized((current) => ({
-        ...current,
-        msgLembretePromessaPagamento: templateToSave,
-      }));
+      const { ok } = await saveSettingsSerialized(
+        (current) => ({
+          ...current,
+          msgLembretePromessaPagamento: templateToSave,
+        }),
+        (next) => ({
+          msgLembretePromessaPagamento: next.msgLembretePromessaPagamento,
+        }),
+      );
       if (ok) {
         setSavedPromiseTemplateSnapshot(templateToSave);
         toast.success("Modelo de lembrete de promessa salvo com sucesso!");
@@ -2631,7 +2704,7 @@ export default function App() {
     successMessage?: string,
   ): Promise<boolean> => {
     const normalizedList = normalizePaymentPromiseReminders(nextList);
-    if (!adminToken) {
+    if (!adminTokenRef.current) {
       setAdminSettings((prev) => ({
         ...prev,
         paymentPromiseReminders: normalizedList,
@@ -2640,10 +2713,13 @@ export default function App() {
     }
     setIsSavingPromiseReminder(true);
     try {
-      const { ok } = await saveSettingsSerialized((current) => ({
-        ...current,
-        paymentPromiseReminders: normalizedList,
-      }));
+      const { ok } = await saveSettingsSerialized(
+        (current) => ({
+          ...current,
+          paymentPromiseReminders: normalizedList,
+        }),
+        (next) => ({ paymentPromiseReminders: next.paymentPromiseReminders }),
+      );
       if (ok) {
         toast.success(
           successMessage || "Lembretes de promessa atualizados com sucesso!",
@@ -2739,10 +2815,13 @@ export default function App() {
     }
     setIsSavingQuietHoursConfig(true);
     try {
-      const { ok, payload } = await saveSettingsSerialized((current) => ({
-        ...current,
-        quietHoursConfig: cfgToSave,
-      }));
+      const { ok, payload } = await saveSettingsSerialized(
+        (current) => ({
+          ...current,
+          quietHoursConfig: cfgToSave,
+        }),
+        (next) => ({ quietHoursConfig: next.quietHoursConfig }),
+      );
       if (ok && payload) {
         setLastSavedWaSnapshot(extractWaSettingsSnapshot(payload));
         toast.success(
@@ -2766,7 +2845,7 @@ export default function App() {
     const cfgToSave = normalizeNewClientAlertConfig(
       overrideConfig || adminSettingsRef.current.newClientAlertConfig,
     );
-    if (!adminToken) {
+    if (!adminTokenRef.current) {
       setAdminSettings((prev) => ({
         ...prev,
         newClientAlertConfig: cfgToSave,
@@ -2775,10 +2854,13 @@ export default function App() {
     }
     setIsSavingNewClientAlertConfig(true);
     try {
-      const { ok, payload } = await saveSettingsSerialized((current) => ({
-        ...current,
-        newClientAlertConfig: cfgToSave,
-      }));
+      const { ok, payload } = await saveSettingsSerialized(
+        (current) => ({
+          ...current,
+          newClientAlertConfig: cfgToSave,
+        }),
+        (next) => ({ newClientAlertConfig: next.newClientAlertConfig }),
+      );
       if (ok && payload) {
         setLastSavedWaSnapshot(extractWaSettingsSnapshot(payload));
         toast.success(
@@ -3415,12 +3497,17 @@ export default function App() {
     scrollToBottom();
   }, [chatMessages, isChatOpen]);
 
-  const fetchChats = async () => {
-    if (!adminToken) return;
+  const fetchChats = async (forceFresh = false) => {
+    const activeToken = adminTokenRef.current;
+    if (!activeToken) return;
     try {
-      const res = await fetch("/api/chats", {
-        headers: { Authorization: `Bearer ${adminToken}` },
-      });
+      const res = await fetch(
+        `/api/chats?${forceFresh ? "fresh=1&" : ""}_t=${Date.now()}`,
+        {
+          headers: { Authorization: `Bearer ${activeToken}` },
+          cache: "no-store",
+        },
+      );
       if (res.ok) {
         const chats = await res.json();
         setAdminChats(chats);
@@ -3436,11 +3523,12 @@ export default function App() {
   };
 
   const fetchMessages = async (clientId: string) => {
-    const activeToken = adminToken || clientToken;
+    const activeToken = adminTokenRef.current || clientTokenRef.current;
     if (!activeToken) return;
     try {
-      const res = await fetch(`/api/chat/${clientId}`, {
+      const res = await fetch(`/api/chat/${encodeURIComponent(clientId)}?_t=${Date.now()}`, {
         headers: { Authorization: `Bearer ${activeToken}` },
+        cache: "no-store",
       });
       if (res.ok) {
         const messages = await res.json();
@@ -3554,24 +3642,26 @@ export default function App() {
   };
 
   const skipNextAdminClientsFetchRef = useRef(false);
+  const lastAdminForegroundSyncRef = useRef(0);
 
   useEffect(() => {
     // Fetch initial data
-    const fetchData = async () => {
+    const fetchData = async (forceFresh = false) => {
       try {
-        if (adminToken && skipNextAdminClientsFetchRef.current) {
+        const activeToken = adminTokenRef.current || adminToken;
+        if (activeToken && skipNextAdminClientsFetchRef.current && !forceFresh) {
           skipNextAdminClientsFetchRef.current = false;
-          fetchChats();
-          fetchWaSchedule(adminToken);
-          fetchPushStatus(adminToken);
+          fetchChats(false);
+          fetchWaSchedule(activeToken);
+          fetchPushStatus(activeToken);
           return;
         }
         const settingsRes = await fetch(
-          `/api/settings?_t=${Date.now()}`,
+          `/api/settings?${forceFresh ? "fresh=1&" : ""}_t=${Date.now()}`,
           {
             cache: "no-store",
-            ...(adminToken
-              ? { headers: { Authorization: `Bearer ${adminToken}` } }
+            ...(activeToken
+              ? { headers: { Authorization: `Bearer ${activeToken}` } }
               : {}),
           },
         );
@@ -3621,6 +3711,9 @@ export default function App() {
             businessHoursConfig: normalizeBusinessHoursConfig(
               settings.businessHoursConfig,
             ),
+            pixConfig: settings.pixConfig
+              ? { ...DEFAULT_PIX_CONFIG, ...settings.pixConfig }
+              : { ...DEFAULT_PIX_CONFIG },
             msgLembretePromessaPagamento:
               typeof settings.msgLembretePromessaPagamento === "string" &&
               settings.msgLembretePromessaPagamento.trim()
@@ -3677,27 +3770,102 @@ export default function App() {
           );
         }
 
-        if (adminToken) {
-          const clientsRes = await fetch(`/api/clients?_t=${Date.now()}`, {
-            headers: { Authorization: `Bearer ${adminToken}` },
-            cache: "no-store",
-          });
-          if (clientsRes.ok) {
+        if (activeToken) {
+          const fetchSeq = ++clientsFetchSeqRef.current;
+          const startEpochs = new Map(clientSaveEpochRef.current);
+          const clientsRes = await fetch(
+            `/api/clients?${forceFresh ? "fresh=1&" : ""}_t=${Date.now()}`,
+            {
+              headers: { Authorization: `Bearer ${activeToken}` },
+              cache: "no-store",
+            },
+          );
+          if (clientsRes.ok && fetchSeq === clientsFetchSeqRef.current) {
             const clientsData = await clientsRes.json();
-            setClients(clientsData);
+            const currentById = new Map(
+              clientsRef.current.map((c: any) => [c.id, c]),
+            );
+            const mergedClients = (
+              Array.isArray(clientsData) ? clientsData : []
+            ).map((incoming: any) => {
+              const startEp = startEpochs.get(incoming.id) || 0;
+              const nowEp = clientSaveEpochRef.current.get(incoming.id) || 0;
+              if (
+                activeClientWritesRef.current.has(incoming.id) ||
+                nowEp !== startEp
+              ) {
+                return currentById.get(incoming.id) || incoming;
+              }
+              return preserveLoadedAttachments(
+                incoming,
+                currentById.get(incoming.id),
+              );
+            });
+            setClients(mergedClients);
+
+            const latestSelected = selectedClientRef.current;
+            if (
+              latestSelected?.id &&
+              !activeClientWritesRef.current.has(latestSelected.id) &&
+              (startEpochs.get(latestSelected.id) || 0) ===
+                (clientSaveEpochRef.current.get(latestSelected.id) || 0)
+            ) {
+              const isEditingSelNotes =
+                typeof document !== "undefined" &&
+                (document.activeElement as HTMLElement | null)?.getAttribute?.(
+                  "data-notes-client-id",
+                ) === latestSelected.id;
+              if (!isEditingSelNotes) {
+                fetchLatestClientFresh(latestSelected.id, activeToken, false)
+                  .then((fullClient) => {
+                    if (
+                      !activeClientWritesRef.current.has(latestSelected.id) &&
+                      selectedClientRef.current?.id === latestSelected.id
+                    ) {
+                      setSelectedClient(fullClient);
+                    }
+                  })
+                  .catch(() => {});
+              }
+            }
           } else if (clientsRes.status === 401 || clientsRes.status === 403) {
             setAdminToken("");
           }
-          fetchChats();
-          fetchWaSchedule(adminToken);
-          fetchPushStatus(adminToken);
+          fetchChats(forceFresh);
+          fetchWaSchedule(activeToken);
+          fetchPushStatus(activeToken);
         }
       } catch (error) {
         console.error("Erro ao buscar dados:", error);
       }
     };
 
-    fetchData();
+    fetchData(false);
+
+    const triggerAdminForegroundSync = (forceBypassThrottle = false) => {
+      if (!adminTokenRef.current) return;
+      const now = Date.now();
+      if (!forceBypassThrottle && now - lastAdminForegroundSyncRef.current < 5000) {
+        return;
+      }
+      lastAdminForegroundSyncRef.current = now;
+      void fetchData(true);
+    };
+
+    const handleAdminVisibility = () => {
+      if (document.visibilityState === "visible") {
+        triggerAdminForegroundSync(false);
+      }
+    };
+    const handleAdminFocus = () => {
+      triggerAdminForegroundSync(false);
+    };
+    const handleAdminOnline = () => {
+      triggerAdminForegroundSync(true);
+    };
+    document.addEventListener("visibilitychange", handleAdminVisibility);
+    window.addEventListener("focus", handleAdminFocus);
+    window.addEventListener("online", handleAdminOnline);
 
     // Setup SSE for real-time updates (scoped via short-lived ticket when authenticated)
     let eventSource: EventSource | null = null;
@@ -3710,7 +3878,7 @@ export default function App() {
       try {
         const data = JSON.parse(event.data);
         if (data.type === "UPDATE_SETTINGS") {
-          fetchData();
+          fetchData(true);
         } else if (data.type === "UPDATE_CLIENTS") {
           const targetClientId = data.payload?.clientId;
           if (
@@ -4042,7 +4210,11 @@ export default function App() {
         es.onopen = () => {
           reconnectAttempt = 0;
           if (hasOpenedOnce) {
-            window.dispatchEvent(new CustomEvent("app:update_clients"));
+            if (adminTokenRef.current) {
+              triggerAdminForegroundSync(true);
+            } else {
+              window.dispatchEvent(new CustomEvent("app:update_clients"));
+            }
           }
           hasOpenedOnce = true;
         };
@@ -4066,6 +4238,9 @@ export default function App() {
 
     return () => {
       cancelled = true;
+      document.removeEventListener("visibilitychange", handleAdminVisibility);
+      window.removeEventListener("focus", handleAdminFocus);
+      window.removeEventListener("online", handleAdminOnline);
       if (reconnectTimer) {
         clearTimeout(reconnectTimer);
         reconnectTimer = null;
@@ -4382,7 +4557,7 @@ export default function App() {
         const fetchSeq = ++clientsFetchSeqRef.current;
         const startEpochs = new Map(clientSaveEpochRef.current);
         try {
-          const clientsRes = await fetch(`/api/clients?_t=${Date.now()}`, {
+          const clientsRes = await fetch(`/api/clients?fresh=1&_t=${Date.now()}`, {
             headers: { Authorization: `Bearer ${currentAdminToken}` },
             cache: "no-store",
           });
@@ -4407,7 +4582,10 @@ export default function App() {
                 ) {
                   return currentById.get(incoming.id) || incoming;
                 }
-                return incoming;
+                return preserveLoadedAttachments(
+                  incoming,
+                  currentById.get(incoming.id),
+                );
               },
             );
             setClients(mergedClients);
@@ -5598,7 +5776,7 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
       const saveTargetId = isEditingClientData ? selectedClient.id : "";
       const executeClientFormSave = async () => {
         let clientToSave = newClient;
-        const activeToken = adminToken || clientToken;
+        const activeToken = adminTokenRef.current || clientTokenRef.current;
 
         if (isEditingClientData) {
           const latestClient = await fetchLatestClientFresh(
@@ -5620,7 +5798,10 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
           };
         }
 
-        const payload = JSON.stringify(clientToSave);
+        const payloadBody = isEditingClientData
+          ? { ...clientToSave, _syncArquivos: true }
+          : clientToSave;
+        const payload = JSON.stringify(payloadBody);
 
         const headers: any = { "Content-Type": "application/json" };
         if (activeToken) {
@@ -5650,7 +5831,7 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
             setIsSubmitting(false);
             return;
           }
-          if ((response.status === 409 || errorData?.code === "CPF_EXISTS") && !isEditingClientData && !adminToken) {
+          if ((response.status === 409 || errorData?.code === "CPF_EXISTS") && !isEditingClientData && !adminTokenRef.current) {
             const digits = String(formData.cpf || "").replace(/\D/g, "").slice(0, 11);
             const formattedCpf =
               digits.length === 11
@@ -5670,7 +5851,7 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
         }
 
         const responseData = await response.json().catch(() => null);
-        if (responseData?.clientToken && !adminToken) {
+        if (responseData?.clientToken && !adminTokenRef.current) {
           setClientToken(responseData.clientToken);
         }
 
@@ -5682,7 +5863,7 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
           );
           setSelectedClient(clientToSave);
           setIsEditingClientData(false);
-          if (adminToken) {
+          if (adminTokenRef.current) {
             setView("admin");
           } else {
             setView("client_dashboard");
@@ -5801,13 +5982,13 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
 
     try {
       await runSerializedClientMutation(targetClientId, async () => {
-        const activeToken = adminToken || clientToken;
+        const activeToken = adminTokenRef.current || clientTokenRef.current;
         const latestClient = await fetchLatestClientFresh(
           targetClientId,
           activeToken,
         );
 
-        if (!adminToken) {
+        if (!adminTokenRef.current) {
           const clientSimulacoes =
             latestClient.simulacoes ||
             (latestClient.simulacao ? [latestClient.simulacao] : []);
@@ -5846,8 +6027,8 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
           (latestClient.simulacao ? [latestClient.simulacao] : []);
         const novaSimulacao = {
           ...simToUse,
-          status: adminToken ? "aprovado" : "pendente",
-          clientAccepted: adminToken ? "sim" : undefined,
+          status: adminTokenRef.current ? "aprovado" : "pendente",
+          clientAccepted: adminTokenRef.current ? "sim" : undefined,
           dataCriacao: getLocalISODateTime(),
         };
         const updatedSimulacoes = [novaSimulacao, ...clientSimulacoes];
@@ -5884,10 +6065,10 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
           });
         }
 
-        const updatedClient = {
+        const updatedClient = preserveLoadedAttachments({
           ...latestClient,
           simulacoes: updatedSimulacoes,
-        };
+        });
 
         const success = await updateClientWithUndo(
           updatedClient,
@@ -5899,11 +6080,7 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
           return;
         }
 
-        setClients((prev) =>
-          prev.map((c) => (c.id === latestClient.id ? updatedClient : c)),
-        );
-        setSelectedClient(updatedClient);
-        if (adminToken) {
+        if (adminTokenRef.current) {
           setView("admin");
           setSelectedClient(null);
           alert("Novo empréstimo adicionado com sucesso!");
@@ -9455,7 +9632,7 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
       await runSerializedClientMutation(targetClientId, async () => {
         const latestClient = await fetchLatestClientFresh(
           targetClientId,
-          adminToken,
+          adminTokenRef.current,
         );
 
         const clientSimulacoes =
@@ -9479,17 +9656,16 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
           parcelas: novasParcelas,
         };
 
-        const updatedClient = { ...latestClient, simulacoes: updatedSimulacoes };
+        const updatedClient = preserveLoadedAttachments({
+          ...latestClient,
+          simulacoes: updatedSimulacoes,
+        });
 
         const success = await updateClientWithUndo(
           updatedClient,
           "Adicionar Abatimento",
         );
         if (success) {
-          setClients((prev) =>
-            prev.map((c) => (c.id === latestClient.id ? updatedClient : c)),
-          );
-          setSelectedClient(updatedClient);
           setAddingAbatimento(null);
           setNewAbatimento({ data: "", valor: "" });
           toast.success("Abatimento adicionado com sucesso!");
@@ -9530,7 +9706,7 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
       await runSerializedClientMutation(targetClientId, async () => {
         const latestClient = await fetchLatestClientFresh(
           targetClientId,
-          adminToken,
+          adminTokenRef.current,
         );
 
         const clientSimulacoes =
@@ -9554,10 +9730,10 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
         updatedSimulacoes[simIndex].parcelas = novasParcelas;
         updatedSimulacoes[simIndex].quantidade = novasParcelas.length.toString();
 
-        const updatedClient = {
+        const updatedClient = preserveLoadedAttachments({
           ...latestClient,
           simulacoes: updatedSimulacoes,
-        };
+        });
 
         const success = await updateClientWithUndo(
           updatedClient,
@@ -9565,10 +9741,6 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
         );
 
         if (success) {
-          setClients((prev) =>
-            prev.map((c) => (c.id === targetClientId ? updatedClient : c)),
-          );
-          setSelectedClient(updatedClient);
           setAddingParcela(null);
           setNewParcela({
             dataVencimento: "",
@@ -9745,7 +9917,7 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
           await runSerializedClientMutation(targetClientId, async () => {
             const latestClient = await fetchLatestClientFresh(
               targetClientId,
-              adminToken,
+              adminTokenRef.current,
             );
 
             const clientSimulacoes =
@@ -9769,20 +9941,16 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
               parcelas: novasParcelas,
             };
 
-            const updatedClient = {
+            const updatedClient = preserveLoadedAttachments({
               ...latestClient,
               simulacoes: updatedSimulacoes,
-            };
+            });
 
             const success = await updateClientWithUndo(
               updatedClient,
               "Remover Abatimento",
             );
             if (success) {
-              setClients((prev) =>
-                prev.map((c) => (c.id === latestClient.id ? updatedClient : c)),
-              );
-              setSelectedClient(updatedClient);
               toast.success("Abatimento removido com sucesso!");
             } else {
               throw new Error("Failed to update");
@@ -11107,7 +11275,7 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
           if (adminClient) {
             const latestAdminClient = await fetchLatestClientFresh(
               adminClient.id,
-              adminToken,
+              adminTokenRef.current,
             ).catch(() => adminClient);
             const currentRetiradas =
               latestAdminClient.retiradas ||
@@ -11151,15 +11319,18 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
               method: "POST",
               headers: {
                 "Content-Type": "application/json",
-                ...(adminToken ? { Authorization: `Bearer ${adminToken}` } : {}),
+                ...(adminTokenRef.current ? { Authorization: `Bearer ${adminTokenRef.current}` } : {}),
               },
               cache: "no-store",
               body: JSON.stringify(newAdminClient),
             });
             if (!postRes.ok) {
+              const errText = await postRes.text().catch(() => "");
+              handleAdminAuthFailure(postRes.status, errText);
               throw new Error("Falha ao salvar movimentação");
             }
             bumpClientSaveEpoch(newAdminClient.id);
+            markLocalClientSaved(newAdminClient.id);
             setClients((prev) => [
               ...prev.filter((c) => c.id !== newAdminClient.id),
               newAdminClient,
@@ -11228,7 +11399,7 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
         }
 
         await runSerializedClientMutation(cId, async () => {
-          const client = await fetchLatestClientFresh(cId, adminToken);
+          const client = await fetchLatestClientFresh(cId, adminTokenRef.current);
 
           let updatedClient;
 
@@ -11370,7 +11541,7 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
           }
 
           await runSerializedClientMutation(cId, async () => {
-            const client = await fetchLatestClientFresh(cId, adminToken);
+            const client = await fetchLatestClientFresh(cId, adminTokenRef.current);
 
             let updatedClient;
 
@@ -11605,7 +11776,7 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
         await runSerializedClientMutation(targetClientId, async () => {
           const latestClient = await fetchLatestClientFresh(
             targetClientId,
-            adminToken,
+            adminTokenRef.current,
           );
 
           const clientSimulacoes =
@@ -11713,10 +11884,10 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
             parcelas: novasParcelas,
           };
 
-          const updatedClient = {
+          const updatedClient = preserveLoadedAttachments({
             ...latestClient,
             simulacoes: updatedSimulacoes,
-          };
+          });
 
           const success = await updateClientWithUndo(
             updatedClient,
@@ -11727,10 +11898,6 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
             throw new Error("Falha ao salvar edição no servidor");
           }
 
-          setClients((prev) =>
-            prev.map((c) => (c.id === latestClient.id ? updatedClient : c)),
-          );
-          setSelectedClient(updatedClient);
           setEditingSimIndex(null);
           toast.success("Empréstimo salvo com sucesso!");
         });
@@ -12934,6 +13101,11 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                       try {
                         const { ok, payload } = await saveSettingsSerialized(
                           (current) => ({ ...current }),
+                          (next) => ({
+                            taxaJuros: next.taxaJuros,
+                            taxaAtrasoDia: next.taxaAtrasoDia,
+                            tipoTaxa: next.tipoTaxa,
+                          }),
                         );
                         if (ok && payload) {
                           setLastSavedWaSnapshot(
@@ -13457,6 +13629,19 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                           diasLembreteAntecipado: normalizedDias,
                         };
                       },
+                      (next) => ({
+                        diasLembreteAntecipado: next.diasLembreteAntecipado,
+                        whatsappAppMode: next.whatsappAppMode,
+                        msgLembreteAVencer: next.msgLembreteAVencer,
+                        msgLembretePreVencimento: next.msgLembretePreVencimento,
+                        msgLembreteVenceHoje: next.msgLembreteVenceHoje,
+                        msgLembreteCongelado: next.msgLembreteCongelado,
+                        msgLembreteConfirmacao: next.msgLembreteConfirmacao,
+                        msgLembreteVencido: next.msgLembreteVencido,
+                        msgLembreteRecadastro: next.msgLembreteRecadastro,
+                        msgTelefones: next.msgTelefones,
+                        customWhatsAppTemplates: next.customWhatsAppTemplates,
+                      }),
                     );
                     if (ok && payload) {
                       setLastSavedWaSnapshot(
@@ -15451,7 +15636,7 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                                       await runSerializedClientMutation(targetClientId, async () => {
                                         const latestClient = await fetchLatestClientFresh(
                                           targetClientId,
-                                          adminToken,
+                                          adminTokenRef.current,
                                         );
 
                                         const clientSimulacoes =
@@ -15468,10 +15653,10 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                                           ...updatedSimulacoes[simIndex],
                                           arquivado: isNowArchived,
                                         };
-                                        const updatedClient = {
+                                        const updatedClient = preserveLoadedAttachments({
                                           ...latestClient,
                                           simulacoes: updatedSimulacoes,
-                                        };
+                                        });
 
                                         const success =
                                           await updateClientWithUndo(
@@ -15481,14 +15666,6 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                                               : "Desarquivar Empréstimo",
                                           );
                                         if (success) {
-                                          setClients((prev) =>
-                                            prev.map((c) =>
-                                              c.id === latestClient.id
-                                                ? updatedClient
-                                                : c,
-                                            ),
-                                          );
-                                          setSelectedClient(updatedClient);
                                           toast.success(
                                             `Empréstimo ${isNowArchived ? "arquivado" : "desarquivado"} com sucesso!`,
                                           );
@@ -16398,7 +16575,7 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                                                     await runSerializedClientMutation(targetClientId, async () => {
                                                       const latestClient = await fetchLatestClientFresh(
                                                         targetClientId,
-                                                        adminToken,
+                                                        adminTokenRef.current,
                                                       );
                                                       const updatedSimulacoes = [
                                                         ...(latestClient.simulacoes ||
@@ -16428,29 +16605,17 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                                                         ],
                                                         parcelas: novasParcelas,
                                                       };
-                                                      const updatedClient = {
+                                                      const updatedClient = preserveLoadedAttachments({
                                                         ...latestClient,
                                                         simulacoes:
                                                           updatedSimulacoes,
-                                                      };
+                                                      });
                                                       const success =
                                                         await updateClientWithUndo(
                                                           updatedClient,
                                                           "Atualizar Data de Pagamento",
                                                         );
-                                                      if (success) {
-                                                        setClients((prev) =>
-                                                          prev.map((c) =>
-                                                            c.id ===
-                                                            latestClient.id
-                                                              ? updatedClient
-                                                              : c,
-                                                          ),
-                                                        );
-                                                        setSelectedClient(
-                                                          updatedClient,
-                                                        );
-                                                      } else {
+                                                      if (!success) {
                                                         throw new Error(
                                                           "Failed to update",
                                                         );
@@ -16602,7 +16767,7 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                                                     await runSerializedClientMutation(targetClientId, async () => {
                                                       const latestClient = await fetchLatestClientFresh(
                                                         targetClientId,
-                                                        adminToken,
+                                                        adminTokenRef.current,
                                                       );
 
                                                       const updatedSimulacoes = [
@@ -16631,30 +16796,18 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                                                         parcelas: novasParcelas,
                                                       };
 
-                                                      const updatedClient = {
+                                                      const updatedClient = preserveLoadedAttachments({
                                                         ...latestClient,
                                                         simulacoes:
                                                           updatedSimulacoes,
-                                                      };
+                                                      });
 
                                                       const success =
                                                         await updateClientWithUndo(
                                                           updatedClient,
                                                           "Atualizar Data de Congelamento",
                                                         );
-                                                      if (success) {
-                                                        setClients((prev) =>
-                                                          prev.map((c) =>
-                                                            c.id ===
-                                                            latestClient.id
-                                                              ? updatedClient
-                                                              : c,
-                                                          ),
-                                                        );
-                                                        setSelectedClient(
-                                                          updatedClient,
-                                                        );
-                                                      } else {
+                                                      if (!success) {
                                                         throw new Error(
                                                           "Failed to update",
                                                         );
@@ -16992,7 +17145,7 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                                                       await runSerializedClientMutation(targetClientId, async () => {
                                                         const latestClient = await fetchLatestClientFresh(
                                                           targetClientId,
-                                                          adminToken,
+                                                          adminTokenRef.current,
                                                         );
 
                                                         const clientSimulacoes =
@@ -17033,11 +17186,11 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                                                           parcelas: novasParcelas,
                                                         };
 
-                                                        const updatedClient = {
+                                                        const updatedClient = preserveLoadedAttachments({
                                                           ...latestClient,
                                                           simulacoes:
                                                             updatedSimulacoes,
-                                                        };
+                                                        });
 
                                                         const isAbater = sim.prazo === "abater";
                                                         const success =
@@ -17046,17 +17199,6 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                                                             isAbater ? "Editar Lembrete" : "Editar Parcela",
                                                           );
                                                         if (success) {
-                                                          setClients((prev) =>
-                                                            prev.map((c) =>
-                                                              c.id ===
-                                                              latestClient.id
-                                                                ? updatedClient
-                                                                : c,
-                                                            ),
-                                                          );
-                                                          setSelectedClient(
-                                                            updatedClient,
-                                                          );
                                                           setEditingParcela(null);
                                                           toast.success(
                                                             isAbater
@@ -20994,6 +21136,25 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                     target={pixQrModalTarget}
                     onClose={() => setPixQrModalTarget(null)}
                     onCopyText={copyTextSafe}
+                    initialPixConfig={adminSettings.pixConfig}
+                    onSavePixConfig={async (cfg) => {
+                      if (!adminTokenRef.current) return false;
+                      try {
+                        const { ok } = await saveSettingsSerialized(
+                          (current) => ({ ...current, pixConfig: cfg }),
+                          (next) => ({ pixConfig: next.pixConfig }),
+                        );
+                        if (ok) {
+                          toast.success("Chave Pix salva e sincronizada!");
+                          return true;
+                        }
+                        toast.error("Não foi possível salvar a Chave Pix.");
+                        return false;
+                      } catch {
+                        toast.error("Erro de conexão ao salvar Chave Pix.");
+                        return false;
+                      }
+                    }}
                   />
                 </Suspense>
               )}

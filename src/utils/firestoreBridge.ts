@@ -2,7 +2,8 @@ let bridgeInstalled = false;
 let cachedHasServerDb: boolean | null = null;
 let lastSysinfoCheckAt = 0;
 let inFlightSysinfoPromise: Promise<boolean> | null = null;
-const SYSINFO_TTL_MS = 30000;
+const SYSINFO_TTL_MS = 60000;
+const SYSINFO_PROBE_TIMEOUT_MS = 10000;
 const SYSINFO_SESSION_KEY = 'gm_sysinfo_cache_v1';
 
 let fallbackModulePromise: Promise<typeof import('./firestoreBridgeFallback')> | null = null;
@@ -40,13 +41,13 @@ function readCachedSysinfoFromSession(): boolean | null {
     const parsed = JSON.parse(raw);
     if (
       parsed &&
-      typeof parsed.hasDb === 'boolean' &&
+      parsed.hasDb === true &&
       typeof parsed.ts === 'number' &&
       Date.now() - parsed.ts < SYSINFO_TTL_MS
     ) {
-      cachedHasServerDb = parsed.hasDb;
+      cachedHasServerDb = true;
       lastSysinfoCheckAt = parsed.ts;
-      return parsed.hasDb;
+      return true;
     }
   } catch {}
   return null;
@@ -54,22 +55,50 @@ function readCachedSysinfoFromSession(): boolean | null {
 
 function writeCachedSysinfoToSession(hasDb: boolean) {
   try {
-    window.sessionStorage?.setItem(
-      SYSINFO_SESSION_KEY,
-      JSON.stringify({ hasDb, ts: Date.now() }),
-    );
+    if (hasDb) {
+      window.sessionStorage?.setItem(
+        SYSINFO_SESSION_KEY,
+        JSON.stringify({ hasDb: true, ts: Date.now() }),
+      );
+    } else {
+      window.sessionStorage?.removeItem(SYSINFO_SESSION_KEY);
+    }
   } catch {}
+}
+
+async function probeServerDbOnce(): Promise<'server' | 'fallback' | 'unknown'> {
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timer = controller ? setTimeout(() => controller.abort(), SYSINFO_PROBE_TIMEOUT_MS) : null;
+  try {
+    const res = await getNativeFetch()('/api/sysinfo', {
+      cache: 'no-store',
+      ...(controller ? { signal: controller.signal } : {}),
+    });
+    const contentType = (res.headers.get('content-type') || '').toLowerCase();
+    if (res.ok && contentType.includes('application/json')) {
+      const data = await res.json();
+      return data?.hasDb ? 'server' : 'fallback';
+    }
+    if ((res.status === 404 || res.status === 405) && !contentType.includes('application/json')) {
+      return 'fallback';
+    }
+    return 'unknown';
+  } catch {
+    return 'unknown';
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 async function checkHasServerDb(): Promise<boolean> {
   const now = Date.now();
-  if (cachedHasServerDb !== null && now - lastSysinfoCheckAt < SYSINFO_TTL_MS) {
-    return cachedHasServerDb;
+  if (cachedHasServerDb === true && now - lastSysinfoCheckAt < SYSINFO_TTL_MS) {
+    return true;
   }
 
   const sessionCached = readCachedSysinfoFromSession();
-  if (sessionCached !== null) {
-    return sessionCached;
+  if (sessionCached === true) {
+    return true;
   }
 
   if (inFlightSysinfoPromise) {
@@ -77,29 +106,32 @@ async function checkHasServerDb(): Promise<boolean> {
   }
 
   inFlightSysinfoPromise = (async () => {
-    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-    const timer = controller ? setTimeout(() => controller.abort(), 2500) : null;
     try {
-      const res = await getNativeFetch()('/api/sysinfo', {
-        cache: 'no-store',
-        ...(controller ? { signal: controller.signal } : {}),
-      });
-      if (res.ok) {
-        const data = await res.json();
-        cachedHasServerDb = Boolean(data?.hasDb);
-        lastSysinfoCheckAt = Date.now();
-        writeCachedSysinfoToSession(cachedHasServerDb);
-        return cachedHasServerDb;
+      let verdict = await probeServerDbOnce();
+      if (verdict === 'unknown') {
+        await new Promise((r) => setTimeout(r, 500));
+        verdict = await probeServerDbOnce();
       }
-    } catch {
-      // ignore and fall back to client Firestore
+      if (verdict === 'fallback') {
+        cachedHasServerDb = false;
+        lastSysinfoCheckAt = Date.now();
+        writeCachedSysinfoToSession(false);
+        return false;
+      }
+      // On 'server' OR transient 'unknown' timeout/5xx, stay on primary /api/* backend
+      // so slow cold starts on another device never split writes into client Firestore.
+      if (verdict === 'server') {
+        cachedHasServerDb = true;
+        lastSysinfoCheckAt = Date.now();
+        writeCachedSysinfoToSession(true);
+      } else {
+        cachedHasServerDb = null;
+        lastSysinfoCheckAt = 0;
+      }
+      return true;
     } finally {
-      if (timer) clearTimeout(timer);
       inFlightSysinfoPromise = null;
     }
-    cachedHasServerDb = false;
-    lastSysinfoCheckAt = Date.now();
-    return false;
   })();
 
   return inFlightSysinfoPromise;

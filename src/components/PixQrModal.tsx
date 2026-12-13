@@ -33,25 +33,27 @@ interface PixQrModalProps {
   target: PixQrModalTarget | null;
   onClose: () => void;
   onCopyText?: (text: string) => Promise<boolean> | boolean;
+  initialPixConfig?: Partial<PixConfig> | null;
+  onSavePixConfig?: (config: PixConfig) => Promise<boolean | void> | boolean | void;
 }
 
 const STORAGE_KEY = "gm_pix_qr_config";
 
-const loadStoredPixConfig = (): PixConfig => {
+const mergePixConfig = (raw?: Partial<PixConfig> | null): PixConfig => ({
+  pixKey: String(raw?.pixKey || DEFAULT_PIX_CONFIG.pixKey),
+  keyType: (raw?.keyType as PixKeyType) || DEFAULT_PIX_CONFIG.keyType,
+  merchantName: String(raw?.merchantName || DEFAULT_PIX_CONFIG.merchantName),
+  merchantCity: String(raw?.merchantCity || DEFAULT_PIX_CONFIG.merchantCity),
+});
+
+const loadStoredPixConfig = (initial?: Partial<PixConfig> | null): PixConfig => {
+  if (initial?.pixKey || initial?.merchantName) {
+    return mergePixConfig(initial);
+  }
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
     if (!raw) return DEFAULT_PIX_CONFIG;
-    const parsed = JSON.parse(raw);
-    return {
-      pixKey: String(parsed?.pixKey || DEFAULT_PIX_CONFIG.pixKey),
-      keyType: (parsed?.keyType as PixKeyType) || DEFAULT_PIX_CONFIG.keyType,
-      merchantName: String(
-        parsed?.merchantName || DEFAULT_PIX_CONFIG.merchantName,
-      ),
-      merchantCity: String(
-        parsed?.merchantCity || DEFAULT_PIX_CONFIG.merchantCity,
-      ),
-    };
+    return mergePixConfig(JSON.parse(raw));
   } catch {
     return DEFAULT_PIX_CONFIG;
   }
@@ -67,12 +69,28 @@ export const PixQrModal: React.FC<PixQrModalProps> = ({
   target,
   onClose,
   onCopyText,
+  initialPixConfig,
+  onSavePixConfig,
 }) => {
-  const [pixConfig, setPixConfig] = useState<PixConfig>(loadStoredPixConfig);
+  const [pixConfig, setPixConfig] = useState<PixConfig>(() =>
+    loadStoredPixConfig(initialPixConfig),
+  );
   const [amountInput, setAmountInput] = useState<string>("");
   const [showSettings, setShowSettings] = useState(false);
+  const [savingPixConfig, setSavingPixConfig] = useState(false);
   const [qrDataUrl, setQrDataUrl] = useState<string>("");
   const [copied, setCopied] = useState(false);
+
+  useEffect(() => {
+    if (initialPixConfig && (initialPixConfig.pixKey || initialPixConfig.merchantName)) {
+      setPixConfig(mergePixConfig(initialPixConfig));
+    }
+  }, [
+    initialPixConfig?.pixKey,
+    initialPixConfig?.keyType,
+    initialPixConfig?.merchantName,
+    initialPixConfig?.merchantCity,
+  ]);
 
   useEffect(() => {
     if (target) {
@@ -393,6 +411,25 @@ export const PixQrModal: React.FC<PixQrModalProps> = ({
                   />
                 </div>
               </div>
+              {onSavePixConfig && (
+                <div className="flex justify-end pt-1">
+                  <button
+                    type="button"
+                    disabled={savingPixConfig}
+                    onClick={async () => {
+                      setSavingPixConfig(true);
+                      try {
+                        await onSavePixConfig(pixConfig);
+                      } finally {
+                        setSavingPixConfig(false);
+                      }
+                    }}
+                    className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-white text-[11px] font-semibold transition-colors"
+                  >
+                    {savingPixConfig ? "Salvando..." : "Salvar Chave Pix"}
+                  </button>
+                </div>
+              )}
             </div>
           )}
 
