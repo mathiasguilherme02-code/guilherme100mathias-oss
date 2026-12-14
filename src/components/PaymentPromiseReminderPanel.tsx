@@ -8,6 +8,7 @@ import {
   Copy,
   Percent,
   Phone,
+  QrCode,
   RotateCcw,
   Save,
   Send,
@@ -16,6 +17,7 @@ import {
   Upload,
 } from "lucide-react";
 import { toast } from "sonner";
+import type { PixQrModalTarget } from "./PixQrModal";
 import {
   addDaysISO,
   formatISOToBR,
@@ -51,6 +53,7 @@ interface PaymentPromiseReminderPanelProps {
     message: string,
     clientName: string,
   ) => boolean;
+  onOpenPixQr?: (target: PixQrModalTarget) => void;
 }
 
 const PROMISE_RENEWAL_TAGS = [
@@ -88,6 +91,7 @@ export const PaymentPromiseReminderPanel: React.FC<
   onSaveTemplate,
   onSaveRemindersList,
   onSendWhatsApp,
+  onOpenPixQr,
 }) => {
   const todayISO = getBrazilTodayISO();
   const overdueCandidates = useMemo(
@@ -783,7 +787,7 @@ export const PaymentPromiseReminderPanel: React.FC<
                 Registrar Lembrete de Promessa
               </button>
 
-              <div className="grid grid-cols-2 gap-2">
+              <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
                 <button
                   type="button"
                   data-testid="copy-promise-message-btn"
@@ -793,6 +797,32 @@ export const PaymentPromiseReminderPanel: React.FC<
                   <Copy size={13} />
                   Copiar Mensagem
                 </button>
+
+                {onOpenPixQr && calc.valorTotalAtualizado > 0 && (
+                  <button
+                    type="button"
+                    data-testid="promise-preview-qr-pix-btn"
+                    onClick={() =>
+                      onOpenPixQr({
+                        clientName: clientName.trim() || "Cliente",
+                        clientPhone: phone.trim(),
+                        referencia: referencia.trim() || "Promessa de Pagamento",
+                        dataVencimentoLabel: formatISOToBR(
+                          calc.promisedDateISO || calc.dueDateISO,
+                        ),
+                        diasAtraso: calc.diasJurosCobrados,
+                        valor: Number(calc.valorTotalAtualizado || 0),
+                        txidHint: `PRM${selectedCandidate?.parcelaNumero || 1}`,
+                        tone: "promise",
+                        statusLabel: `Promessa para ${formatISOToBR(calc.promisedDateISO || calc.dueDateISO)}${calc.diasJurosCobrados > 0 ? ` (${calc.diasJurosCobrados}d de juros)` : ""}`,
+                      })
+                    }
+                    className="inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-semibold text-amber-800 bg-amber-50 hover:bg-amber-100 border border-amber-300 rounded-lg transition-colors"
+                  >
+                    <QrCode size={13} />
+                    Gerar QR Pix
+                  </button>
+                )}
 
                 <button
                   type="button"
@@ -804,7 +834,7 @@ export const PaymentPromiseReminderPanel: React.FC<
                       clientName || "Cliente",
                     )
                   }
-                  className="inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-semibold text-white bg-[#25D366] hover:bg-[#128C7E] rounded-lg transition-colors"
+                  className="inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-semibold text-white bg-[#25D366] hover:bg-[#128C7E] rounded-lg transition-colors col-span-2 sm:col-span-1"
                 >
                   <Send size={13} />
                   Enviar WhatsApp
@@ -939,6 +969,44 @@ export const PaymentPromiseReminderPanel: React.FC<
                         <Upload size={12} />
                         Recalcular
                       </button>
+
+                      {item.status !== "pago" &&
+                        onOpenPixQr &&
+                        Number(item.valorFinalPromessa || 0) > 0 && (
+                          <button
+                            type="button"
+                            data-testid={`promise-qr-pix-${item.id}`}
+                            onClick={() =>
+                              onOpenPixQr({
+                                clientName: item.clientName || "Cliente",
+                                clientPhone: item.phone || "",
+                                referencia:
+                                  item.referencia || "Promessa de Pagamento",
+                                dataVencimentoLabel: formatISOToBR(
+                                  item.promisedDateISO || item.dueDateISO,
+                                ),
+                                diasAtraso: Number(item.diasAtraso || 0),
+                                valor: Number(item.valorFinalPromessa || 0),
+                                txidHint: `PRM${item.parcelaNumero || 1}`,
+                                tone: isOverduePromise
+                                  ? "overdue"
+                                  : isDueToday
+                                    ? "today"
+                                    : "promise",
+                                statusLabel: isOverduePromise
+                                  ? `Promessa em atraso (${formatISOToBR(item.promisedDateISO)})`
+                                  : isDueToday
+                                    ? `Promessa para pagar hoje (${formatISOToBR(item.promisedDateISO)})`
+                                    : `Promessa agendada para ${formatISOToBR(item.promisedDateISO)}`,
+                              })
+                            }
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-semibold text-amber-800 bg-amber-50 hover:bg-amber-100 border border-amber-300 rounded-lg transition-colors"
+                            title="Gerar QR Code e código Pix copia-e-cola para esta promessa"
+                          >
+                            <QrCode size={12} />
+                            QR Pix
+                          </button>
+                        )}
 
                       {item.status !== "pago" && (
                         <button

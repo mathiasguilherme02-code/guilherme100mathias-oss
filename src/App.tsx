@@ -3649,6 +3649,8 @@ export default function App() {
     const fetchData = async (forceFresh = false) => {
       try {
         const activeToken = adminTokenRef.current || adminToken;
+        const settingsAuthToken =
+          activeToken || clientTokenRef.current || clientToken;
         if (activeToken && skipNextAdminClientsFetchRef.current && !forceFresh) {
           skipNextAdminClientsFetchRef.current = false;
           fetchChats(false);
@@ -3660,8 +3662,8 @@ export default function App() {
           `/api/settings?${forceFresh ? "fresh=1&" : ""}_t=${Date.now()}`,
           {
             cache: "no-store",
-            ...(activeToken
-              ? { headers: { Authorization: `Bearer ${activeToken}` } }
+            ...(settingsAuthToken
+              ? { headers: { Authorization: `Bearer ${settingsAuthToken}` } }
               : {}),
           },
         );
@@ -6351,8 +6353,45 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
     });
   };
 
+  const renderPixQrModal = () => {
+    if (!pixQrModalTarget) return null;
+    return (
+      <Suspense fallback={null}>
+        <PixQrModal
+          target={pixQrModalTarget}
+          onClose={() => setPixQrModalTarget(null)}
+          onCopyText={copyTextSafe}
+          initialPixConfig={adminSettings.pixConfig}
+          onSavePixConfig={
+            adminTokenRef.current
+              ? async (cfg) => {
+                  if (!adminTokenRef.current) return false;
+                  try {
+                    const { ok } = await saveSettingsSerialized(
+                      (current) => ({ ...current, pixConfig: cfg }),
+                      (next) => ({ pixConfig: next.pixConfig }),
+                    );
+                    if (ok) {
+                      toast.success("Chave Pix salva e sincronizada!");
+                      return true;
+                    }
+                    toast.error("Não foi possível salvar a Chave Pix.");
+                    return false;
+                  } catch {
+                    toast.error("Erro de conexão ao salvar Chave Pix.");
+                    return false;
+                  }
+                }
+              : undefined
+          }
+        />
+      </Suspense>
+    );
+  };
+
   const renderModals = () => (
     <>
+      {renderPixQrModal()}
       <a
         ref={waBusinessLauncherRef}
         target="_blank"
@@ -9401,6 +9440,56 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                                       </div>
                                     </div>
                                   )}
+
+                                  {!p.paga &&
+                                    p.status !== "pago" &&
+                                    sim.status === "aprovado" &&
+                                    Number(valorAtualizado || 0) > 0 && (
+                                      <div className="mt-4 pt-3 border-t border-slate-200/80 flex justify-end">
+                                        <button
+                                          type="button"
+                                          data-testid={`client-qr-pix-btn-${sim.originalIndex}-${i}`}
+                                          onClick={() =>
+                                            setPixQrModalTarget({
+                                              clientName: selectedClient.nomeCompleto,
+                                              clientPhone: selectedClient.telefone,
+                                              referencia:
+                                                sim.prazo === "abater"
+                                                  ? `Lembrete #${p.numero}`
+                                                  : `Parcela #${p.numero}`,
+                                              dataVencimentoLabel: formatDate(
+                                                p.dataVencimento,
+                                              ),
+                                              diasAtraso,
+                                              valor: Number(valorAtualizado || 0),
+                                              txidHint: `${sim.prazo === "abater" ? "LEM" : "PAR"}${p.numero || 1}`,
+                                              tone: isCongeladaAtiva
+                                                ? "frozen"
+                                                : isVencendoHoje
+                                                  ? "today"
+                                                  : isVencida
+                                                    ? "overdue"
+                                                    : "upcoming",
+                                              statusLabel: isCongeladaAtiva
+                                                ? calc.isCongelado7DiasAtivo &&
+                                                  calc.freezeEndDateISO
+                                                  ? `Juros congelados até ${formatISOToBR(calc.freezeEndDateISO)}`
+                                                  : "Juros congelados"
+                                                : isVencendoHoje
+                                                  ? "Vence hoje"
+                                                  : isVencida
+                                                    ? undefined
+                                                    : "Em aberto para pagamento",
+                                              isClientSelfService: true,
+                                            })
+                                          }
+                                          className="inline-flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold text-slate-900 bg-yellow-400 hover:bg-yellow-500 border border-yellow-500 shadow-xs transition-colors"
+                                        >
+                                          <QrCode size={15} />
+                                          <span>Pagar com QR Pix</span>
+                                        </button>
+                                      </div>
+                                    )}
                                 </div>
                               );
                             })}
@@ -13248,6 +13337,7 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                     );
                     return false;
                   }}
+                  onOpenPixQr={(target) => setPixQrModalTarget(target)}
                 />
               </Suspense>
 
@@ -17816,6 +17906,65 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                                             );
                                           })()}
 
+                                          {!p.paga &&
+                                            p.status !== "pago" &&
+                                            !isEditing &&
+                                            Number(valorAtualizado || 0) > 0 && (
+                                              <div className="mt-2 pt-2 border-t border-slate-200 print:hidden">
+                                                <button
+                                                  type="button"
+                                                  data-testid={`client-detail-qr-pix-btn-${simIndex}-${i}`}
+                                                  onClick={() =>
+                                                    setPixQrModalTarget({
+                                                      clientName:
+                                                        selectedClient.nomeCompleto,
+                                                      clientPhone:
+                                                        selectedClient.telefone,
+                                                      referencia:
+                                                        sim.prazo === "abater"
+                                                          ? `Lembrete #${p.numero}`
+                                                          : `Parcela #${p.numero}`,
+                                                      dataVencimentoLabel:
+                                                        formatDate(
+                                                          p.dataVencimento,
+                                                        ),
+                                                      diasAtraso,
+                                                      valor: Number(
+                                                        valorAtualizado || 0,
+                                                      ),
+                                                      txidHint: `${sim.prazo === "abater" ? "LEM" : "PAR"}${p.numero || 1}`,
+                                                      tone: isCongeladaEfetiva
+                                                        ? "frozen"
+                                                        : isVencendoHoje
+                                                          ? "today"
+                                                          : isVencida
+                                                            ? "overdue"
+                                                            : "upcoming",
+                                                      statusLabel:
+                                                        isCongeladaEfetiva
+                                                          ? calc.isCongelado7DiasAtivo &&
+                                                            calc.freezeEndDateISO
+                                                            ? `Juros congelados até ${formatISOToBR(calc.freezeEndDateISO)}`
+                                                            : "Juros congelados"
+                                                          : isVencendoHoje
+                                                            ? "Vence hoje"
+                                                            : isVencida
+                                                              ? undefined
+                                                              : isPreVencimento
+                                                                ? `Vence em ${diasParaVencimento} ${diasParaVencimento === 1 ? "dia" : "dias"}`
+                                                                : "Parcela a vencer",
+                                                    })
+                                                  }
+                                                  className="w-full flex justify-center items-center gap-2 bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-300 font-semibold py-2 px-3 rounded-lg transition-colors text-xs"
+                                                >
+                                                  <QrCode size={15} />
+                                                  <span>
+                                                    Gerar QR Pix (Copia-e-Cola &amp; QR Code)
+                                                  </span>
+                                                </button>
+                                              </div>
+                                            )}
+
                                           {!isEditing &&
                                             (() => {
                                               const customMsgs =
@@ -19386,6 +19535,58 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                                             </>
                                           );
                                         })()}
+                                        {!p.paga &&
+                                          p.status !== "pago" &&
+                                          Number(p.valorRestante || 0) > 0 && (
+                                            <button
+                                              type="button"
+                                              data-testid={`crono-qr-pix-btn-${p.clientId}-${p.simIndex}-${p.parcelaIndex}`}
+                                              onClick={() =>
+                                                setPixQrModalTarget({
+                                                  clientName: p.clientName,
+                                                  clientPhone: p.clientPhone,
+                                                  referencia:
+                                                    p.prazo === "abater"
+                                                      ? `Lembrete #${p.numero}`
+                                                      : `Parcela #${p.numero}`,
+                                                  dataVencimentoLabel: formatDate(
+                                                    p.dataVencimento,
+                                                  ),
+                                                  diasAtraso: Number(
+                                                    p.diasAtraso || 0,
+                                                  ),
+                                                  valor: Number(
+                                                    p.valorRestante || 0,
+                                                  ),
+                                                  txidHint: `${p.prazo === "abater" ? "LEM" : "PAR"}${p.numero || 1}`,
+                                                  tone: p.isCongeladoEfetivo
+                                                    ? "frozen"
+                                                    : isVencendoHoje
+                                                      ? "today"
+                                                      : isVencida
+                                                        ? "overdue"
+                                                        : "upcoming",
+                                                  statusLabel: p.isCongeladoEfetivo
+                                                    ? p.isCongelado7DiasAtivo &&
+                                                      p.freezeEndDateISO
+                                                      ? `Juros congelados até ${formatISOToBR(p.freezeEndDateISO)}`
+                                                      : "Juros congelados"
+                                                    : isVencendoHoje
+                                                      ? "Vence hoje"
+                                                      : isVencida
+                                                        ? undefined
+                                                        : isPreVencimento
+                                                          ? `Vence em ${diasParaVencimento} ${diasParaVencimento === 1 ? "dia" : "dias"}`
+                                                          : "Parcela a vencer",
+                                                })
+                                              }
+                                              className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-xs font-semibold bg-amber-50 text-amber-800 hover:bg-amber-100 border border-amber-300 transition-colors whitespace-nowrap shrink-0"
+                                              title="Gerar QR Code e código Pix copia-e-cola para esta cobrança"
+                                            >
+                                              <QrCode size={13} />
+                                              <span>QR Pix</span>
+                                            </button>
+                                          )}
                                         {(() => {
                                           const customMsgs =
                                             getCustomWhatsAppMessages({
@@ -20024,6 +20225,60 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                                     </td>
                                     <td className="py-2.5 px-3 align-top text-right whitespace-nowrap">
                                       <div className="flex items-center justify-end gap-1.5">
+                                        {log.status !== "ignorado" &&
+                                          Number(log.valor || 0) > 0 && (
+                                            <button
+                                              type="button"
+                                              data-testid={`wa-queue-qr-pix-${log.id}`}
+                                              onClick={() =>
+                                                setPixQrModalTarget({
+                                                  clientName: log.clientName,
+                                                  clientPhone: log.phone,
+                                                  referencia:
+                                                    log.prazo === "abater"
+                                                      ? `Lembrete #${log.parcelaNumero}`
+                                                      : `Parcela #${log.parcelaNumero}`,
+                                                  dataVencimentoLabel: formatDate(
+                                                    log.dataVencimento,
+                                                  ),
+                                                  diasAtraso:
+                                                    log.situacao === "vencido"
+                                                      ? Number(log.dias || 0)
+                                                      : 0,
+                                                  valor: Number(log.valor || 0),
+                                                  txidHint: `${log.prazo === "abater" ? "LEM" : "PAR"}${log.parcelaNumero || 1}`,
+                                                  tone:
+                                                    log.situacao === "congelado"
+                                                      ? "frozen"
+                                                      : log.situacao ===
+                                                          "vence_hoje"
+                                                        ? "today"
+                                                        : log.situacao ===
+                                                            "vencido"
+                                                          ? "overdue"
+                                                          : "upcoming",
+                                                  statusLabel:
+                                                    log.situacao === "congelado"
+                                                      ? "Juros congelados"
+                                                      : log.situacao ===
+                                                          "vence_hoje"
+                                                        ? "Vence hoje"
+                                                        : log.situacao ===
+                                                            "vencido"
+                                                          ? undefined
+                                                          : log.situacao ===
+                                                              "pre_vencimento"
+                                                            ? `Vence em ${log.dias} ${log.dias === 1 ? "dia" : "dias"}`
+                                                            : "Parcela a vencer",
+                                                })
+                                              }
+                                              className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-semibold text-amber-800 bg-amber-50 hover:bg-amber-100 border border-amber-300 transition-colors"
+                                              title="Gerar QR Code e código Pix copia-e-cola"
+                                            >
+                                              <QrCode size={11} />
+                                              QR Pix
+                                            </button>
+                                          )}
                                         {log.phoneDigits &&
                                         log.phoneDigits.length >= 10 ? (
                                           <a
@@ -20852,7 +21107,7 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                             </td>
                             <td className="py-3 px-4 align-top text-right print:hidden">
                               <div className="flex items-center justify-end gap-2">
-                                {item.isVencido && (
+                                {!item.isPago && Number(item.valorRestante || 0) > 0 && (
                                   <button
                                     type="button"
                                     data-testid={`gerar-qr-pix-btn-${item.uniqueKey}`}
@@ -20870,10 +21125,29 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                                         diasAtraso: item.diasAtraso,
                                         valor: Number(item.valorRestante || 0),
                                         txidHint: `${item.prazo === "abater" ? "LEM" : "PAR"}${item.numero || 1}`,
+                                        tone: item.isCongelado
+                                          ? "frozen"
+                                          : item.isVencendoHoje
+                                            ? "today"
+                                            : item.isVencido
+                                              ? "overdue"
+                                              : "upcoming",
+                                        statusLabel: item.isCongelado
+                                          ? item.isCongelado7DiasAtivo &&
+                                            item.freezeEndDateISO
+                                            ? `Juros congelados até ${formatISOToBR(item.freezeEndDateISO)}`
+                                            : "Juros congelados"
+                                          : item.isVencendoHoje
+                                            ? "Vence hoje"
+                                            : item.isVencido
+                                              ? undefined
+                                              : item.isPreVencimento
+                                                ? `Vence em ${item.diasParaVencimento} ${item.diasParaVencimento === 1 ? "dia" : "dias"}`
+                                                : "Parcela a vencer",
                                       })
                                     }
                                     className="px-2.5 py-1.5 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap shrink-0 flex items-center gap-1 bg-amber-50 text-amber-800 hover:bg-amber-100 border border-amber-300"
-                                    title="Gerar QR Code e código Pix copia-e-cola para esta parcela vencida"
+                                    title="Gerar QR Code e código Pix copia-e-cola para esta cobrança"
                                   >
                                     <QrCode size={14} />
                                     <span>Gerar QR Pix</span>
@@ -21129,34 +21403,6 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                     )}
                   </div>
                 </div>
-              )}
-              {pixQrModalTarget && (
-                <Suspense fallback={null}>
-                  <PixQrModal
-                    target={pixQrModalTarget}
-                    onClose={() => setPixQrModalTarget(null)}
-                    onCopyText={copyTextSafe}
-                    initialPixConfig={adminSettings.pixConfig}
-                    onSavePixConfig={async (cfg) => {
-                      if (!adminTokenRef.current) return false;
-                      try {
-                        const { ok } = await saveSettingsSerialized(
-                          (current) => ({ ...current, pixConfig: cfg }),
-                          (next) => ({ pixConfig: next.pixConfig }),
-                        );
-                        if (ok) {
-                          toast.success("Chave Pix salva e sincronizada!");
-                          return true;
-                        }
-                        toast.error("Não foi possível salvar a Chave Pix.");
-                        return false;
-                      } catch {
-                        toast.error("Erro de conexão ao salvar Chave Pix.");
-                        return false;
-                      }
-                    }}
-                  />
-                </Suspense>
               )}
             </div>
           )}
@@ -22370,6 +22616,7 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
             />
           </Suspense>
         )}
+        {renderPixQrModal()}
       </div>
     );
   }

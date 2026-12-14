@@ -1529,7 +1529,7 @@ const loadServerSettings = async (forceRefresh = false) => {
   }
 };
 
-// Get Settings (Public receives simulation/holiday parameters only; Admin receives full configuration)
+// Get Settings (Public receives simulation/holiday parameters only; Logged-in clients also receive receiving pixConfig; Admin receives full configuration)
 app.get("/api/settings", async (req, res) => {
   res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
   try {
@@ -1540,11 +1540,26 @@ app.get("/api/settings", async (req, res) => {
     if (isAdminRequest(req)) {
       return res.json(data);
     }
+    if (isAuthorizedClientRequest(req)) {
+      return res.json({
+        ...pickPublicSettings(data),
+        pixConfig: normalizePixConfig(data?.pixConfig),
+      });
+    }
     return res.json(pickPublicSettings(data));
   } catch (error) {
     console.error("Error fetching settings (returning defaults):", error);
     const fallback = cachedServerSettings || buildDefaultSettings();
-    return res.json(isAdminRequest(req) ? fallback : pickPublicSettings(fallback));
+    if (isAdminRequest(req)) {
+      return res.json(fallback);
+    }
+    if (isAuthorizedClientRequest(req)) {
+      return res.json({
+        ...pickPublicSettings(fallback),
+        pixConfig: normalizePixConfig(fallback?.pixConfig),
+      });
+    }
+    return res.json(pickPublicSettings(fallback));
   }
 });
 

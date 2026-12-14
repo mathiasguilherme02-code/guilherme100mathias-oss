@@ -19,6 +19,8 @@ import {
 } from "../utils/pixPayload";
 import { normalizeWhatsAppDigitsShared } from "../utils/whatsappReminders";
 
+export type PixQrTone = "overdue" | "today" | "frozen" | "upcoming" | "promise";
+
 export interface PixQrModalTarget {
   clientName: string;
   clientPhone?: string;
@@ -27,6 +29,9 @@ export interface PixQrModalTarget {
   diasAtraso: number;
   valor: number;
   txidHint?: string;
+  tone?: PixQrTone;
+  statusLabel?: string;
+  isClientSelfService?: boolean;
 }
 
 interface PixQrModalProps {
@@ -96,6 +101,9 @@ export const PixQrModal: React.FC<PixQrModalProps> = ({
     if (target) {
       setAmountInput((Number(target.valor) || 0).toFixed(2));
       setCopied(false);
+      if (target.isClientSelfService) {
+        setShowSettings(false);
+      }
     }
   }, [target]);
 
@@ -192,13 +200,63 @@ export const PixQrModal: React.FC<PixQrModalProps> = ({
     }
   };
 
-  const waDigits = normalizeWhatsAppDigitsShared(target.clientPhone);
+  const resolvedTone: PixQrTone =
+    target.tone ?? (target.diasAtraso > 0 ? "overdue" : "upcoming");
+
+  const statusText =
+    target.statusLabel ||
+    (target.diasAtraso > 0
+      ? `Em atraso há ${target.diasAtraso} ${target.diasAtraso === 1 ? "dia" : "dias"}`
+      : "Em aberto para pagamento");
+
+  const toneStyles: Record<
+    PixQrTone,
+    { banner: string; heading: string; sub: string; inputBorder: string }
+  > = {
+    overdue: {
+      banner: "bg-rose-50 border-rose-200",
+      heading: "text-rose-700",
+      sub: "text-rose-600",
+      inputBorder: "border-rose-300",
+    },
+    today: {
+      banner: "bg-amber-50 border-amber-200",
+      heading: "text-amber-800",
+      sub: "text-amber-700",
+      inputBorder: "border-amber-300",
+    },
+    frozen: {
+      banner: "bg-blue-50 border-blue-200",
+      heading: "text-blue-800",
+      sub: "text-blue-700",
+      inputBorder: "border-blue-300",
+    },
+    promise: {
+      banner: "bg-sky-50 border-sky-200",
+      heading: "text-sky-800",
+      sub: "text-sky-700",
+      inputBorder: "border-sky-300",
+    },
+    upcoming: {
+      banner: "bg-emerald-50 border-emerald-200",
+      heading: "text-emerald-800",
+      sub: "text-emerald-700",
+      inputBorder: "border-emerald-300",
+    },
+  };
+  const toneStyle = toneStyles[resolvedTone];
+
+  const isClientSelfService = Boolean(target.isClientSelfService);
+  const waDigits = isClientSelfService
+    ? ""
+    : normalizeWhatsAppDigitsShared(target.clientPhone);
   const waMsg = brCode
     ? `Olá ${target.clientName.split(" ")[0]}, segue o código Pix copia-e-cola referente a ${target.referencia} no valor de ${formatBRL(parsedAmount)}:\n\n${brCode}`
     : "";
-  const waHref = waDigits
-    ? `https://wa.me/${waDigits}?text=${encodeURIComponent(waMsg)}`
-    : "";
+  const waHref =
+    !isClientSelfService && waDigits
+      ? `https://wa.me/${waDigits}?text=${encodeURIComponent(waMsg)}`
+      : "";
 
   return (
     <div
@@ -234,14 +292,13 @@ export const PixQrModal: React.FC<PixQrModalProps> = ({
         </div>
 
         <div className="p-5 space-y-4">
-          <div className="bg-rose-50 border border-rose-200 rounded-xl p-3.5 flex flex-wrap items-center justify-between gap-3">
+          <div className={`${toneStyle.banner} border rounded-xl p-3.5 flex flex-wrap items-center justify-between gap-3`}>
             <div>
-              <p className="text-xs font-semibold text-rose-700">
+              <p className={`text-xs font-semibold ${toneStyle.heading}`}>
                 Vencimento: {target.dataVencimentoLabel}
               </p>
-              <p className="text-xs text-rose-600">
-                Em atraso há {target.diasAtraso}{" "}
-                {target.diasAtraso === 1 ? "dia" : "dias"}
+              <p className={`text-xs ${toneStyle.sub}`}>
+                {statusText}
               </p>
             </div>
             <div className="flex items-center gap-2">
@@ -255,7 +312,7 @@ export const PixQrModal: React.FC<PixQrModalProps> = ({
                 value={amountInput}
                 onChange={(e) => setAmountInput(e.target.value)}
                 data-testid="pix-amount-input"
-                className="w-28 px-2.5 py-1.5 text-sm font-bold text-slate-900 bg-white border border-rose-300 rounded-lg focus:ring-2 focus:ring-emerald-500 outline-none text-right tabular-nums"
+                className={`w-28 px-2.5 py-1.5 text-sm font-bold text-slate-900 bg-white border ${toneStyle.inputBorder} rounded-lg focus:ring-2 focus:ring-emerald-500 outline-none text-right tabular-nums`}
               />
               {Math.abs(parsedAmount - target.valor) > 0.009 && (
                 <button
@@ -295,6 +352,11 @@ export const PixQrModal: React.FC<PixQrModalProps> = ({
                 {normalizedKeyDisplay || "Não configurada"}
               </strong>
             </p>
+            {isClientSelfService && pixConfig.merchantName && (
+              <p className="text-[11px] text-slate-500 mt-0.5 text-center">
+                Favorecido: <strong className="text-slate-700">{pixConfig.merchantName}</strong>
+              </p>
+            )}
           </div>
 
           <div>
@@ -302,16 +364,18 @@ export const PixQrModal: React.FC<PixQrModalProps> = ({
               <label className="text-xs font-bold uppercase tracking-wider text-slate-600">
                 Código Pix Copia-e-Cola
               </label>
-              <button
-                type="button"
-                onClick={() => setShowSettings((prev) => !prev)}
-                className="inline-flex items-center gap-1 text-xs font-medium text-indigo-600 hover:text-indigo-800"
-              >
-                <Settings size={13} />
-                <span>
-                  {showSettings ? "Ocultar chave Pix" : "Configurar chave Pix"}
-                </span>
-              </button>
+              {!isClientSelfService && (
+                <button
+                  type="button"
+                  onClick={() => setShowSettings((prev) => !prev)}
+                  className="inline-flex items-center gap-1 text-xs font-medium text-indigo-600 hover:text-indigo-800"
+                >
+                  <Settings size={13} />
+                  <span>
+                    {showSettings ? "Ocultar chave Pix" : "Configurar chave Pix"}
+                  </span>
+                </button>
+              )}
             </div>
             <textarea
               readOnly
@@ -323,7 +387,7 @@ export const PixQrModal: React.FC<PixQrModalProps> = ({
             />
           </div>
 
-          {showSettings && (
+          {!isClientSelfService && showSettings && (
             <div className="bg-slate-50 border border-slate-200 rounded-xl p-3.5 space-y-3">
               <div className="flex items-center justify-between">
                 <span className="text-xs font-bold text-slate-700">
