@@ -621,14 +621,16 @@ export async function ensurePushServiceWorkerRegistration(): Promise<ServiceWork
 
   let registration = await navigator.serviceWorker.getRegistration("/");
   if (!registration) {
-    const swUrl = import.meta.env.DEV ? "/dev-sw.js?dev-sw" : "/sw.js";
+    const swUrl = import.meta.env.DEV ? "/push-sw.js" : "/sw.js";
     try {
       registration = await navigator.serviceWorker.register(swUrl, {
         scope: "/",
+        updateViaCache: "none",
       });
     } catch {
       registration = await navigator.serviceWorker.register("/push-sw.js", {
         scope: "/",
+        updateViaCache: "none",
       });
     }
   }

@@ -12,6 +12,7 @@ export default defineConfig(({mode}) => {
       tailwindcss(),
       VitePWA({
         registerType: 'autoUpdate',
+        injectRegister: false,
         includeAssets: [
           'icon.svg',
           'apple-touch-icon.png',
@@ -58,33 +59,16 @@ export default defineConfig(({mode}) => {
           skipWaiting: true,
           clientsClaim: true,
           maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
-          globPatterns: ['**/*.{js,css,ico,png,svg,woff,woff2}'],
+          globPatterns: ['**/*.{ico,png,svg}', 'manifest.webmanifest'],
           globIgnores: [
             '**/index.html',
-            '**/html2pdf*',
-            '**/html2canvas*',
-            '**/purify*',
-            '**/jspdf*',
-            '**/pdfExport*',
-            '**/index.es-*',
+            '**/assets/**',
             '**/*.map',
           ],
           navigateFallback: null,
-          runtimeCaching: [
-            {
-              urlPattern: ({request}) => request.mode === 'navigate',
-              handler: 'NetworkFirst',
-              options: {
-                cacheName: 'gm-pages-cache-v5',
-                networkTimeoutSeconds: 20,
-              },
-            },
-          ],
         },
         devOptions: {
-          enabled: true,
-          type: 'classic',
-          suppressWarnings: true,
+          enabled: false,
         },
       }),
     ],

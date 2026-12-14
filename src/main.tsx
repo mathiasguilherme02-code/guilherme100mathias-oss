@@ -7,7 +7,7 @@ import { installFirestoreApiBridge } from './utils/firestoreBridge';
 
 installFirestoreApiBridge();
 
-// Proactively check for Service Worker updates on boot so users don't see stale cached UI
+// Proactively register and update Service Worker with updateViaCache: 'none' so users never see stale cached UI
 if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
   const hadController = Boolean(navigator.serviceWorker.controller);
   let swReloaded = false;
@@ -16,7 +16,7 @@ if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
     try {
       const key = 'gm_sw_reload_ts';
       const last = Number(sessionStorage.getItem(key) || '0');
-      if (Date.now() - last < 15000) return;
+      if (Date.now() - last < 5000) return;
       sessionStorage.setItem(key, String(Date.now()));
     } catch {
       // ignore storage errors
@@ -25,7 +25,7 @@ if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
     window.location.reload();
   });
 
-  setTimeout(() => {
+  const checkSwUpdates = () => {
     navigator.serviceWorker
       .getRegistrations()
       .then((registrations) => {
@@ -34,7 +34,24 @@ if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
         });
       })
       .catch(() => {});
-  }, 3000);
+  };
+
+  if (!import.meta.env.DEV) {
+    navigator.serviceWorker
+      .register('/sw.js', { scope: '/', updateViaCache: 'none' })
+      .then((reg) => reg.update().catch(() => {}))
+      .catch(() => {});
+  } else {
+    checkSwUpdates();
+  }
+
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') {
+        checkSwUpdates();
+      }
+    });
+  }
 }
 
 // Handle Vite chunk preload errors (e.g. after app update with stale cached HTML on mobile)

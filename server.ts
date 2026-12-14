@@ -5270,6 +5270,8 @@ if (!useProductionStaticServer && !process.env.VERCEL) {
   const distDir = path.join(process.cwd(), "dist");
   app.use(
     express.static(distDir, {
+      etag: false,
+      lastModified: false,
       setHeaders: (res, filePath) => {
         const normalized = filePath.replace(/\\/g, "/");
         if (
@@ -5280,6 +5282,8 @@ if (!useProductionStaticServer && !process.env.VERCEL) {
           normalized.endsWith("/manifest.webmanifest")
         ) {
           res.setHeader("Cache-Control", "no-cache, no-store, must-revalidate");
+          res.setHeader("CDN-Cache-Control", "no-store");
+          res.setHeader("Surrogate-Control", "no-store");
           res.setHeader("Pragma", "no-cache");
           res.setHeader("Expires", "0");
         } else if (normalized.includes("/assets/")) {
@@ -5296,6 +5300,8 @@ if (!useProductionStaticServer && !process.env.VERCEL) {
 
   app.get("*", (req, res) => {
     res.setHeader("Cache-Control", "no-cache, no-store, must-revalidate");
+    res.setHeader("CDN-Cache-Control", "no-store");
+    res.setHeader("Surrogate-Control", "no-store");
     res.setHeader("Pragma", "no-cache");
     res.setHeader("Expires", "0");
     res.sendFile(path.join(distDir, "index.html"));
