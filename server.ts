@@ -674,12 +674,60 @@ app.use(express.urlencoded({ limit: '100mb', extended: true }));
 
 // --- API ROUTES ---
 
-const ensureFirebaseInitMiddleware = async (_req: any, _res: any, next: any) => {
+const applyNoStoreHeaders = (res: any) => {
+  res.setHeader("Cache-Control", "no-cache, no-store, must-revalidate, max-age=0");
+  res.setHeader("CDN-Cache-Control", "no-store");
+  res.setHeader("Cloudflare-CDN-Cache-Control", "no-store");
+  res.setHeader("Surrogate-Control", "no-store");
+  res.setHeader("Pragma", "no-cache");
+  res.setHeader("Expires", "0");
+};
+
+const LEGACY_REGISTER_SW_CLEANUP_JS = `(function () {
+  var tasks = [];
+  try {
+    if ("serviceWorker" in navigator) {
+      tasks.push(
+        navigator.serviceWorker.getRegistrations().then(function (regs) {
+          return Promise.all(regs.map(function (reg) { return reg.unregister().catch(function () {}); }));
+        }).catch(function () {})
+      );
+    }
+    if ("caches" in window) {
+      tasks.push(
+        caches.keys().then(function (keys) {
+          return Promise.all(keys.map(function (k) { return caches.delete(k).catch(function () {}); }));
+        }).catch(function () {})
+      );
+    }
+  } catch (e) {}
+  Promise.all(tasks).finally(function () {
+    try {
+      var key = "gm_legacy_regsw_reload";
+      if (!sessionStorage.getItem(key)) {
+        sessionStorage.setItem(key, "1");
+        var u = new URL(window.location.href);
+        u.searchParams.set("_r", String(Date.now()));
+        window.location.replace(u.toString());
+      }
+    } catch (e) {}
+  });
+})();`;
+
+const ensureFirebaseInitMiddleware = async (req: any, res: any, next: any) => {
+  if (req.path !== '/events' && !req.path.startsWith('/backup')) {
+    applyNoStoreHeaders(res);
+  }
   await firebaseInitPromise;
   next();
 };
 
 app.use('/api', ensureFirebaseInitMiddleware);
+
+app.get("/registerSW.js", (_req, res) => {
+  applyNoStoreHeaders(res);
+  res.type("application/javascript; charset=UTF-8").send(LEGACY_REGISTER_SW_CLEANUP_JS);
+});
 
 //
 
@@ -1895,14 +1943,7 @@ const getServerAppVersion = (): { buildId: string; builtAt: string } => {
   return { buildId: "dev", builtAt: "" };
 };
 
-const applyNoStoreHeaders = (res: any) => {
-  res.setHeader("Cache-Control", "no-cache, no-store, must-revalidate, max-age=0");
-  res.setHeader("CDN-Cache-Control", "no-store");
-  res.setHeader("Cloudflare-CDN-Cache-Control", "no-store");
-  res.setHeader("Surrogate-Control", "no-store");
-  res.setHeader("Pragma", "no-cache");
-  res.setHeader("Expires", "0");
-};
+// applyNoStoreHeaders defined above for API and static routes
 
 app.get("/api/app-version", (_req, res) => {
   applyNoStoreHeaders(res);

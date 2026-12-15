@@ -153,7 +153,7 @@ export async function apiFetch(
     rawUrl.startsWith('/api/') ||
     (typeof window !== 'undefined' && rawUrl.startsWith(`${window.location.origin}/api/`));
 
-  if (!isLocalApi || rawUrl.includes('/api/sysinfo')) {
+  if (!isLocalApi || rawUrl.includes('/api/sysinfo') || rawUrl.includes('/api/app-version')) {
     return native(input, init);
   }
 

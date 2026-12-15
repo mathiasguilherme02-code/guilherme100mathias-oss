@@ -633,6 +633,8 @@ export async function ensurePushServiceWorkerRegistration(): Promise<ServiceWork
         updateViaCache: "none",
       });
     }
+  } else {
+    registration.update().catch(() => {});
   }
 
   const readyReg = await Promise.race([
