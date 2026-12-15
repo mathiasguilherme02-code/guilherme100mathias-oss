@@ -57,6 +57,9 @@ import {
   DEFAULT_PROMISE_REMINDER_TEMPLATE,
   normalizePaymentPromiseReminders,
 } from './src/utils/paymentPromiseReminders';
+import {
+  normalizeAdminPersonalReminders,
+} from './src/utils/adminPersonalReminders';
 
 dotenv.config();
 
@@ -1404,6 +1407,7 @@ const buildDefaultSettings = () => ({
   msgLembreteRecadastro: DEFAULT_DATA_UPDATE_TEMPLATE,
   msgLembretePromessaPagamento: DEFAULT_PROMISE_REMINDER_TEMPLATE,
   paymentPromiseReminders: [] as any[],
+  adminPersonalReminders: [] as any[],
   msgTelefones: {} as Record<string, string>,
   customWhatsAppTemplates: [] as any[],
   whatsappAppMode: 'business',
@@ -1463,6 +1467,9 @@ const normalizeLoadedSettings = (raw: any) => {
       : DEFAULT_PROMISE_REMINDER_TEMPLATE;
   data.paymentPromiseReminders = normalizePaymentPromiseReminders(
     data.paymentPromiseReminders,
+  );
+  data.adminPersonalReminders = normalizeAdminPersonalReminders(
+    data.adminPersonalReminders,
   );
   return data;
 };
@@ -1588,6 +1595,7 @@ app.put("/api/settings", requireAdmin, async (req, res) => {
       msgLembreteRecadastro,
       msgLembretePromessaPagamento,
       paymentPromiseReminders,
+      adminPersonalReminders,
       msgTelefones,
       customWhatsAppTemplates,
       whatsappAppMode,
@@ -1691,6 +1699,13 @@ app.put("/api/settings", requireAdmin, async (req, res) => {
         ? {
             paymentPromiseReminders: normalizePaymentPromiseReminders(
               paymentPromiseReminders,
+            ),
+          }
+        : {}),
+      ...(adminPersonalReminders !== undefined
+        ? {
+            adminPersonalReminders: normalizeAdminPersonalReminders(
+              adminPersonalReminders,
             ),
           }
         : {}),

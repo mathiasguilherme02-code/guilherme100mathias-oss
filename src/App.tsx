@@ -80,6 +80,7 @@ import {
   FileSpreadsheet,
   Loader2,
   QrCode,
+  StickyNote,
 } from "lucide-react";
 import {
   DEFAULT_WHATSAPP_TEMPLATES,
@@ -181,6 +182,14 @@ import {
   normalizePaymentPromiseReminders,
   PaymentPromiseReminder,
 } from "./utils/paymentPromiseReminders";
+import { AdminPersonalReminderModal } from "./components/AdminPersonalReminderModal";
+import { AdminPersonalRemindersSection } from "./components/AdminPersonalRemindersSection";
+import {
+  AdminPersonalReminder,
+  normalizeAdminPersonalReminders,
+  getAdminPersonalReminderStatus,
+  sortAdminPersonalReminders,
+} from "./utils/adminPersonalReminders";
 import {
   BusinessHoursConfig,
   DEFAULT_BUSINESS_HOURS_CONFIG,
@@ -1456,6 +1465,13 @@ export default function App() {
     scrollToLembretesSection();
   };
 
+  const openPersonalRemindersInLembretes = () => {
+    setView("admin");
+    setAdminTab("lembretes");
+    setSelectedClient(null);
+    scrollToLembretesSection();
+  };
+
   useEffect(() => {
     selectedClientRef.current = selectedClient;
   }, [selectedClient]);
@@ -1762,6 +1778,7 @@ export default function App() {
     } as BusinessHoursConfig,
     msgLembretePromessaPagamento: DEFAULT_PROMISE_REMINDER_TEMPLATE,
     paymentPromiseReminders: [] as PaymentPromiseReminder[],
+    adminPersonalReminders: [] as AdminPersonalReminder[],
     pixConfig: { ...DEFAULT_PIX_CONFIG } as PixConfig,
   });
   const adminSettingsRef = useRef(adminSettings);
@@ -1778,6 +1795,12 @@ export default function App() {
     () => JSON.stringify(DEFAULT_BUSINESS_HOURS_CONFIG),
   );
   const [isSavingPromiseReminder, setIsSavingPromiseReminder] = useState(false);
+  const [isPersonalReminderModalOpen, setIsPersonalReminderModalOpen] =
+    useState(false);
+  const [editingPersonalReminder, setEditingPersonalReminder] =
+    useState<AdminPersonalReminder | null>(null);
+  const [isSavingPersonalReminder, setIsSavingPersonalReminder] =
+    useState(false);
   const [savedPromiseTemplateSnapshot, setSavedPromiseTemplateSnapshot] =
     useState<string>(DEFAULT_PROMISE_REMINDER_TEMPLATE);
   const hasUnsavedPromiseTemplateChanges =
@@ -2735,6 +2758,132 @@ export default function App() {
     } finally {
       setIsSavingPromiseReminder(false);
     }
+  };
+
+  const handleSavePersonalRemindersList = async (
+    nextList: AdminPersonalReminder[],
+    successMessage?: string,
+  ): Promise<boolean> => {
+    const normalizedList = normalizeAdminPersonalReminders(nextList);
+    if (!adminTokenRef.current) {
+      setAdminSettings((prev) => ({
+        ...prev,
+        adminPersonalReminders: normalizedList,
+      }));
+      return false;
+    }
+    setIsSavingPersonalReminder(true);
+    try {
+      const { ok } = await saveSettingsSerialized(
+        (current) => ({
+          ...current,
+          adminPersonalReminders: normalizedList,
+        }),
+        (next) => ({ adminPersonalReminders: next.adminPersonalReminders }),
+      );
+      if (ok) {
+        toast.success(
+          successMessage || "Lembrete pessoal atualizado com sucesso!",
+        );
+        return true;
+      } else {
+        toast.error("Não foi possível salvar o lembrete pessoal.");
+        return false;
+      }
+    } catch {
+      toast.error("Erro de conexão ao salvar o lembrete pessoal.");
+      return false;
+    } finally {
+      setIsSavingPersonalReminder(false);
+    }
+  };
+
+  const openNewPersonalReminderModal = () => {
+    setEditingPersonalReminder(null);
+    setIsPersonalReminderModalOpen(true);
+  };
+
+  const openEditPersonalReminderModal = (item: AdminPersonalReminder) => {
+    setEditingPersonalReminder(item);
+    setIsPersonalReminderModalOpen(true);
+  };
+
+  const handleSavePersonalReminderModal = async (payload: {
+    id?: string;
+    dateISO: string;
+    timeHHMM: string;
+    note: string;
+  }): Promise<boolean> => {
+    const current = normalizeAdminPersonalReminders(
+      adminSettingsRef.current.adminPersonalReminders,
+    );
+    const nowISO = new Date().toISOString();
+    let nextList: AdminPersonalReminder[];
+    if (payload.id) {
+      nextList = current.map((item) =>
+        item.id === payload.id
+          ? {
+              ...item,
+              dateISO: payload.dateISO,
+              timeHHMM: payload.timeHHMM,
+              note: payload.note,
+              updatedAt: nowISO,
+            }
+          : item,
+      );
+    } else {
+      const newItem: AdminPersonalReminder = {
+        id: `apr-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        dateISO: payload.dateISO,
+        timeHHMM: payload.timeHHMM,
+        note: payload.note,
+        completed: false,
+        createdAt: nowISO,
+      };
+      nextList = [newItem, ...current];
+    }
+    return handleSavePersonalRemindersList(
+      nextList,
+      payload.id
+        ? "Lembrete pessoal atualizado com sucesso!"
+        : "Lembrete pessoal anotado com sucesso!",
+    );
+  };
+
+  const handleTogglePersonalReminderComplete = async (
+    item: AdminPersonalReminder,
+  ) => {
+    const current = normalizeAdminPersonalReminders(
+      adminSettingsRef.current.adminPersonalReminders,
+    );
+    const nowISO = new Date().toISOString();
+    const nextList = current.map((r) =>
+      r.id === item.id
+        ? {
+            ...r,
+            completed: !r.completed,
+            completedAt: !r.completed ? nowISO : undefined,
+            updatedAt: nowISO,
+          }
+        : r,
+    );
+    await handleSavePersonalRemindersList(
+      nextList,
+      item.completed
+        ? "Lembrete pessoal reaberto!"
+        : "Lembrete pessoal concluído!",
+    );
+  };
+
+  const handleDeletePersonalReminder = async (id: string) => {
+    const current = normalizeAdminPersonalReminders(
+      adminSettingsRef.current.adminPersonalReminders,
+    );
+    const nextList = current.filter((r) => r.id !== id);
+    await handleSavePersonalRemindersList(
+      nextList,
+      "Lembrete pessoal excluído.",
+    );
   };
 
   useEffect(() => {
@@ -3723,6 +3872,9 @@ export default function App() {
                 : DEFAULT_PROMISE_REMINDER_TEMPLATE,
             paymentPromiseReminders: normalizePaymentPromiseReminders(
               settings.paymentPromiseReminders,
+            ),
+            adminPersonalReminders: normalizeAdminPersonalReminders(
+              settings.adminPersonalReminders,
             ),
           };
           setSavedBusinessHoursSnapshot(
@@ -10151,6 +10303,9 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
           paymentPromiseReminders: normalizePaymentPromiseReminders(
             fullSettings.paymentPromiseReminders,
           ),
+          adminPersonalReminders: normalizeAdminPersonalReminders(
+            fullSettings.adminPersonalReminders,
+          ),
           feriadosConfig: normalizeFeriadosConfig(fullSettings.feriadosConfig),
         }));
       }
@@ -12564,6 +12719,108 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
           </div>
 
           {(() => {
+            const todayISO = getBrazilTodayISO();
+            const urgentPersonal = sortAdminPersonalReminders(
+              normalizeAdminPersonalReminders(adminSettings.adminPersonalReminders),
+              todayISO,
+            ).filter((r) => {
+              const st = getAdminPersonalReminderStatus(r, todayISO);
+              return !r.completed && (st.isDueToday || st.isOverdue);
+            });
+            if (urgentPersonal.length === 0) return null;
+            return (
+              <div
+                data-testid="dashboard-urgent-personal-reminders-banner"
+                className="mb-5 bg-gradient-to-r from-amber-50 via-yellow-50 to-amber-50 border-2 border-amber-500 ring-2 ring-amber-300/60 p-4 rounded-xl shadow-md flex items-start gap-3 print:hidden"
+              >
+                <div className="w-10 h-10 rounded-xl bg-amber-400 text-slate-950 flex items-center justify-center shrink-0 animate-pulse shadow-xs">
+                  <BellRing size={20} />
+                </div>
+                <div className="w-full min-w-0">
+                  <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h3 className="text-amber-950 font-extrabold text-sm sm:text-base flex items-center gap-1.5">
+                        📌 Lembretes Pessoais do Admin — Atenção Hoje!
+                      </h3>
+                      <span className="bg-rose-600 text-white text-[11px] px-2.5 py-0.5 rounded-full font-extrabold animate-pulse">
+                        {urgentPersonal.length}{" "}
+                        {urgentPersonal.length === 1
+                          ? "vencendo hoje / atrasado"
+                          : "vencendo hoje / atrasados"}
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => openNewPersonalReminderModal()}
+                        className="inline-flex items-center gap-1 text-xs font-bold text-slate-950 bg-amber-400 hover:bg-amber-500 border border-amber-500 shadow-xs px-3 py-1.5 rounded-lg transition-colors cursor-pointer"
+                      >
+                        <StickyNote size={14} />
+                        Anotar Lembretes
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => openPersonalRemindersInLembretes()}
+                        className="text-xs font-bold text-slate-800 hover:text-slate-950 bg-white hover:bg-amber-100 border border-amber-300 shadow-xs px-3 py-1.5 rounded-lg transition-colors cursor-pointer"
+                      >
+                        Ver em Lembretes &rarr;
+                      </button>
+                    </div>
+                  </div>
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                    {urgentPersonal.map((item) => {
+                      const st = getAdminPersonalReminderStatus(item, todayISO);
+                      return (
+                        <div
+                          key={item.id}
+                          className={`rounded-lg p-3 border-2 flex items-start justify-between gap-3 ${
+                            st.isDueToday
+                              ? "bg-white border-amber-500 shadow-xs"
+                              : "bg-rose-50/90 border-rose-400 shadow-xs"
+                          }`}
+                        >
+                          <div className="min-w-0">
+                            <div className="flex flex-wrap items-center gap-1.5 mb-1">
+                              <span
+                                className={`text-[10px] font-extrabold px-2 py-0.5 rounded-full ${
+                                  st.isDueToday
+                                    ? "bg-amber-500 text-slate-950"
+                                    : "bg-rose-600 text-white"
+                                }`}
+                              >
+                                {st.isDueToday
+                                  ? "VENCE HOJE"
+                                  : `ATRASADO (${st.daysOverdue}d)`}
+                              </span>
+                              <span className="text-[11px] font-bold text-slate-700 tabular-nums">
+                                {formatISOToBR(item.dateISO)}
+                                {item.timeHHMM ? ` às ${item.timeHHMM}` : ""}
+                              </span>
+                            </div>
+                            <p className="text-xs sm:text-sm font-semibold text-slate-950 whitespace-pre-wrap break-words">
+                              {item.note}
+                            </p>
+                          </div>
+                          <button
+                            type="button"
+                            disabled={isSavingPersonalReminder}
+                            onClick={() => handleTogglePersonalReminderComplete(item)}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-bold text-white bg-emerald-600 hover:bg-emerald-700 shrink-0 transition-colors"
+                            title="Marcar lembrete como concluído"
+                          >
+                            <Check size={12} />
+                            Concluir
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              </div>
+            );
+          })()}
+
+          {(() => {
             const todayStr = getLocalISODate();
             const newFichasToday = clients.filter((c) => {
               const d = c.dataCadastro ? (c.dataCadastro.includes("T") ? c.dataCadastro.split("T")[0] : c.dataCadastro) : "";
@@ -12714,13 +12971,24 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                         {freeze7DaysAlerts.length === 1 ? "parcela" : "parcelas"}
                       </span>
                     </h3>
-                    <button
-                      type="button"
-                      onClick={() => openFreeze7DaysInLembretes()}
-                      className="text-xs font-bold text-slate-800 hover:text-slate-950 bg-white hover:bg-amber-100 border border-amber-300 shadow-xs px-3 py-1.5 rounded-lg transition-colors cursor-pointer"
-                    >
-                      Ver em Lembretes &rarr;
-                    </button>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        data-testid="dashboard-anotar-lembretes-btn"
+                        onClick={() => openNewPersonalReminderModal()}
+                        className="inline-flex items-center gap-1.5 text-xs font-bold text-slate-950 bg-amber-400 hover:bg-amber-500 border border-amber-500 shadow-xs px-3 py-1.5 rounded-lg transition-colors cursor-pointer"
+                      >
+                        <StickyNote size={14} />
+                        Anotar Lembretes
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => openFreeze7DaysInLembretes()}
+                        className="text-xs font-bold text-slate-800 hover:text-slate-950 bg-white hover:bg-amber-100 border border-amber-300 shadow-xs px-3 py-1.5 rounded-lg transition-colors cursor-pointer"
+                      >
+                        Ver em Lembretes &rarr;
+                      </button>
+                    </div>
                   </div>
                   <p
                     className={`text-xs mt-1 mb-2.5 ${
@@ -12906,6 +13174,24 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
               className={`pb-3 px-4 text-sm font-medium transition-colors relative whitespace-nowrap shrink-0 flex items-center gap-1.5 ${adminTab === "lembretes" ? "border-b-2 border-yellow-500 text-yellow-600" : "text-slate-500 hover:text-slate-700"}`}
             >
               <span>Lembretes Agendados</span>
+              {(() => {
+                const todayISO = getBrazilTodayISO();
+                const urgentPersonalCount = normalizeAdminPersonalReminders(
+                  adminSettings.adminPersonalReminders,
+                ).filter((r) => {
+                  const st = getAdminPersonalReminderStatus(r, todayISO);
+                  return !r.completed && (st.isDueToday || st.isOverdue);
+                }).length;
+                if (urgentPersonalCount === 0) return null;
+                return (
+                  <span
+                    className="bg-rose-600 text-white text-[10px] font-extrabold px-1.5 py-0.5 rounded-full leading-none tabular-nums animate-pulse"
+                    title={`${urgentPersonalCount} lembrete(s) pessoal(is) do admin vencendo hoje ou atrasado(s)`}
+                  >
+                    {urgentPersonalCount}
+                  </span>
+                );
+              })()}
               {dueDataUpdateClients.length > 0 && (
                 <span
                   className="bg-indigo-600 text-white text-[10px] font-bold px-1.5 py-0.5 rounded-full leading-none tabular-nums"
@@ -19786,6 +20072,16 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                   </div>
                   <button
                     type="button"
+                    data-testid="lembretes-header-anotar-lembretes-btn"
+                    onClick={() => openNewPersonalReminderModal()}
+                    className="bg-amber-400 hover:bg-amber-500 text-slate-950 border border-amber-500 px-3.5 py-2 rounded-lg transition-colors flex items-center gap-1.5 text-xs font-bold shadow-xs shrink-0 cursor-pointer"
+                    title="Criar um lembrete pessoal do administrador com data, horário e anotações"
+                  >
+                    <StickyNote size={15} />
+                    Anotar Lembretes
+                  </button>
+                  <button
+                    type="button"
                     onClick={handleExportLembretesPDF}
                     className="bg-slate-800 hover:bg-slate-700 text-white px-3.5 py-2 rounded-lg transition-colors flex items-center gap-1.5 text-xs font-semibold shrink-0"
                     title="Exportar lista de lembretes filtrados para PDF"
@@ -19803,6 +20099,15 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                   </button>
                 </div>
               </div>
+
+              <AdminPersonalRemindersSection
+                reminders={adminSettings.adminPersonalReminders || []}
+                isSaving={isSavingPersonalReminder}
+                onOpenNew={openNewPersonalReminderModal}
+                onOpenEdit={openEditPersonalReminderModal}
+                onToggleComplete={handleTogglePersonalReminderComplete}
+                onDelete={handleDeletePersonalReminder}
+              />
 
               {/* Agendamento Automático WhatsApp Banner & Fila */}
               {(() => {
@@ -22617,6 +22922,16 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
           </Suspense>
         )}
         {renderPixQrModal()}
+        <AdminPersonalReminderModal
+          isOpen={isPersonalReminderModalOpen}
+          editingReminder={editingPersonalReminder}
+          isSaving={isSavingPersonalReminder}
+          onClose={() => {
+            setIsPersonalReminderModalOpen(false);
+            setEditingPersonalReminder(null);
+          }}
+          onSave={handleSavePersonalReminderModal}
+        />
       </div>
     );
   }

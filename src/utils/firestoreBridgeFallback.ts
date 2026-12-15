@@ -51,6 +51,9 @@ import {
   DEFAULT_PROMISE_REMINDER_TEMPLATE,
   normalizePaymentPromiseReminders,
 } from './paymentPromiseReminders';
+import {
+  normalizeAdminPersonalReminders,
+} from './adminPersonalReminders';
 
 const firestoreDb = getFirestore(firebaseApp);
 const firebaseStorage = getStorage(firebaseApp);
@@ -136,6 +139,7 @@ function buildDefaultSettings() {
     msgLembreteRecadastro: DEFAULT_DATA_UPDATE_TEMPLATE,
     msgLembretePromessaPagamento: DEFAULT_PROMISE_REMINDER_TEMPLATE,
     paymentPromiseReminders: [] as any[],
+    adminPersonalReminders: [] as any[],
     msgTelefones: {} as Record<string, string>,
     customWhatsAppTemplates: [] as any[],
     whatsappAppMode: 'auto',
@@ -161,6 +165,7 @@ function normalizeLoadedSettings(raw: any) {
     newClientAlertConfig: normalizeNewClientAlertConfig(data.newClientAlertConfig),
     quietHoursConfig: normalizeQuietHoursConfig(data.quietHoursConfig),
     paymentPromiseReminders: normalizePaymentPromiseReminders(data.paymentPromiseReminders),
+    adminPersonalReminders: normalizeAdminPersonalReminders(data.adminPersonalReminders),
   };
 }
 
