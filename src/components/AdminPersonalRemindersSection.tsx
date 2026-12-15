@@ -3,9 +3,12 @@ import {
   AlertTriangle,
   BellRing,
   Calendar,
+  CalendarCheck,
+  CalendarPlus,
   Check,
   Clock,
   Edit2,
+  ExternalLink,
   Plus,
   RotateCcw,
   StickyNote,
@@ -22,10 +25,13 @@ import { getBrazilTodayISO } from "../utils/whatsappReminders";
 interface AdminPersonalRemindersSectionProps {
   reminders: AdminPersonalReminder[];
   isSaving: boolean;
+  syncingReminderId?: string | null;
   onOpenNew: () => void;
   onOpenEdit: (item: AdminPersonalReminder) => void;
   onToggleComplete: (item: AdminPersonalReminder) => void;
-  onDelete: (id: string) => void;
+  onDelete: (item: AdminPersonalReminder) => void;
+  onSyncToCalendar?: (item: AdminPersonalReminder) => void;
+  onRemoveFromCalendar?: (item: AdminPersonalReminder) => void;
 }
 
 export const AdminPersonalRemindersSection: React.FC<
@@ -33,10 +39,13 @@ export const AdminPersonalRemindersSection: React.FC<
 > = ({
   reminders,
   isSaving,
+  syncingReminderId = null,
   onOpenNew,
   onOpenEdit,
   onToggleComplete,
   onDelete,
+  onSyncToCalendar,
+  onRemoveFromCalendar,
 }) => {
   const [showCompleted, setShowCompleted] = useState(false);
   const todayISO = getBrazilTodayISO();
@@ -140,6 +149,8 @@ export const AdminPersonalRemindersSection: React.FC<
         <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
           {visibleItems.map((item) => {
             const st = getAdminPersonalReminderStatus(item, todayISO);
+            const isSyncing = syncingReminderId === item.id;
+            const isSyncedToCalendar = Boolean(item.googleCalendarEventId);
             const cardCls =
               st.phase === "hoje"
                 ? "bg-white border-2 border-amber-500 ring-2 ring-amber-300/60 shadow-md"
@@ -178,6 +189,15 @@ export const AdminPersonalRemindersSection: React.FC<
                           {item.timeHHMM}
                         </span>
                       )}
+                      {isSyncedToCalendar && (
+                        <span
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-sky-50 text-sky-800 border border-sky-200 text-[11px] font-semibold"
+                          title="Evento registrado no Google Agenda"
+                        >
+                          <CalendarCheck size={11} />
+                          Na Agenda
+                        </span>
+                      )}
                     </div>
 
                     {st.phase === "hoje" ? (
@@ -214,48 +234,96 @@ export const AdminPersonalRemindersSection: React.FC<
                   </p>
                 </div>
 
-                <div className="flex flex-wrap items-center justify-end gap-1.5 pt-2 border-t border-slate-200/70 print:hidden">
-                  <button
-                    type="button"
-                    disabled={isSaving}
-                    onClick={() => onToggleComplete(item)}
-                    className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-semibold border transition-colors disabled:opacity-60 ${
-                      item.completed
-                        ? "bg-white text-slate-700 border-slate-300 hover:bg-slate-100"
-                        : "bg-emerald-600 text-white border-emerald-700 hover:bg-emerald-700"
-                    }`}
-                  >
-                    {item.completed ? (
+                <div className="flex flex-wrap items-center justify-between gap-1.5 pt-2 border-t border-slate-200/70 print:hidden">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {isSyncedToCalendar ? (
                       <>
-                        <RotateCcw size={12} />
-                        Reabrir
+                        {item.googleCalendarHtmlLink && (
+                          <a
+                            href={item.googleCalendarHtmlLink}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-semibold text-sky-700 bg-sky-50 hover:bg-sky-100 border border-sky-200 transition-colors"
+                            title="Abrir evento no Google Agenda"
+                          >
+                            <ExternalLink size={11} />
+                            Ver na Agenda
+                          </a>
+                        )}
+                        {onRemoveFromCalendar && (
+                          <button
+                            type="button"
+                            disabled={isSaving || isSyncing}
+                            onClick={() => onRemoveFromCalendar(item)}
+                            className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-semibold text-slate-600 bg-white hover:bg-rose-50 hover:text-rose-700 border border-slate-200 transition-colors disabled:opacity-60"
+                            title="Remover este evento do Google Agenda"
+                          >
+                            Remover da Agenda
+                          </button>
+                        )}
                       </>
                     ) : (
-                      <>
-                        <Check size={12} />
-                        Concluir
-                      </>
+                      onSyncToCalendar && (
+                        <button
+                          type="button"
+                          disabled={isSaving || isSyncing}
+                          data-testid={`apr-sync-calendar-${item.id}`}
+                          onClick={() => onSyncToCalendar(item)}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-semibold text-sky-800 bg-sky-50 hover:bg-sky-100 border border-sky-200 transition-colors disabled:opacity-60"
+                          title="Adicionar este lembrete ao Google Agenda"
+                        >
+                          <CalendarPlus size={12} />
+                          <span>
+                            {isSyncing ? "Enviando..." : "Google Agenda"}
+                          </span>
+                        </button>
+                      )
                     )}
-                  </button>
-                  <button
-                    type="button"
-                    disabled={isSaving}
-                    onClick={() => onOpenEdit(item)}
-                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-semibold text-slate-700 bg-white hover:bg-slate-100 border border-slate-300 transition-colors disabled:opacity-60"
-                    title="Editar lembrete"
-                  >
-                    <Edit2 size={12} />
-                    Editar
-                  </button>
-                  <button
-                    type="button"
-                    disabled={isSaving}
-                    onClick={() => onDelete(item.id)}
-                    className="p-1.5 rounded-lg text-rose-600 hover:bg-rose-100 transition-colors disabled:opacity-60"
-                    title="Excluir lembrete pessoal"
-                  >
-                    <Trash2 size={13} />
-                  </button>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <button
+                      type="button"
+                      disabled={isSaving || isSyncing}
+                      onClick={() => onToggleComplete(item)}
+                      className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-semibold border transition-colors disabled:opacity-60 ${
+                        item.completed
+                          ? "bg-white text-slate-700 border-slate-300 hover:bg-slate-100"
+                          : "bg-emerald-600 text-white border-emerald-700 hover:bg-emerald-700"
+                      }`}
+                    >
+                      {item.completed ? (
+                        <>
+                          <RotateCcw size={12} />
+                          Reabrir
+                        </>
+                      ) : (
+                        <>
+                          <Check size={12} />
+                          Concluir
+                        </>
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isSaving || isSyncing}
+                      onClick={() => onOpenEdit(item)}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-semibold text-slate-700 bg-white hover:bg-slate-100 border border-slate-300 transition-colors disabled:opacity-60"
+                      title="Editar lembrete"
+                    >
+                      <Edit2 size={12} />
+                      Editar
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isSaving || isSyncing}
+                      onClick={() => onDelete(item)}
+                      className="p-1.5 rounded-lg text-rose-600 hover:bg-rose-100 transition-colors disabled:opacity-60"
+                      title="Excluir lembrete pessoal"
+                    >
+                      <Trash2 size={13} />
+                    </button>
+                  </div>
                 </div>
               </div>
             );

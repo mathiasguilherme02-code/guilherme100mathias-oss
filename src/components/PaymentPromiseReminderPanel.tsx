@@ -3,9 +3,11 @@ import {
   AlertTriangle,
   Calculator,
   CalendarCheck,
+  CalendarPlus,
   Check,
   CheckCircle2,
   Copy,
+  ExternalLink,
   Percent,
   Phone,
   QrCode,
@@ -54,6 +56,15 @@ interface PaymentPromiseReminderPanelProps {
     clientName: string,
   ) => boolean;
   onOpenPixQr?: (target: PixQrModalTarget) => void;
+  isGoogleCalendarConnected?: boolean;
+  onConnectGoogleCalendar?: () => Promise<boolean>;
+  onCreateCalendarCommitment?: (commitment: {
+    title: string;
+    dateISO: string;
+    timeHHMM?: string;
+    description?: string;
+  }) => Promise<{ id: string; htmlLink?: string } | null>;
+  onDeletePromiseReminder?: (item: PaymentPromiseReminder) => Promise<void> | void;
 }
 
 const PROMISE_RENEWAL_TAGS = [
@@ -92,6 +103,10 @@ export const PaymentPromiseReminderPanel: React.FC<
   onSaveRemindersList,
   onSendWhatsApp,
   onOpenPixQr,
+  isGoogleCalendarConnected = false,
+  onConnectGoogleCalendar,
+  onCreateCalendarCommitment,
+  onDeletePromiseReminder,
 }) => {
   const todayISO = getBrazilTodayISO();
   const overdueCandidates = useMemo(
@@ -112,6 +127,11 @@ export const PaymentPromiseReminderPanel: React.FC<
   const [dailyRateInput, setDailyRateInput] = useState<string>("8");
   const [observacao, setObservacao] = useState<string>("");
   const [showTemplateEditor, setShowTemplateEditor] = useState<boolean>(false);
+  const [syncToGoogleCalendar, setSyncToGoogleCalendar] = useState<boolean>(
+    isGoogleCalendarConnected,
+  );
+  const [isConnectingCalendar, setIsConnectingCalendar] = useState<boolean>(false);
+  const [syncingPromiseId, setSyncingPromiseId] = useState<string | null>(null);
   const templateTextareaRef = useRef<HTMLTextAreaElement>(null);
 
   const selectedCandidate = useMemo(
@@ -218,6 +238,48 @@ export const PaymentPromiseReminderPanel: React.FC<
     }, 0);
   };
 
+  const buildPromiseCalendarPayload = (item: {
+    clientName: string;
+    referencia: string;
+    dueDateISO: string;
+    promisedDateISO: string;
+    valorFinalPromessa: number;
+    phone?: string;
+    observacao?: string;
+  }) => ({
+    title: `Promessa Pagamento: ${item.clientName} (${formatCurrencyShared(item.valorFinalPromessa)})`,
+    dateISO: item.promisedDateISO,
+    description: [
+      `Cliente: ${item.clientName}`,
+      `Referência: ${item.referencia}`,
+      `Vencimento original: ${formatISOToBR(item.dueDateISO)}`,
+      `Prometido para: ${formatISOToBR(item.promisedDateISO)}`,
+      `Valor atualizado: ${formatCurrencyShared(item.valorFinalPromessa)}`,
+      item.phone ? `WhatsApp: ${item.phone}` : "",
+      item.observacao ? `Observação: ${item.observacao}` : "",
+    ]
+      .filter(Boolean)
+      .join("\n"),
+  });
+
+  const handleToggleSyncCheckbox = async (checked: boolean) => {
+    if (!checked) {
+      setSyncToGoogleCalendar(false);
+      return;
+    }
+    if (!isGoogleCalendarConnected && onConnectGoogleCalendar) {
+      setIsConnectingCalendar(true);
+      try {
+        const ok = await onConnectGoogleCalendar();
+        setSyncToGoogleCalendar(ok);
+      } finally {
+        setIsConnectingCalendar(false);
+      }
+      return;
+    }
+    setSyncToGoogleCalendar(true);
+  };
+
   const handleRegisterPromise = async () => {
     if (!dueDateISO || !promisedDateISO) {
       toast.error(
@@ -228,6 +290,27 @@ export const PaymentPromiseReminderPanel: React.FC<
     if (calc.valorOriginal <= 0) {
       toast.error("Informe um valor de parcela maior que zero.");
       return;
+    }
+
+    let googleCalendarEventId: string | undefined;
+    let googleCalendarHtmlLink: string | undefined;
+
+    if (syncToGoogleCalendar && onCreateCalendarCommitment) {
+      const created = await onCreateCalendarCommitment(
+        buildPromiseCalendarPayload({
+          clientName: clientName.trim() || "Cliente",
+          referencia: referencia.trim() || "Parcela em atraso",
+          dueDateISO: calc.dueDateISO,
+          promisedDateISO: calc.promisedDateISO,
+          valorFinalPromessa: calc.valorTotalAtualizado,
+          phone: phone.trim(),
+          observacao: observacao.trim(),
+        }),
+      );
+      if (created?.id) {
+        googleCalendarEventId = created.id;
+        googleCalendarHtmlLink = created.htmlLink;
+      }
     }
 
     const newItem: PaymentPromiseReminder = {
@@ -251,12 +334,16 @@ export const PaymentPromiseReminderPanel: React.FC<
       message: renderedPreview,
       status: "pendente",
       createdAt: new Date().toISOString(),
+      ...(googleCalendarEventId ? { googleCalendarEventId } : {}),
+      ...(googleCalendarHtmlLink ? { googleCalendarHtmlLink } : {}),
     };
 
     const nextList = [newItem, ...reminders];
     await onSaveRemindersList(
       nextList,
-      `Lembrete de promessa salvo para ${formatISOToBR(newItem.promisedDateISO)} (${formatCurrencyShared(newItem.valorFinalPromessa)})!`,
+      googleCalendarEventId
+        ? `Promessa salva e adicionada ao Google Agenda para ${formatISOToBR(newItem.promisedDateISO)}!`
+        : `Lembrete de promessa salvo para ${formatISOToBR(newItem.promisedDateISO)} (${formatCurrencyShared(newItem.valorFinalPromessa)})!`,
     );
     setObservacao("");
   };
@@ -310,8 +397,41 @@ export const PaymentPromiseReminderPanel: React.FC<
     );
   };
 
-  const handleDeleteReminder = async (id: string) => {
-    const nextList = reminders.filter((r) => r.id !== id);
+  const handleSyncExistingPromiseToCalendar = async (
+    item: PaymentPromiseReminder,
+  ) => {
+    if (!onCreateCalendarCommitment) return;
+    setSyncingPromiseId(item.id);
+    try {
+      const created = await onCreateCalendarCommitment(
+        buildPromiseCalendarPayload(item),
+      );
+      if (!created?.id) return;
+      const nextList: PaymentPromiseReminder[] = reminders.map((r) =>
+        r.id === item.id
+          ? {
+              ...r,
+              googleCalendarEventId: created.id,
+              googleCalendarHtmlLink: created.htmlLink,
+              updatedAt: new Date().toISOString(),
+            }
+          : r,
+      );
+      await onSaveRemindersList(
+        nextList,
+        `Promessa de ${item.clientName} adicionada ao Google Agenda!`,
+      );
+    } finally {
+      setSyncingPromiseId(null);
+    }
+  };
+
+  const handleDeleteReminder = async (item: PaymentPromiseReminder) => {
+    if (onDeletePromiseReminder) {
+      await onDeletePromiseReminder(item);
+      return;
+    }
+    const nextList = reminders.filter((r) => r.id !== item.id);
     await onSaveRemindersList(nextList, "Lembrete de promessa removido.");
   };
 
@@ -776,10 +896,29 @@ export const PaymentPromiseReminderPanel: React.FC<
             </div>
 
             <div className="flex flex-col gap-2 pt-1">
+              {onCreateCalendarCommitment && (
+                <label className="flex items-center gap-2 px-3 py-2 rounded-lg border border-sky-200 bg-sky-50/70 text-xs text-slate-800 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    data-testid="promise-google-calendar-checkbox"
+                    checked={syncToGoogleCalendar}
+                    disabled={isSaving || isConnectingCalendar}
+                    onChange={(e) => handleToggleSyncCheckbox(e.target.checked)}
+                    className="w-3.5 h-3.5 rounded border-slate-300 text-sky-600 focus:ring-sky-500"
+                  />
+                  <CalendarPlus size={14} className="text-sky-600 shrink-0" />
+                  <span className="font-semibold">
+                    {isConnectingCalendar
+                      ? "Conectando ao Google Agenda..."
+                      : "Adicionar compromisso no Google Agenda"}
+                  </span>
+                </label>
+              )}
+
               <button
                 type="button"
                 data-testid="add-promise-reminder-btn"
-                disabled={isSaving}
+                disabled={isSaving || isConnectingCalendar}
                 onClick={handleRegisterPromise}
                 className="w-full inline-flex items-center justify-center gap-1.5 px-4 py-2.5 text-xs font-bold text-white bg-rose-600 hover:bg-rose-700 disabled:opacity-60 rounded-lg transition-colors shadow-2xs"
               >
@@ -970,6 +1109,42 @@ export const PaymentPromiseReminderPanel: React.FC<
                         Recalcular
                       </button>
 
+                      {item.googleCalendarEventId ? (
+                        item.googleCalendarHtmlLink ? (
+                          <a
+                            href={item.googleCalendarHtmlLink}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-semibold text-sky-800 bg-sky-50 hover:bg-sky-100 border border-sky-200 rounded-lg transition-colors"
+                            title="Compromisso salvo no Google Agenda — clique para abrir"
+                          >
+                            <ExternalLink size={12} />
+                            Na Agenda
+                          </a>
+                        ) : (
+                          <span className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold text-sky-800 bg-sky-50 border border-sky-200 rounded-lg">
+                            <CalendarCheck size={12} />
+                            Na Agenda
+                          </span>
+                        )
+                      ) : (
+                        item.status !== "pago" &&
+                        onCreateCalendarCommitment && (
+                          <button
+                            type="button"
+                            disabled={isSaving || syncingPromiseId === item.id}
+                            onClick={() => handleSyncExistingPromiseToCalendar(item)}
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-semibold text-sky-800 bg-sky-50 hover:bg-sky-100 border border-sky-200 rounded-lg transition-colors disabled:opacity-60"
+                            title="Adicionar este compromisso ao Google Agenda"
+                          >
+                            <CalendarPlus size={12} />
+                            {syncingPromiseId === item.id
+                              ? "Enviando..."
+                              : "Agenda"}
+                          </button>
+                        )
+                      )}
+
                       {item.status !== "pago" &&
                         onOpenPixQr &&
                         Number(item.valorFinalPromessa || 0) > 0 && (
@@ -1063,7 +1238,7 @@ export const PaymentPromiseReminderPanel: React.FC<
                       <button
                         type="button"
                         data-testid={`promise-delete-${item.id}`}
-                        onClick={() => handleDeleteReminder(item.id)}
+                        onClick={() => void handleDeleteReminder(item)}
                         className="p-1.5 text-red-600 hover:bg-red-100 rounded-lg transition-colors"
                         title="Excluir lembrete de promessa"
                       >

@@ -1,5 +1,13 @@
 import React, { useEffect, useState } from "react";
-import { Calendar, Clock, Save, StickyNote, X } from "lucide-react";
+import {
+  Calendar,
+  CalendarCheck,
+  CalendarPlus,
+  Clock,
+  Save,
+  StickyNote,
+  X,
+} from "lucide-react";
 import { toast } from "sonner";
 import type { AdminPersonalReminder } from "../utils/adminPersonalReminders";
 import { getBrazilTodayISO, getBrazilTimeHHMM } from "../utils/whatsappReminders";
@@ -8,21 +16,35 @@ interface AdminPersonalReminderModalProps {
   isOpen: boolean;
   editingReminder: AdminPersonalReminder | null;
   isSaving: boolean;
+  isGoogleCalendarConnected: boolean;
+  onConnectGoogleCalendar?: () => Promise<boolean>;
   onClose: () => void;
   onSave: (payload: {
     id?: string;
     dateISO: string;
     timeHHMM: string;
     note: string;
+    syncToGoogleCalendar: boolean;
   }) => Promise<boolean>;
 }
 
 export const AdminPersonalReminderModal: React.FC<
   AdminPersonalReminderModalProps
-> = ({ isOpen, editingReminder, isSaving, onClose, onSave }) => {
+> = ({
+  isOpen,
+  editingReminder,
+  isSaving,
+  isGoogleCalendarConnected,
+  onConnectGoogleCalendar,
+  onClose,
+  onSave,
+}) => {
   const [dateISO, setDateISO] = useState<string>("");
   const [timeHHMM, setTimeHHMM] = useState<string>("");
   const [note, setNote] = useState<string>("");
+  const [syncToGoogleCalendar, setSyncToGoogleCalendar] =
+    useState<boolean>(false);
+  const [isConnectingCalendar, setIsConnectingCalendar] = useState(false);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -30,14 +52,39 @@ export const AdminPersonalReminderModal: React.FC<
       setDateISO(editingReminder.dateISO || getBrazilTodayISO());
       setTimeHHMM(editingReminder.timeHHMM || "");
       setNote(editingReminder.note || "");
+      setSyncToGoogleCalendar(
+        Boolean(editingReminder.googleCalendarEventId) ||
+          isGoogleCalendarConnected,
+      );
     } else {
       setDateISO(getBrazilTodayISO());
       setTimeHHMM(getBrazilTimeHHMM());
       setNote("");
+      setSyncToGoogleCalendar(isGoogleCalendarConnected);
     }
-  }, [isOpen, editingReminder]);
+  }, [isOpen, editingReminder, isGoogleCalendarConnected]);
 
   if (!isOpen) return null;
+
+  const isAlreadySynced = Boolean(editingReminder?.googleCalendarEventId);
+
+  const handleToggleGoogleSync = async (checked: boolean) => {
+    if (!checked) {
+      setSyncToGoogleCalendar(false);
+      return;
+    }
+    if (!isGoogleCalendarConnected && onConnectGoogleCalendar) {
+      setIsConnectingCalendar(true);
+      try {
+        const ok = await onConnectGoogleCalendar();
+        setSyncToGoogleCalendar(ok);
+      } finally {
+        setIsConnectingCalendar(false);
+      }
+      return;
+    }
+    setSyncToGoogleCalendar(true);
+  };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -54,6 +101,7 @@ export const AdminPersonalReminderModal: React.FC<
       dateISO,
       timeHHMM: timeHHMM.trim(),
       note: note.trim(),
+      syncToGoogleCalendar,
     });
     if (ok) {
       onClose();
@@ -169,6 +217,48 @@ export const AdminPersonalReminderModal: React.FC<
             />
           </div>
 
+          <div
+            className={`rounded-xl border p-3 transition-colors ${
+              syncToGoogleCalendar || isAlreadySynced
+                ? "bg-sky-50/80 border-sky-300"
+                : "bg-slate-50 border-slate-200"
+            }`}
+          >
+            <label className="flex items-start gap-2.5 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                data-testid="apr-google-calendar-checkbox"
+                checked={syncToGoogleCalendar}
+                disabled={isSaving || isConnectingCalendar}
+                onChange={(e) => handleToggleGoogleSync(e.target.checked)}
+                className="mt-0.5 w-4 h-4 rounded border-slate-300 text-sky-600 focus:ring-sky-500"
+              />
+              <div className="text-xs leading-relaxed">
+                <div className="font-bold text-slate-900 flex items-center gap-1.5">
+                  {isAlreadySynced ? (
+                    <CalendarCheck size={14} className="text-sky-600" />
+                  ) : (
+                    <CalendarPlus size={14} className="text-sky-600" />
+                  )}
+                  <span>
+                    {isAlreadySynced
+                      ? "Atualizar compromisso no Google Agenda"
+                      : "Adicionar compromisso no Google Agenda"}
+                  </span>
+                </div>
+                <p className="text-[11px] text-slate-600 mt-0.5">
+                  {isConnectingCalendar
+                    ? "Conectando ao Google Agenda..."
+                    : isAlreadySynced
+                      ? "Este lembrete já está vinculado ao seu Google Agenda. Ao salvar alterações, confirmaremos antes de atualizar lá."
+                      : isGoogleCalendarConnected
+                        ? "Ao salvar, o evento será criado automaticamente no seu Google Agenda."
+                        : "Google Agenda ainda não conectado nesta sessão. Marque para conectar sua conta Google."}
+                </p>
+              </div>
+            </label>
+          </div>
+
           <div className="bg-amber-50 border border-amber-200 rounded-xl p-3 text-xs text-amber-900 leading-relaxed">
             <strong>Destaque automático:</strong> Este lembrete aparecerá antes de todos os demais em Lembretes Agendados e ficará destacado no topo do painel no dia em que vencer.
           </div>
@@ -176,7 +266,7 @@ export const AdminPersonalReminderModal: React.FC<
           <div className="flex items-center justify-end gap-2.5 pt-2 border-t border-slate-100">
             <button
               type="button"
-              disabled={isSaving}
+              disabled={isSaving || isConnectingCalendar}
               onClick={onClose}
               className="px-4 py-2 rounded-xl text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 transition-colors"
             >
@@ -184,7 +274,7 @@ export const AdminPersonalReminderModal: React.FC<
             </button>
             <button
               type="submit"
-              disabled={isSaving}
+              disabled={isSaving || isConnectingCalendar}
               data-testid="apr-save-btn"
               className="inline-flex items-center gap-1.5 px-5 py-2 rounded-xl text-xs font-bold text-slate-950 bg-amber-400 hover:bg-amber-500 disabled:opacity-60 shadow-xs transition-colors"
             >

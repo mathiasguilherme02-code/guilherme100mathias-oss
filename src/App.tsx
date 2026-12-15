@@ -81,6 +81,7 @@ import {
   Loader2,
   QrCode,
   StickyNote,
+  CalendarPlus,
 } from "lucide-react";
 import {
   DEFAULT_WHATSAPP_TEMPLATES,
@@ -190,6 +191,24 @@ import {
   getAdminPersonalReminderStatus,
   sortAdminPersonalReminders,
 } from "./utils/adminPersonalReminders";
+import {
+  clearMemoryCalendarToken,
+  connectGoogleCalendar,
+  createCalendarEvent,
+  deleteCalendarEvent,
+  disconnectGoogleCalendar,
+  getCachedCalendarAccessToken,
+  GoogleCalendarAuthError,
+  type GoogleCalendarEventSummary,
+  initGoogleCalendarAuth,
+  listUpcomingCalendarEvents,
+  updateCalendarEvent,
+} from "./lib/googleCalendar";
+import { GoogleCalendarConnectCard } from "./components/GoogleCalendarConnectCard";
+import {
+  GoogleCalendarConfirmModal,
+  type GoogleCalendarConfirmRequest,
+} from "./components/GoogleCalendarConfirmModal";
 import {
   BusinessHoursConfig,
   DEFAULT_BUSINESS_HOURS_CONFIG,
@@ -1801,6 +1820,40 @@ export default function App() {
     useState<AdminPersonalReminder | null>(null);
   const [isSavingPersonalReminder, setIsSavingPersonalReminder] =
     useState(false);
+  const [isCheckingGoogleCalendarAuth, setIsCheckingGoogleCalendarAuth] =
+    useState(true);
+  const [isGoogleCalendarConnected, setIsGoogleCalendarConnected] =
+    useState(false);
+  const [googleCalendarUser, setGoogleCalendarUser] = useState<{
+    email?: string | null;
+    displayName?: string | null;
+  } | null>(null);
+  const [isConnectingGoogleCalendar, setIsConnectingGoogleCalendar] =
+    useState(false);
+  const [googleCalendarAuthNotice, setGoogleCalendarAuthNotice] = useState<
+    string | null
+  >(null);
+  const [googleCalendarEvents, setGoogleCalendarEvents] = useState<
+    GoogleCalendarEventSummary[]
+  >([]);
+  const [isLoadingGoogleCalendarEvents, setIsLoadingGoogleCalendarEvents] =
+    useState(false);
+  const [googleCalendarEventsError, setGoogleCalendarEventsError] = useState<
+    string | null
+  >(null);
+  const [syncingPersonalCalendarId, setSyncingPersonalCalendarId] = useState<
+    string | null
+  >(null);
+  const [syncingParcelaCalendarKey, setSyncingParcelaCalendarKey] = useState<
+    string | null
+  >(null);
+  const [deletingCalendarEventId, setDeletingCalendarEventId] = useState<
+    string | null
+  >(null);
+  const [calendarConfirmRequest, setCalendarConfirmRequest] =
+    useState<GoogleCalendarConfirmRequest | null>(null);
+  const [isConfirmingCalendarAction, setIsConfirmingCalendarAction] =
+    useState(false);
   const [savedPromiseTemplateSnapshot, setSavedPromiseTemplateSnapshot] =
     useState<string>(DEFAULT_PROMISE_REMINDER_TEMPLATE);
   const hasUnsavedPromiseTemplateChanges =
@@ -2808,19 +2861,249 @@ export default function App() {
     setIsPersonalReminderModalOpen(true);
   };
 
+  const refreshGoogleCalendarEvents = async () => {
+    if (!getCachedCalendarAccessToken()) return;
+    setIsLoadingGoogleCalendarEvents(true);
+    setGoogleCalendarEventsError(null);
+    try {
+      const items = await listUpcomingCalendarEvents({ maxResults: 15 });
+      setGoogleCalendarEvents(items);
+    } catch (err: any) {
+      if (err instanceof GoogleCalendarAuthError) {
+        setIsGoogleCalendarConnected(false);
+        setGoogleCalendarAuthNotice(err.message);
+        setGoogleCalendarEvents([]);
+      } else {
+        setGoogleCalendarEventsError(
+          err?.message || "Erro ao carregar compromissos do Google Agenda.",
+        );
+      }
+    } finally {
+      setIsLoadingGoogleCalendarEvents(false);
+    }
+  };
+
+  useEffect(() => {
+    const unsubscribe = initGoogleCalendarAuth(
+      (signedInUser) => {
+        setIsGoogleCalendarConnected(true);
+        setGoogleCalendarUser({
+          email: signedInUser.email,
+          displayName: signedInUser.displayName,
+        });
+        setGoogleCalendarAuthNotice(null);
+        setIsCheckingGoogleCalendarAuth(false);
+        void refreshGoogleCalendarEvents();
+      },
+      () => {
+        setIsGoogleCalendarConnected(false);
+        setGoogleCalendarUser(null);
+        setGoogleCalendarEvents([]);
+        setIsCheckingGoogleCalendarAuth(false);
+      },
+    );
+    return unsubscribe;
+  }, []);
+
+  const handleConnectGoogleCalendar = async (): Promise<boolean> => {
+    setIsConnectingGoogleCalendar(true);
+    setGoogleCalendarAuthNotice(null);
+    try {
+      const { user } = await connectGoogleCalendar();
+      setIsGoogleCalendarConnected(true);
+      setGoogleCalendarUser({
+        email: user.email,
+        displayName: user.displayName,
+      });
+      toast.success(
+        `Google Agenda conectado${user.email ? ` (${user.email})` : ""}!`,
+      );
+      await refreshGoogleCalendarEvents();
+      return true;
+    } catch (err: any) {
+      const msg =
+        err?.message || "Não foi possível conectar ao Google Agenda.";
+      setGoogleCalendarAuthNotice(msg);
+      toast.error(msg);
+      return false;
+    } finally {
+      setIsConnectingGoogleCalendar(false);
+    }
+  };
+
+  const handleDisconnectGoogleCalendar = async () => {
+    await disconnectGoogleCalendar();
+    setIsGoogleCalendarConnected(false);
+    setGoogleCalendarUser(null);
+    setGoogleCalendarEvents([]);
+    setGoogleCalendarAuthNotice(null);
+    toast.info("Google Agenda desconectado.");
+  };
+
+  const createCommitmentInGoogleCalendar = async (commitment: {
+    title: string;
+    dateISO: string;
+    timeHHMM?: string;
+    description?: string;
+  }): Promise<{ id: string; htmlLink?: string } | null> => {
+    if (!getCachedCalendarAccessToken()) {
+      const connected = await handleConnectGoogleCalendar();
+      if (!connected) return null;
+    }
+    try {
+      const created = await createCalendarEvent(commitment);
+      await refreshGoogleCalendarEvents();
+      return { id: created.id, htmlLink: created.htmlLink };
+    } catch (err: any) {
+      if (err instanceof GoogleCalendarAuthError) {
+        setIsGoogleCalendarConnected(false);
+        setGoogleCalendarAuthNotice(err.message);
+      }
+      toast.error(
+        err?.message || "Erro ao registrar compromisso no Google Agenda.",
+      );
+      return null;
+    }
+  };
+
   const handleSavePersonalReminderModal = async (payload: {
     id?: string;
     dateISO: string;
     timeHHMM: string;
     note: string;
+    syncToGoogleCalendar: boolean;
   }): Promise<boolean> => {
     const current = normalizeAdminPersonalReminders(
       adminSettingsRef.current.adminPersonalReminders,
     );
     const nowISO = new Date().toISOString();
-    let nextList: AdminPersonalReminder[];
+
     if (payload.id) {
-      nextList = current.map((item) =>
+      const existing = current.find((item) => item.id === payload.id);
+      if (
+        existing?.googleCalendarEventId &&
+        payload.syncToGoogleCalendar
+      ) {
+        const eventId = existing.googleCalendarEventId;
+        const whenLabel = `${formatISOToBR(payload.dateISO)}${payload.timeHHMM ? ` às ${payload.timeHHMM}` : " (Dia inteiro)"}`;
+        const eventTitle = `Lembrete Admin: ${payload.note.split("\n")[0].slice(0, 80)}`;
+
+        return new Promise<boolean>((resolve) => {
+          setCalendarConfirmRequest({
+            actionType: "update",
+            title: "Atualizar no Google Agenda?",
+            description:
+              "Este lembrete já está registrado no seu Google Agenda. Deseja atualizar a data, o horário e a descrição no Google Agenda também?",
+            eventTitle,
+            eventWhenLabel: whenLabel,
+            confirmCalendarLabel: "Atualizar no Sistema e Google Agenda",
+            localOnlyLabel: "Atualizar apenas no Sistema",
+            onConfirmCalendarAndLocal: async () => {
+              setIsConfirmingCalendarAction(true);
+              try {
+                if (!getCachedCalendarAccessToken()) {
+                  const connected = await handleConnectGoogleCalendar();
+                  if (!connected) {
+                    resolve(false);
+                    return;
+                  }
+                }
+                let updatedEv;
+                try {
+                  updatedEv = await updateCalendarEvent(eventId, {
+                    title: eventTitle,
+                    dateISO: payload.dateISO,
+                    timeHHMM: payload.timeHHMM,
+                    description: payload.note,
+                  });
+                } catch (err: any) {
+                  if (err instanceof GoogleCalendarAuthError) {
+                    setIsGoogleCalendarConnected(false);
+                    setGoogleCalendarAuthNotice(err.message);
+                    toast.error(err.message);
+                    resolve(false);
+                    return;
+                  }
+                  updatedEv = await createCalendarEvent({
+                    title: eventTitle,
+                    dateISO: payload.dateISO,
+                    timeHHMM: payload.timeHHMM,
+                    description: payload.note,
+                  });
+                }
+                const nextList = current.map((item) =>
+                  item.id === payload.id
+                    ? {
+                        ...item,
+                        dateISO: payload.dateISO,
+                        timeHHMM: payload.timeHHMM,
+                        note: payload.note,
+                        updatedAt: nowISO,
+                        googleCalendarEventId: updatedEv.id,
+                        googleCalendarHtmlLink:
+                          updatedEv.htmlLink || item.googleCalendarHtmlLink,
+                      }
+                    : item,
+                );
+                const saved = await handleSavePersonalRemindersList(
+                  nextList,
+                  "Lembrete atualizado no sistema e no Google Agenda!",
+                );
+                if (saved) {
+                  await refreshGoogleCalendarEvents();
+                }
+                setCalendarConfirmRequest(null);
+                resolve(saved);
+              } finally {
+                setIsConfirmingCalendarAction(false);
+              }
+            },
+            onLocalOnly: async () => {
+              setIsConfirmingCalendarAction(true);
+              try {
+                const nextList = current.map((item) =>
+                  item.id === payload.id
+                    ? {
+                        ...item,
+                        dateISO: payload.dateISO,
+                        timeHHMM: payload.timeHHMM,
+                        note: payload.note,
+                        updatedAt: nowISO,
+                      }
+                    : item,
+                );
+                const saved = await handleSavePersonalRemindersList(
+                  nextList,
+                  "Lembrete pessoal atualizado no sistema!",
+                );
+                setCalendarConfirmRequest(null);
+                resolve(saved);
+              } finally {
+                setIsConfirmingCalendarAction(false);
+              }
+            },
+            onCancel: () => {
+              setCalendarConfirmRequest(null);
+              resolve(false);
+            },
+          });
+        });
+      }
+
+      let syncedMeta: { id?: string; htmlLink?: string } = {};
+      if (!existing?.googleCalendarEventId && payload.syncToGoogleCalendar) {
+        const created = await createCommitmentInGoogleCalendar({
+          title: `Lembrete Admin: ${payload.note.split("\n")[0].slice(0, 80)}`,
+          dateISO: payload.dateISO,
+          timeHHMM: payload.timeHHMM,
+          description: payload.note,
+        });
+        if (created?.id) {
+          syncedMeta = created;
+        }
+      }
+
+      const nextList = current.map((item) =>
         item.id === payload.id
           ? {
               ...item,
@@ -2828,26 +3111,144 @@ export default function App() {
               timeHHMM: payload.timeHHMM,
               note: payload.note,
               updatedAt: nowISO,
+              ...(syncedMeta.id
+                ? {
+                    googleCalendarEventId: syncedMeta.id,
+                    googleCalendarHtmlLink: syncedMeta.htmlLink,
+                  }
+                : {}),
             }
           : item,
       );
-    } else {
-      const newItem: AdminPersonalReminder = {
-        id: `apr-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      return handleSavePersonalRemindersList(
+        nextList,
+        syncedMeta.id
+          ? "Lembrete atualizado e adicionado ao Google Agenda!"
+          : "Lembrete pessoal atualizado com sucesso!",
+      );
+    }
+
+    let createdCalendar: { id: string; htmlLink?: string } | null = null;
+    if (payload.syncToGoogleCalendar) {
+      createdCalendar = await createCommitmentInGoogleCalendar({
+        title: `Lembrete Admin: ${payload.note.split("\n")[0].slice(0, 80)}`,
         dateISO: payload.dateISO,
         timeHHMM: payload.timeHHMM,
-        note: payload.note,
-        completed: false,
-        createdAt: nowISO,
-      };
-      nextList = [newItem, ...current];
+        description: payload.note,
+      });
     }
+
+    const newItem: AdminPersonalReminder = {
+      id: `apr-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      dateISO: payload.dateISO,
+      timeHHMM: payload.timeHHMM,
+      note: payload.note,
+      completed: false,
+      createdAt: nowISO,
+      ...(createdCalendar?.id
+        ? {
+            googleCalendarEventId: createdCalendar.id,
+            googleCalendarHtmlLink: createdCalendar.htmlLink,
+          }
+        : {}),
+    };
+    const nextList = [newItem, ...current];
     return handleSavePersonalRemindersList(
       nextList,
-      payload.id
-        ? "Lembrete pessoal atualizado com sucesso!"
+      createdCalendar?.id
+        ? "Lembrete anotado e adicionado ao Google Agenda!"
         : "Lembrete pessoal anotado com sucesso!",
     );
+  };
+
+  const handleSyncPersonalReminderToCalendar = async (
+    item: AdminPersonalReminder,
+  ) => {
+    setSyncingPersonalCalendarId(item.id);
+    try {
+      const created = await createCommitmentInGoogleCalendar({
+        title: `Lembrete Admin: ${item.note.split("\n")[0].slice(0, 80)}`,
+        dateISO: item.dateISO,
+        timeHHMM: item.timeHHMM,
+        description: item.note,
+      });
+      if (!created?.id) return;
+      const current = normalizeAdminPersonalReminders(
+        adminSettingsRef.current.adminPersonalReminders,
+      );
+      const nextList = current.map((r) =>
+        r.id === item.id
+          ? {
+              ...r,
+              googleCalendarEventId: created.id,
+              googleCalendarHtmlLink: created.htmlLink,
+              updatedAt: new Date().toISOString(),
+            }
+          : r,
+      );
+      await handleSavePersonalRemindersList(
+        nextList,
+        "Lembrete adicionado ao Google Agenda!",
+      );
+    } finally {
+      setSyncingPersonalCalendarId(null);
+    }
+  };
+
+  const handleRemovePersonalReminderFromCalendar = (
+    item: AdminPersonalReminder,
+  ) => {
+    if (!item.googleCalendarEventId) return;
+    const eventId = item.googleCalendarEventId;
+    setCalendarConfirmRequest({
+      actionType: "delete",
+      title: "Remover do Google Agenda?",
+      description:
+        "Deseja remover este compromisso do seu Google Agenda? O lembrete continuará salvo aqui no sistema.",
+      eventTitle: `Lembrete Admin: ${item.note.split("\n")[0].slice(0, 80)}`,
+      eventWhenLabel: `${formatISOToBR(item.dateISO)}${item.timeHHMM ? ` às ${item.timeHHMM}` : " (Dia inteiro)"}`,
+      confirmCalendarLabel: "Remover do Google Agenda",
+      onConfirmCalendarAndLocal: async () => {
+        setIsConfirmingCalendarAction(true);
+        try {
+          if (!getCachedCalendarAccessToken()) {
+            const connected = await handleConnectGoogleCalendar();
+            if (!connected) return;
+          }
+          await deleteCalendarEvent(eventId);
+          const current = normalizeAdminPersonalReminders(
+            adminSettingsRef.current.adminPersonalReminders,
+          );
+          const nextList = current.map((r) =>
+            r.id === item.id
+              ? {
+                  ...r,
+                  googleCalendarEventId: undefined,
+                  googleCalendarHtmlLink: undefined,
+                  updatedAt: new Date().toISOString(),
+                }
+              : r,
+          );
+          await handleSavePersonalRemindersList(
+            nextList,
+            "Compromisso removido do Google Agenda.",
+          );
+          await refreshGoogleCalendarEvents();
+          setCalendarConfirmRequest(null);
+        } catch (err: any) {
+          if (err instanceof GoogleCalendarAuthError) {
+            setIsGoogleCalendarConnected(false);
+            setGoogleCalendarAuthNotice(err.message);
+          }
+          toast.error(
+            err?.message || "Erro ao remover evento do Google Agenda.",
+          );
+        } finally {
+          setIsConfirmingCalendarAction(false);
+        }
+      },
+      onCancel: () => setCalendarConfirmRequest(null),
+    });
   };
 
   const handleTogglePersonalReminderComplete = async (
@@ -2875,15 +3276,222 @@ export default function App() {
     );
   };
 
-  const handleDeletePersonalReminder = async (id: string) => {
-    const current = normalizeAdminPersonalReminders(
-      adminSettingsRef.current.adminPersonalReminders,
-    );
-    const nextList = current.filter((r) => r.id !== id);
-    await handleSavePersonalRemindersList(
-      nextList,
-      "Lembrete pessoal excluído.",
-    );
+  const handleDeletePersonalReminder = async (item: AdminPersonalReminder) => {
+    const deleteLocally = async (msg = "Lembrete pessoal excluído.") => {
+      const current = normalizeAdminPersonalReminders(
+        adminSettingsRef.current.adminPersonalReminders,
+      );
+      const nextList = current.filter((r) => r.id !== item.id);
+      await handleSavePersonalRemindersList(nextList, msg);
+    };
+
+    if (!item.googleCalendarEventId) {
+      await deleteLocally();
+      return;
+    }
+
+    const eventId = item.googleCalendarEventId;
+    setCalendarConfirmRequest({
+      actionType: "delete",
+      title: "Excluir lembrete e evento do Google Agenda?",
+      description:
+        "Este lembrete está vinculado ao Google Agenda. Deseja excluir o evento do Google Agenda também?",
+      eventTitle: `Lembrete Admin: ${item.note.split("\n")[0].slice(0, 80)}`,
+      eventWhenLabel: `${formatISOToBR(item.dateISO)}${item.timeHHMM ? ` às ${item.timeHHMM}` : " (Dia inteiro)"}`,
+      confirmCalendarLabel: "Excluir do Sistema e do Google Agenda",
+      localOnlyLabel: "Excluir apenas do Sistema",
+      onConfirmCalendarAndLocal: async () => {
+        setIsConfirmingCalendarAction(true);
+        try {
+          if (!getCachedCalendarAccessToken()) {
+            const connected = await handleConnectGoogleCalendar();
+            if (!connected) return;
+          }
+          await deleteCalendarEvent(eventId);
+          await deleteLocally("Lembrete excluído do sistema e do Google Agenda.");
+          await refreshGoogleCalendarEvents();
+          setCalendarConfirmRequest(null);
+        } catch (err: any) {
+          if (err instanceof GoogleCalendarAuthError) {
+            setIsGoogleCalendarConnected(false);
+            setGoogleCalendarAuthNotice(err.message);
+          }
+          toast.error(
+            err?.message || "Erro ao excluir evento do Google Agenda.",
+          );
+        } finally {
+          setIsConfirmingCalendarAction(false);
+        }
+      },
+      onLocalOnly: async () => {
+        setIsConfirmingCalendarAction(true);
+        try {
+          await deleteLocally();
+          setCalendarConfirmRequest(null);
+        } finally {
+          setIsConfirmingCalendarAction(false);
+        }
+      },
+      onCancel: () => setCalendarConfirmRequest(null),
+    });
+  };
+
+  const handleDeletePromiseWithCalendar = async (
+    item: PaymentPromiseReminder,
+  ) => {
+    const deleteLocally = async (msg = "Lembrete de promessa removido.") => {
+      const current = normalizePaymentPromiseReminders(
+        adminSettingsRef.current.paymentPromiseReminders,
+      );
+      const nextList = current.filter((r) => r.id !== item.id);
+      await handleSavePromiseRemindersList(nextList, msg);
+    };
+
+    if (!item.googleCalendarEventId) {
+      await deleteLocally();
+      return;
+    }
+
+    const eventId = item.googleCalendarEventId;
+    setCalendarConfirmRequest({
+      actionType: "delete",
+      title: "Excluir promessa do Google Agenda?",
+      description:
+        "Esta promessa de pagamento possui um compromisso salvo no Google Agenda. Deseja removê-lo do Google Agenda também?",
+      eventTitle: `Promessa Pagamento: ${item.clientName}`,
+      eventWhenLabel: formatISOToBR(item.promisedDateISO),
+      confirmCalendarLabel: "Excluir do Sistema e do Google Agenda",
+      localOnlyLabel: "Excluir apenas do Sistema",
+      onConfirmCalendarAndLocal: async () => {
+        setIsConfirmingCalendarAction(true);
+        try {
+          if (!getCachedCalendarAccessToken()) {
+            const connected = await handleConnectGoogleCalendar();
+            if (!connected) return;
+          }
+          await deleteCalendarEvent(eventId);
+          await deleteLocally(
+            "Promessa removida do sistema e do Google Agenda.",
+          );
+          await refreshGoogleCalendarEvents();
+          setCalendarConfirmRequest(null);
+        } catch (err: any) {
+          if (err instanceof GoogleCalendarAuthError) {
+            setIsGoogleCalendarConnected(false);
+            setGoogleCalendarAuthNotice(err.message);
+          }
+          toast.error(
+            err?.message || "Erro ao excluir evento do Google Agenda.",
+          );
+        } finally {
+          setIsConfirmingCalendarAction(false);
+        }
+      },
+      onLocalOnly: async () => {
+        setIsConfirmingCalendarAction(true);
+        try {
+          await deleteLocally();
+          setCalendarConfirmRequest(null);
+        } finally {
+          setIsConfirmingCalendarAction(false);
+        }
+      },
+      onCancel: () => setCalendarConfirmRequest(null),
+    });
+  };
+
+  const handleRequestDeleteCalendarEvent = (ev: GoogleCalendarEventSummary) => {
+    const whenLabel = ev.start?.dateTime
+      ? `${formatISOToBR(ev.start.dateTime.split("T")[0])} às ${ev.start.dateTime.split("T")[1].slice(0, 5)}`
+      : ev.start?.date
+        ? `${formatISOToBR(ev.start.date)} (Dia inteiro)`
+        : "Sem data";
+    setCalendarConfirmRequest({
+      actionType: "delete",
+      title: "Excluir evento do Google Agenda?",
+      description:
+        "Tem certeza que deseja excluir este evento diretamente do seu Google Agenda? Essa ação não pode ser desfeita.",
+      eventTitle: ev.summary || "Compromisso",
+      eventWhenLabel: whenLabel,
+      confirmCalendarLabel: "Excluir do Google Agenda",
+      onConfirmCalendarAndLocal: async () => {
+        setIsConfirmingCalendarAction(true);
+        setDeletingCalendarEventId(ev.id);
+        try {
+          await deleteCalendarEvent(ev.id);
+          setGoogleCalendarEvents((prev) => prev.filter((x) => x.id !== ev.id));
+
+          // Also unlink any local reminder that referenced this eventId
+          const curPersonal = normalizeAdminPersonalReminders(
+            adminSettingsRef.current.adminPersonalReminders,
+          );
+          if (curPersonal.some((r) => r.googleCalendarEventId === ev.id)) {
+            await handleSavePersonalRemindersList(
+              curPersonal.map((r) =>
+                r.googleCalendarEventId === ev.id
+                  ? {
+                      ...r,
+                      googleCalendarEventId: undefined,
+                      googleCalendarHtmlLink: undefined,
+                    }
+                  : r,
+              ),
+              "Evento excluído do Google Agenda.",
+            );
+          } else {
+            toast.success("Evento excluído do Google Agenda.");
+          }
+          setCalendarConfirmRequest(null);
+        } catch (err: any) {
+          if (err instanceof GoogleCalendarAuthError) {
+            setIsGoogleCalendarConnected(false);
+            setGoogleCalendarAuthNotice(err.message);
+          }
+          toast.error(
+            err?.message || "Erro ao excluir evento do Google Agenda.",
+          );
+        } finally {
+          setDeletingCalendarEventId(null);
+          setIsConfirmingCalendarAction(false);
+        }
+      },
+      onCancel: () => setCalendarConfirmRequest(null),
+    });
+  };
+
+  const handleAddInstallmentToGoogleCalendar = async (params: {
+    uniqueKey: string;
+    clientName: string;
+    clientPhone?: string;
+    referencia: string;
+    dateISO: string;
+    valor: number;
+    statusLabel?: string;
+  }) => {
+    setSyncingParcelaCalendarKey(params.uniqueKey);
+    try {
+      const created = await createCommitmentInGoogleCalendar({
+        title: `Cobrança GM: ${params.clientName} — ${params.referencia} (${formatCurrency(params.valor)})`,
+        dateISO: params.dateISO,
+        description: [
+          `Cliente: ${params.clientName}`,
+          `Referência: ${params.referencia}`,
+          `Vencimento: ${formatISOToBR(params.dateISO)}`,
+          `Valor: ${formatCurrency(params.valor)}`,
+          params.statusLabel ? `Situação: ${params.statusLabel}` : "",
+          params.clientPhone ? `WhatsApp: ${params.clientPhone}` : "",
+        ]
+          .filter(Boolean)
+          .join("\n"),
+      });
+      if (created?.id) {
+        toast.success(
+          `Compromisso de ${params.clientName} adicionado ao Google Agenda (${formatISOToBR(params.dateISO)})!`,
+        );
+      }
+    } finally {
+      setSyncingParcelaCalendarKey(null);
+    }
   };
 
   useEffect(() => {
@@ -12706,6 +13314,7 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
               <button
                 onClick={() => {
                   setAdminToken("");
+                  clearMemoryCalendarToken();
                   void signOutAdminFromFirebase().catch(() => {});
                   void signOut(cloudSqlAuth).catch(() => {});
                   setView("welcome");
@@ -13598,6 +14207,10 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                   }
                   onSaveTemplate={handleSavePromiseTemplate}
                   onSaveRemindersList={handleSavePromiseRemindersList}
+                  isGoogleCalendarConnected={isGoogleCalendarConnected}
+                  onConnectGoogleCalendar={handleConnectGoogleCalendar}
+                  onCreateCalendarCommitment={createCommitmentInGoogleCalendar}
+                  onDeletePromiseReminder={handleDeletePromiseWithCalendar}
                   onSendWhatsApp={(phone, message, clientName) => {
                     const bhCheck = shouldBlockByBusinessHours(
                       adminSettingsRef.current.businessHoursConfig,
@@ -15235,6 +15848,25 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                   onRefreshStatus={() => fetchPushStatus()}
                 />
               </Suspense>
+
+              <div className="mt-6 pt-6 border-t border-slate-200">
+                <GoogleCalendarConnectCard
+                  isCheckingAuth={isCheckingGoogleCalendarAuth}
+                  isConnected={isGoogleCalendarConnected}
+                  userEmail={googleCalendarUser?.email}
+                  userName={googleCalendarUser?.displayName}
+                  isConnecting={isConnectingGoogleCalendar}
+                  authNotice={googleCalendarAuthNotice}
+                  events={googleCalendarEvents}
+                  isLoadingEvents={isLoadingGoogleCalendarEvents}
+                  eventsError={googleCalendarEventsError}
+                  deletingEventId={deletingCalendarEventId}
+                  onConnect={handleConnectGoogleCalendar}
+                  onDisconnect={handleDisconnectGoogleCalendar}
+                  onRefreshEvents={refreshGoogleCalendarEvents}
+                  onRequestDeleteEvent={handleRequestDeleteCalendarEvent}
+                />
+              </div>
 
               <div className="mt-4 pt-4 border-t border-slate-200 bg-amber-50/70 p-4 rounded-xl border border-amber-200 shadow-sm">
                 <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-2 mb-3">
@@ -19873,6 +20505,45 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                                               <span>QR Pix</span>
                                             </button>
                                           )}
+                                        {!p.paga && p.status !== "pago" && (
+                                          <button
+                                            type="button"
+                                            disabled={
+                                              syncingParcelaCalendarKey ===
+                                              `crono:${p.clientId}:${p.simIndex}:${p.parcelaIndex}`
+                                            }
+                                            onClick={() =>
+                                              void handleAddInstallmentToGoogleCalendar({
+                                                uniqueKey: `crono:${p.clientId}:${p.simIndex}:${p.parcelaIndex}`,
+                                                clientName: p.clientName,
+                                                clientPhone: p.clientPhone,
+                                                referencia:
+                                                  p.prazo === "abater"
+                                                    ? `Lembrete #${p.numero}`
+                                                    : `Parcela #${p.numero}`,
+                                                dateISO: p.dataVencimento,
+                                                valor: Number(
+                                                  p.valorRestante || 0,
+                                                ),
+                                                statusLabel: isVencendoHoje
+                                                  ? "Vence hoje"
+                                                  : isVencida
+                                                    ? `Vencida (${p.diasAtraso}d)`
+                                                    : "Parcela a vencer",
+                                              })
+                                            }
+                                            className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-xs font-semibold bg-sky-50 text-sky-800 hover:bg-sky-100 border border-sky-200 transition-colors whitespace-nowrap shrink-0 disabled:opacity-60"
+                                            title="Adicionar vencimento desta parcela ao Google Agenda"
+                                          >
+                                            <CalendarPlus size={13} />
+                                            <span>
+                                              {syncingParcelaCalendarKey ===
+                                              `crono:${p.clientId}:${p.simIndex}:${p.parcelaIndex}`
+                                                ? "..."
+                                                : "Agenda"}
+                                            </span>
+                                          </button>
+                                        )}
                                         {(() => {
                                           const customMsgs =
                                             getCustomWhatsAppMessages({
@@ -20103,11 +20774,34 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
               <AdminPersonalRemindersSection
                 reminders={adminSettings.adminPersonalReminders || []}
                 isSaving={isSavingPersonalReminder}
+                syncingReminderId={syncingPersonalCalendarId}
                 onOpenNew={openNewPersonalReminderModal}
                 onOpenEdit={openEditPersonalReminderModal}
                 onToggleComplete={handleTogglePersonalReminderComplete}
                 onDelete={handleDeletePersonalReminder}
+                onSyncToCalendar={handleSyncPersonalReminderToCalendar}
+                onRemoveFromCalendar={handleRemovePersonalReminderFromCalendar}
               />
+
+              <div className="mb-6 print:hidden">
+                <GoogleCalendarConnectCard
+                  compact
+                  isCheckingAuth={isCheckingGoogleCalendarAuth}
+                  isConnected={isGoogleCalendarConnected}
+                  userEmail={googleCalendarUser?.email}
+                  userName={googleCalendarUser?.displayName}
+                  isConnecting={isConnectingGoogleCalendar}
+                  authNotice={googleCalendarAuthNotice}
+                  events={googleCalendarEvents}
+                  isLoadingEvents={isLoadingGoogleCalendarEvents}
+                  eventsError={googleCalendarEventsError}
+                  deletingEventId={deletingCalendarEventId}
+                  onConnect={handleConnectGoogleCalendar}
+                  onDisconnect={handleDisconnectGoogleCalendar}
+                  onRefreshEvents={refreshGoogleCalendarEvents}
+                  onRequestDeleteEvent={handleRequestDeleteCalendarEvent}
+                />
+              </div>
 
               {/* Agendamento Automático WhatsApp Banner & Fila */}
               {(() => {
@@ -21456,6 +22150,44 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                                   >
                                     <QrCode size={14} />
                                     <span>Gerar QR Pix</span>
+                                  </button>
+                                )}
+                                {!item.isPago && (
+                                  <button
+                                    type="button"
+                                    data-testid={`lembrete-agenda-btn-${item.uniqueKey}`}
+                                    disabled={
+                                      syncingParcelaCalendarKey ===
+                                      item.uniqueKey
+                                    }
+                                    onClick={() =>
+                                      void handleAddInstallmentToGoogleCalendar({
+                                        uniqueKey: item.uniqueKey,
+                                        clientName: item.clientName,
+                                        clientPhone: item.clientPhone,
+                                        referencia:
+                                          item.prazo === "abater"
+                                            ? `Lembrete #${item.numero}`
+                                            : `Parcela #${item.numero}`,
+                                        dateISO: item.dataVencimentoClean,
+                                        valor: Number(item.valorRestante || 0),
+                                        statusLabel: item.isVencendoHoje
+                                          ? "Vence hoje"
+                                          : item.isVencido
+                                            ? `Vencido (${item.diasAtraso}d)`
+                                            : "A vencer",
+                                      })
+                                    }
+                                    className="px-2.5 py-1.5 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap shrink-0 flex items-center gap-1 bg-sky-50 text-sky-800 hover:bg-sky-100 border border-sky-200 disabled:opacity-60"
+                                    title="Adicionar este compromisso ao Google Agenda"
+                                  >
+                                    <CalendarPlus size={14} />
+                                    <span>
+                                      {syncingParcelaCalendarKey ===
+                                      item.uniqueKey
+                                        ? "Enviando..."
+                                        : "Agenda"}
+                                    </span>
                                   </button>
                                 )}
                                 <button
@@ -22926,11 +23658,17 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
           isOpen={isPersonalReminderModalOpen}
           editingReminder={editingPersonalReminder}
           isSaving={isSavingPersonalReminder}
+          isGoogleCalendarConnected={isGoogleCalendarConnected}
+          onConnectGoogleCalendar={handleConnectGoogleCalendar}
           onClose={() => {
             setIsPersonalReminderModalOpen(false);
             setEditingPersonalReminder(null);
           }}
           onSave={handleSavePersonalReminderModal}
+        />
+        <GoogleCalendarConfirmModal
+          request={calendarConfirmRequest}
+          isBusy={isConfirmingCalendarAction}
         />
       </div>
     );

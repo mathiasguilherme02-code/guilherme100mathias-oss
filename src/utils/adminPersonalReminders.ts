@@ -7,6 +7,8 @@ export interface AdminPersonalReminder {
   completedAt?: string;
   createdAt: string;
   updatedAt?: string;
+  googleCalendarEventId?: string;
+  googleCalendarHtmlLink?: string;
 }
 
 export type AdminPersonalReminderPhase =
@@ -25,6 +27,12 @@ const sanitizeTimeHHMM = (raw: unknown): string => {
   const s = String(raw || "").trim();
   const match = s.match(/^([01]\d|2[0-3]):([0-5]\d)$/);
   return match ? `${match[1]}:${match[2]}` : "";
+};
+
+const sanitizeGoogleEventLink = (raw: unknown): string | undefined => {
+  const s = String(raw || "").trim();
+  if (!s) return undefined;
+  return s.startsWith("https://") ? s : undefined;
 };
 
 export function normalizeAdminPersonalReminders(
@@ -64,6 +72,14 @@ export function normalizeAdminPersonalReminders(
       (item as any).updatedAt.trim()
         ? (item as any).updatedAt.trim()
         : undefined;
+    const googleCalendarEventId =
+      typeof (item as any).googleCalendarEventId === "string" &&
+      (item as any).googleCalendarEventId.trim()
+        ? (item as any).googleCalendarEventId.trim()
+        : undefined;
+    const googleCalendarHtmlLink = sanitizeGoogleEventLink(
+      (item as any).googleCalendarHtmlLink,
+    );
 
     result.push({
       id,
@@ -74,6 +90,8 @@ export function normalizeAdminPersonalReminders(
       ...(completedAt ? { completedAt } : {}),
       createdAt,
       ...(updatedAt ? { updatedAt } : {}),
+      ...(googleCalendarEventId ? { googleCalendarEventId } : {}),
+      ...(googleCalendarHtmlLink ? { googleCalendarHtmlLink } : {}),
     });
   }
 

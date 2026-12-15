@@ -39,6 +39,8 @@ export interface PaymentPromiseReminder {
   updatedAt?: string;
   sentAt?: string;
   paidAt?: string;
+  googleCalendarEventId?: string;
+  googleCalendarHtmlLink?: string;
 }
 
 export interface OverdueParcelaCandidate {
@@ -125,6 +127,16 @@ export function normalizePaymentPromiseReminders(
         updatedAt: item.updatedAt ? String(item.updatedAt) : undefined,
         sentAt: item.sentAt ? String(item.sentAt) : undefined,
         paidAt: item.paidAt ? String(item.paidAt) : undefined,
+        googleCalendarEventId:
+          typeof item.googleCalendarEventId === "string" &&
+          item.googleCalendarEventId.trim()
+            ? item.googleCalendarEventId.trim()
+            : undefined,
+        googleCalendarHtmlLink:
+          typeof item.googleCalendarHtmlLink === "string" &&
+          item.googleCalendarHtmlLink.trim().startsWith("https://")
+            ? item.googleCalendarHtmlLink.trim()
+            : undefined,
       };
     });
 }
