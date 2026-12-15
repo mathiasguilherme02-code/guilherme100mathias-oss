@@ -1,76 +1,73 @@
 import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
+import crypto from 'crypto';
+import fs from 'fs';
 import path from 'path';
 import {defineConfig, loadEnv} from 'vite';
-import {VitePWA} from 'vite-plugin-pwa';
 
 export default defineConfig(({mode}) => {
   const env = loadEnv(mode, '.', '');
+  const appBuildId = `${new Date().toISOString().replace(/[:.]/g, '-')}-${crypto.randomBytes(3).toString('hex')}`;
+
+  const gmBuildStampPlugin = () => ({
+    name: 'gm-build-stamp-sw',
+    apply: 'build' as const,
+    closeBundle() {
+      const distDir = path.resolve(__dirname, 'dist');
+      if (!fs.existsSync(distDir)) return;
+
+      const builtAt = new Date().toISOString();
+      fs.writeFileSync(
+        path.join(distDir, 'version.json'),
+        JSON.stringify({ buildId: appBuildId, builtAt }, null, 2),
+        'utf8',
+      );
+
+      // Clean, build-stamped Service Worker: keeps Web Push (/push-sw.js),
+      // forces immediate activation, wipes any legacy Workbox/page caches,
+      // and never intercepts fetch requests so index.html and assets are always fresh.
+      const cleanSw = `/* GM-Emprestimo Build: ${appBuildId} (${builtAt}) */
+importScripts('/push-sw.js');
+
+self.addEventListener('install', function () {
+  self.skipWaiting();
+});
+
+self.addEventListener('activate', function (event) {
+  event.waitUntil(
+    caches.keys()
+      .then(function (keys) {
+        return Promise.all(
+          keys.map(function (key) {
+            return caches.delete(key);
+          })
+        );
+      })
+      .then(function () {
+        return self.clients.claim();
+      })
+  );
+});
+`;
+      fs.writeFileSync(path.join(distDir, 'sw.js'), cleanSw, 'utf8');
+
+      try {
+        for (const entry of fs.readdirSync(distDir)) {
+          if (/^(workbox-.*\.js|registerSW\.js)(\.map)?$/.test(entry)) {
+            fs.unlinkSync(path.join(distDir, entry));
+          }
+        }
+      } catch {
+        // ignore cleanup errors
+      }
+    },
+  });
+
   return {
     plugins: [
       react(),
       tailwindcss(),
-      VitePWA({
-        registerType: 'autoUpdate',
-        injectRegister: false,
-        includeAssets: [
-          'icon.svg',
-          'apple-touch-icon.png',
-          'pwa-192x192.png',
-          'pwa-512x512.png',
-          'pwa-maskable-512x512.png',
-          'push-sw.js',
-        ],
-        manifest: {
-          id: '/',
-          name: 'GM-Empréstimo',
-          short_name: 'GMEmprestimo',
-          description: 'Formulário completo para cadastro de clientes e gestão GM-Empréstimo.',
-          theme_color: '#0f172a',
-          background_color: '#0f172a',
-          display: 'standalone',
-          start_url: '/',
-          scope: '/',
-          lang: 'pt-BR',
-          icons: [
-            {
-              src: '/pwa-192x192.png',
-              sizes: '192x192',
-              type: 'image/png',
-              purpose: 'any',
-            },
-            {
-              src: '/pwa-512x512.png',
-              sizes: '512x512',
-              type: 'image/png',
-              purpose: 'any',
-            },
-            {
-              src: '/pwa-maskable-512x512.png',
-              sizes: '512x512',
-              type: 'image/png',
-              purpose: 'maskable',
-            },
-          ],
-        },
-        workbox: {
-          importScripts: ['/push-sw.js'],
-          cleanupOutdatedCaches: true,
-          skipWaiting: true,
-          clientsClaim: true,
-          maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
-          globPatterns: ['**/*.{ico,png,svg}', 'manifest.webmanifest'],
-          globIgnores: [
-            '**/index.html',
-            '**/assets/**',
-            '**/*.map',
-          ],
-          navigateFallback: null,
-        },
-        devOptions: {
-          enabled: false,
-        },
-      }),
+      gmBuildStampPlugin(),
     ],
     build: {
       chunkSizeWarningLimit: 1500,
@@ -90,6 +87,7 @@ export default defineConfig(({mode}) => {
     },
     define: {
       'process.env.GEMINI_API_KEY': JSON.stringify(env.GEMINI_API_KEY || ''),
+      __APP_BUILD_ID__: JSON.stringify(appBuildId),
     },
     resolve: {
       alias: {
@@ -98,7 +96,7 @@ export default defineConfig(({mode}) => {
     },
     server: {
       // HMR is disabled in AI Studio via DISABLE_HMR env var.
-      // Do not modifyâfile watching is disabled to prevent flickering during agent edits.
+      // Do not modify—file watching is disabled to prevent flickering during agent edits.
       hmr: process.env.DISABLE_HMR !== 'true',
       fs: {
         deny: ['**/.env*', '**/serviceAccountKey.json', '**/data.json'],

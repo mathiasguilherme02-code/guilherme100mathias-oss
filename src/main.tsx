@@ -7,7 +7,21 @@ import { installFirestoreApiBridge } from './utils/firestoreBridge';
 
 installFirestoreApiBridge();
 
-// Proactively register and update Service Worker with updateViaCache: 'none' so users never see stale cached UI
+const triggerFreshHardReload = () => {
+  if (typeof (window as any).__gmHardReload === 'function') {
+    (window as any).__gmHardReload();
+    return;
+  }
+  try {
+    const u = new URL(window.location.href);
+    u.searchParams.set('_r', String(Date.now()));
+    window.location.replace(u.toString());
+  } catch {
+    window.location.reload();
+  }
+};
+
+// Clear any legacy CacheStorage entries left by older Service Workers and keep Push SW fresh
 if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
   const hadController = Boolean(navigator.serviceWorker.controller);
   let swReloaded = false;
@@ -22,7 +36,7 @@ if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
       // ignore storage errors
     }
     swReloaded = true;
-    window.location.reload();
+    triggerFreshHardReload();
   });
 
   const checkSwUpdates = () => {
@@ -45,10 +59,61 @@ if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
     checkSwUpdates();
   }
 
+  // Live build-version check so published link never stays on an older cached HTML/bundle
+  let lastVersionCheckAt = 0;
+  let versionReloadStarted = false;
+  const checkLiveAppVersion = (force = false) => {
+    if (import.meta.env.DEV || versionReloadStarted) return;
+    const now = Date.now();
+    if (!force && now - lastVersionCheckAt < 15000) return;
+    lastVersionCheckAt = now;
+
+    const currentBuildId = typeof __APP_BUILD_ID__ === 'string' ? __APP_BUILD_ID__ : '';
+    if (!currentBuildId) return;
+
+    fetch(`/api/app-version?_t=${now}`, { cache: 'no-store' })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        const serverBuildId = typeof data?.buildId === 'string' ? data.buildId.trim() : '';
+        if (!serverBuildId || serverBuildId === 'dev' || serverBuildId === currentBuildId) {
+          return;
+        }
+        try {
+          const reloadKey = 'gm_version_reload_id';
+          if (sessionStorage.getItem(reloadKey) === serverBuildId) {
+            return;
+          }
+          sessionStorage.setItem(reloadKey, serverBuildId);
+        } catch {
+          // ignore storage errors
+        }
+        versionReloadStarted = true;
+        triggerFreshHardReload();
+      })
+      .catch(() => {});
+  };
+
+  if (!import.meta.env.DEV) {
+    checkLiveAppVersion(true);
+  }
+
   if (typeof document !== 'undefined') {
     document.addEventListener('visibilitychange', () => {
       if (document.visibilityState === 'visible') {
         checkSwUpdates();
+        checkLiveAppVersion(false);
+      }
+    });
+  }
+  if (typeof window !== 'undefined') {
+    window.addEventListener('focus', () => {
+      checkSwUpdates();
+      checkLiveAppVersion(false);
+    });
+    window.addEventListener('pageshow', (event) => {
+      if ((event as PageTransitionEvent).persisted) {
+        checkSwUpdates();
+        checkLiveAppVersion(true);
       }
     });
   }

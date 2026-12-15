@@ -657,6 +657,7 @@ function sanitizeForFirestore(obj: any): any {
 }
 
 const app = express();
+app.set("etag", false);
 const PORT = Number(process.env.PORT) || 3000;
 
 // Enable HTTP compression to speed up API responses (skip SSE stream)
@@ -1862,9 +1863,59 @@ app.put("/api/settings", requireAdmin, async (req, res) => {
   }
 });
 
+const resolveDistDir = (): string => {
+  const candidates = [
+    path.join(process.cwd(), "dist"),
+    typeof __dirname === "string" ? __dirname : "",
+    typeof __dirname === "string" ? path.join(__dirname, "dist") : "",
+  ].filter(Boolean);
+  for (const dir of candidates) {
+    if (fs.existsSync(path.join(dir, "index.html"))) {
+      return dir;
+    }
+  }
+  return path.join(process.cwd(), "dist");
+};
+
+const getServerAppVersion = (): { buildId: string; builtAt: string } => {
+  try {
+    const versionFile = path.join(resolveDistDir(), "version.json");
+    if (fs.existsSync(versionFile)) {
+      const parsed = JSON.parse(fs.readFileSync(versionFile, "utf8"));
+      if (parsed && typeof parsed.buildId === "string" && parsed.buildId.trim()) {
+        return {
+          buildId: parsed.buildId.trim(),
+          builtAt: typeof parsed.builtAt === "string" ? parsed.builtAt : "",
+        };
+      }
+    }
+  } catch {
+    // ignore version file read errors
+  }
+  return { buildId: "dev", builtAt: "" };
+};
+
+const applyNoStoreHeaders = (res: any) => {
+  res.setHeader("Cache-Control", "no-cache, no-store, must-revalidate, max-age=0");
+  res.setHeader("CDN-Cache-Control", "no-store");
+  res.setHeader("Cloudflare-CDN-Cache-Control", "no-store");
+  res.setHeader("Surrogate-Control", "no-store");
+  res.setHeader("Pragma", "no-cache");
+  res.setHeader("Expires", "0");
+};
+
+app.get("/api/app-version", (_req, res) => {
+  applyNoStoreHeaders(res);
+  res.json(getServerAppVersion());
+});
+
 app.get("/api/sysinfo", (_req, res) => {
-  res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
-  res.json({ hasDb: !!db, engine: db?.isCloudSql ? "cloudsql" : db ? "firestore" : "local" });
+  applyNoStoreHeaders(res);
+  res.json({
+    hasDb: !!db,
+    engine: db?.isCloudSql ? "cloudsql" : db ? "firestore" : "local",
+    buildId: getServerAppVersion().buildId,
+  });
 });
 
 function sanitizeClientForList(c: any) {
@@ -5220,9 +5271,10 @@ const isCompiledBundle =
   (typeof process !== "undefined" &&
     Array.isArray(process.argv) &&
     String(process.argv[1] || "").endsWith(".cjs"));
+const resolvedDistDir = resolveDistDir();
 const useProductionStaticServer =
   process.env.NODE_ENV === "production" ||
-  (isCompiledBundle && fs.existsSync(path.join(process.cwd(), "dist", "index.html")));
+  (isCompiledBundle && fs.existsSync(path.join(resolvedDistDir, "index.html")));
 
 if (!useProductionStaticServer && !process.env.VERCEL) {
   async function startVite() {
@@ -5282,9 +5334,9 @@ if (!useProductionStaticServer && !process.env.VERCEL) {
   startVite();
 } else if (!process.env.VERCEL) {
   // Serve static files in production (non-Vercel)
-  const distDir = path.join(process.cwd(), "dist");
   app.use(
-    express.static(distDir, {
+    express.static(resolvedDistDir, {
+      index: false,
       etag: false,
       lastModified: false,
       setHeaders: (res, filePath) => {
@@ -5294,13 +5346,10 @@ if (!useProductionStaticServer && !process.env.VERCEL) {
           normalized.endsWith("/sw.js") ||
           normalized.endsWith("/push-sw.js") ||
           normalized.endsWith("/registerSW.js") ||
+          normalized.endsWith("/version.json") ||
           normalized.endsWith("/manifest.webmanifest")
         ) {
-          res.setHeader("Cache-Control", "no-cache, no-store, must-revalidate");
-          res.setHeader("CDN-Cache-Control", "no-store");
-          res.setHeader("Surrogate-Control", "no-store");
-          res.setHeader("Pragma", "no-cache");
-          res.setHeader("Expires", "0");
+          applyNoStoreHeaders(res);
         } else if (normalized.includes("/assets/")) {
           res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
         }
@@ -5308,18 +5357,21 @@ if (!useProductionStaticServer && !process.env.VERCEL) {
     }),
   );
 
-  // Never serve HTML fallback for missing JS/CSS files (prevents MIME-type crashes on mobile)
+  // Never serve HTML fallback for missing JS/CSS/SW/version files (prevents MIME-type crashes)
   app.use("/assets", (_req, res) => {
     res.status(404).type("text/plain").send("Asset not found");
   });
+  app.get(["/sw.js", "/push-sw.js", "/version.json"], (_req, res) => {
+    applyNoStoreHeaders(res);
+    res.status(404).type("text/plain").send("Not found");
+  });
 
-  app.get("*", (req, res) => {
-    res.setHeader("Cache-Control", "no-cache, no-store, must-revalidate");
-    res.setHeader("CDN-Cache-Control", "no-store");
-    res.setHeader("Surrogate-Control", "no-store");
-    res.setHeader("Pragma", "no-cache");
-    res.setHeader("Expires", "0");
-    res.sendFile(path.join(distDir, "index.html"));
+  app.get("*", (_req, res) => {
+    applyNoStoreHeaders(res);
+    res.sendFile(path.join(resolvedDistDir, "index.html"), {
+      etag: false,
+      lastModified: false,
+    });
   });
   app.listen(PORT, "0.0.0.0", () => {
     console.log(`Server running on http://localhost:${PORT}`);
