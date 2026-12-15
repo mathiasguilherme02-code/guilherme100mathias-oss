@@ -82,6 +82,7 @@ import {
   QrCode,
   StickyNote,
   CalendarPlus,
+  ExternalLink,
 } from "lucide-react";
 import {
   DEFAULT_WHATSAPP_TEMPLATES,
@@ -3459,8 +3460,164 @@ export default function App() {
     });
   };
 
+  const syncUnpaidInstallmentsToGoogleCalendar = async (
+    clientId: string,
+    simIndex: number,
+    options?: {
+      notifyIfDisconnected?: boolean;
+      allowConnectPrompt?: boolean;
+      onlyParcelaIndex?: number;
+    },
+  ): Promise<{ synced: number }> => {
+    if (!adminTokenRef.current || !clientId) return { synced: 0 };
+
+    if (!getCachedCalendarAccessToken()) {
+      if (options?.allowConnectPrompt) {
+        const ok = await handleConnectGoogleCalendar();
+        if (!ok) return { synced: 0 };
+      } else {
+        if (options?.notifyIfDisconnected) {
+          toast.info(
+            "Salvo! Conecte o Google Agenda para enviar automaticamente os vencimentos para sua agenda.",
+            {
+              action: {
+                label: "Conectar Agenda",
+                onClick: () => void handleConnectGoogleCalendar(),
+              },
+            },
+          );
+        }
+        return { synced: 0 };
+      }
+    }
+
+    let syncedCount = 0;
+    try {
+      await runSerializedClientMutation(clientId, async () => {
+        const latestClient = await fetchLatestClientFresh(
+          clientId,
+          adminTokenRef.current,
+        );
+        const clientSims =
+          latestClient.simulacoes ||
+          (latestClient.simulacao ? [latestClient.simulacao] : []);
+        const targetSim = clientSims[simIndex];
+        if (
+          !targetSim ||
+          !Array.isArray(targetSim.parcelas) ||
+          targetSim.status === "reprovado" ||
+          targetSim.status === "renegociado" ||
+          targetSim.arquivado
+        ) {
+          return;
+        }
+        if (
+          targetSim.status === "pendente" &&
+          options?.onlyParcelaIndex === undefined
+        ) {
+          return;
+        }
+
+        const isAbater = targetSim.prazo === "abater";
+        const clientName = String(latestClient.nomeCompleto || "Cliente").trim();
+        const clientPhone = String(latestClient.telefone || "").trim();
+        const updatedParcelas = [...targetSim.parcelas];
+
+        for (let idx = 0; idx < updatedParcelas.length; idx++) {
+          if (
+            options?.onlyParcelaIndex !== undefined &&
+            idx !== options.onlyParcelaIndex
+          ) {
+            continue;
+          }
+          const p = updatedParcelas[idx];
+          if (!p || p.paga || p.status === "pago" || p.googleCalendarEventId) {
+            continue;
+          }
+          const dateISO = String(p.dataVencimento || "").split("T")[0];
+          if (!/^\d{4}-\d{2}-\d{2}$/.test(dateISO)) continue;
+
+          const numero = p.numero || idx + 1;
+          const referencia = isAbater
+            ? `Lembrete #${numero}`
+            : `Parcela #${numero}`;
+          const valor = Number(p.valor || 0);
+
+          try {
+            const created = await createCalendarEvent({
+              title: `Cobrança GM: ${clientName} — ${referencia} (${formatCurrency(valor)})`,
+              dateISO,
+              description: [
+                `Cliente: ${clientName}`,
+                `Referência: ${referencia}`,
+                `Vencimento: ${formatISOToBR(dateISO)}`,
+                `Valor: ${formatCurrency(valor)}`,
+                clientPhone ? `WhatsApp: ${clientPhone}` : "",
+              ]
+                .filter(Boolean)
+                .join("\n"),
+            });
+            updatedParcelas[idx] = {
+              ...p,
+              googleCalendarEventId: created.id,
+              googleCalendarHtmlLink: created.htmlLink,
+            };
+            syncedCount++;
+          } catch (err: any) {
+            if (err instanceof GoogleCalendarAuthError) {
+              setIsGoogleCalendarConnected(false);
+              setGoogleCalendarAuthNotice(err.message);
+              toast.error(err.message);
+              break;
+            }
+            console.error("Erro ao sincronizar parcela na Agenda:", err);
+          }
+        }
+
+        if (syncedCount > 0) {
+          const updatedSimulacoes = [...clientSims];
+          updatedSimulacoes[simIndex] = {
+            ...targetSim,
+            parcelas: updatedParcelas,
+          };
+          const updatedClient = preserveLoadedAttachments({
+            ...latestClient,
+            simulacoes: updatedSimulacoes,
+          });
+          const ok = await updateClientWithUndo(
+            updatedClient,
+            "Vincular Parcelas ao Google Agenda",
+          );
+          if (ok) {
+            setClients((prev) =>
+              prev.map((c) => (c.id === latestClient.id ? updatedClient : c)),
+            );
+            if (selectedClientRef.current?.id === latestClient.id) {
+              setSelectedClient(updatedClient);
+            }
+          }
+        }
+      });
+
+      if (syncedCount > 0) {
+        await refreshGoogleCalendarEvents();
+        toast.success(
+          syncedCount === 1
+            ? "Parcela salva no Google Agenda!"
+            : `${syncedCount} parcelas salvas no Google Agenda!`,
+        );
+      }
+    } catch (err) {
+      console.error("Erro ao enviar parcelas para Google Agenda:", err);
+    }
+    return { synced: syncedCount };
+  };
+
   const handleAddInstallmentToGoogleCalendar = async (params: {
     uniqueKey: string;
+    clientId?: string;
+    simIndex?: number;
+    parcelaIndex?: number;
     clientName: string;
     clientPhone?: string;
     referencia: string;
@@ -3470,6 +3627,22 @@ export default function App() {
   }) => {
     setSyncingParcelaCalendarKey(params.uniqueKey);
     try {
+      if (
+        params.clientId &&
+        params.simIndex !== undefined &&
+        params.parcelaIndex !== undefined
+      ) {
+        await syncUnpaidInstallmentsToGoogleCalendar(
+          params.clientId,
+          params.simIndex,
+          {
+            allowConnectPrompt: true,
+            onlyParcelaIndex: params.parcelaIndex,
+          },
+        );
+        return;
+      }
+
       const created = await createCommitmentInGoogleCalendar({
         title: `Cobrança GM: ${params.clientName} — ${params.referencia} (${formatCurrency(params.valor)})`,
         dateISO: params.dateISO,
@@ -6638,6 +6811,17 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
           };
           bumpClientSaveEpoch(savedClientRecord.id);
           setClients((prev) => [savedClientRecord, ...prev]);
+          if (
+            adminTokenRef.current &&
+            Array.isArray(savedClientRecord.simulacoes?.[0]?.parcelas) &&
+            savedClientRecord.simulacoes[0].parcelas.length > 0
+          ) {
+            void syncUnpaidInstallmentsToGoogleCalendar(
+              savedClientRecord.id,
+              0,
+              { notifyIfDisconnected: true },
+            );
+          }
           if (!adminToken) {
             setSelectedClient(savedClientRecord);
             const digits = String(savedClientRecord.cpf || "").replace(/\D/g, "").slice(0, 11);
@@ -6845,6 +7029,14 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
         if (adminTokenRef.current) {
           setView("admin");
           setSelectedClient(null);
+          if (
+            Array.isArray(novaSimulacao?.parcelas) &&
+            novaSimulacao.parcelas.length > 0
+          ) {
+            void syncUnpaidInstallmentsToGoogleCalendar(targetClientId, 0, {
+              notifyIfDisconnected: true,
+            });
+          }
           alert("Novo empréstimo adicionado com sucesso!");
         } else {
           setView("client_dashboard");
@@ -10598,6 +10790,14 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
             mesQuintoDiaUtil: getLocalISOMonth(),
           });
           toast.success(`${itemType} adicionado com sucesso!`);
+          void syncUnpaidInstallmentsToGoogleCalendar(
+            targetClientId,
+            simIndex,
+            {
+              notifyIfDisconnected: true,
+              onlyParcelaIndex: novasParcelas.length - 1,
+            },
+          );
         } else {
           throw new Error("Failed to update");
         }
@@ -10639,6 +10839,7 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
             if (!targetSim || !Array.isArray(targetSim.parcelas)) return;
 
             const currentParcelas = [...targetSim.parcelas];
+            const removedParcela = currentParcelas[parcelaIndex];
             currentParcelas.splice(parcelaIndex, 1);
 
             const updatedParcelas = currentParcelas.map((p: any, idx: number) => ({
@@ -10668,6 +10869,45 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
               );
               setSelectedClient(updatedClient);
               toast.success(`${itemType} excluído com sucesso!`);
+
+              if (removedParcela?.googleCalendarEventId) {
+                const eventIdToDelete = removedParcela.googleCalendarEventId;
+                const dateLabel = removedParcela.dataVencimento
+                  ? formatISOToBR(String(removedParcela.dataVencimento).split("T")[0])
+                  : "Sem data";
+                setCalendarConfirmRequest({
+                  actionType: "delete",
+                  title: "Remover parcela excluída do Google Agenda?",
+                  description: `Esta ${itemType.toLowerCase()} estava sincronizada com o Google Agenda. Deseja excluir o evento do Google Agenda também?`,
+                  eventTitle: `Cobrança GM: ${latestClient.nomeCompleto || "Cliente"} — ${itemType} #${removedParcela.numero || parcelaIndex + 1}`,
+                  eventWhenLabel: dateLabel,
+                  confirmCalendarLabel: "Remover do Google Agenda",
+                  onConfirmCalendarAndLocal: async () => {
+                    setIsConfirmingCalendarAction(true);
+                    try {
+                      if (!getCachedCalendarAccessToken()) {
+                        const connected = await handleConnectGoogleCalendar();
+                        if (!connected) return;
+                      }
+                      await deleteCalendarEvent(eventIdToDelete);
+                      await refreshGoogleCalendarEvents();
+                      toast.success("Evento removido do Google Agenda.");
+                      setCalendarConfirmRequest(null);
+                    } catch (err: any) {
+                      if (err instanceof GoogleCalendarAuthError) {
+                        setIsGoogleCalendarConnected(false);
+                        setGoogleCalendarAuthNotice(err.message);
+                      }
+                      toast.error(
+                        err?.message || "Erro ao remover evento do Google Agenda.",
+                      );
+                    } finally {
+                      setIsConfirmingCalendarAction(false);
+                    }
+                  },
+                  onCancel: () => setCalendarConfirmRequest(null),
+                });
+              }
             } else {
               throw new Error("Failed to update");
             }
@@ -12752,6 +12992,9 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
 
           setEditingSimIndex(null);
           toast.success("Empréstimo salvo com sucesso!");
+          void syncUnpaidInstallmentsToGoogleCalendar(targetClientId, simIndex, {
+            notifyIfDisconnected: true,
+          });
         });
       } catch (error) {
         console.error("Erro ao salvar simulação:", error);
@@ -12880,6 +13123,13 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
             toast.success(
               `Empréstimo ${aprovar ? "aprovado" : "reprovado"} com sucesso!`,
             );
+            if (aprovar) {
+              void syncUnpaidInstallmentsToGoogleCalendar(
+                targetClientId,
+                simIndex,
+                { notifyIfDisconnected: true },
+              );
+            }
           });
         } catch (error) {
           console.error("Erro ao atualizar status da simulação:", error);
@@ -16752,6 +17002,38 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                                     <Activity size={18} />
                                   </button>
                                 )}
+                                {(sim.parcelas || []).some(
+                                  (p: any) =>
+                                    !p.paga &&
+                                    p.status !== "pago" &&
+                                    !p.googleCalendarEventId,
+                                ) && (
+                                  <button
+                                    type="button"
+                                    disabled={
+                                      syncingParcelaCalendarKey ===
+                                      `loan:${selectedClient.id}:${simIndex}`
+                                    }
+                                    onClick={async () => {
+                                      setSyncingParcelaCalendarKey(
+                                        `loan:${selectedClient.id}:${simIndex}`,
+                                      );
+                                      try {
+                                        await syncUnpaidInstallmentsToGoogleCalendar(
+                                          selectedClient.id,
+                                          simIndex,
+                                          { allowConnectPrompt: true },
+                                        );
+                                      } finally {
+                                        setSyncingParcelaCalendarKey(null);
+                                      }
+                                    }}
+                                    className="ml-2 text-sky-600 hover:text-sky-800 p-2 rounded-lg hover:bg-sky-50 transition-colors disabled:opacity-60"
+                                    title="Enviar todas as parcelas pendentes deste empréstimo para o Google Agenda"
+                                  >
+                                    <CalendarPlus size={18} />
+                                  </button>
+                                )}
                                 <button
                                   onClick={() =>
                                     startEditingSimulacao(simIndex, sim)
@@ -17408,6 +17690,69 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                                                 <span className="bg-yellow-400 text-yellow-900 text-xs font-bold px-2 py-0.5 rounded animate-pulse">
                                                   VENCE HOJE
                                                 </span>
+                                              )}
+                                              {p.googleCalendarEventId ? (
+                                                p.googleCalendarHtmlLink ? (
+                                                  <a
+                                                    href={p.googleCalendarHtmlLink}
+                                                    target="_blank"
+                                                    rel="noopener noreferrer"
+                                                    className="inline-flex items-center gap-1 text-[11px] font-semibold text-sky-700 bg-sky-50 hover:bg-sky-100 border border-sky-200 px-2 py-0.5 rounded ml-1"
+                                                    title="Salvo no Google Agenda — abrir"
+                                                  >
+                                                    <ExternalLink size={11} />
+                                                    Na Agenda
+                                                  </a>
+                                                ) : (
+                                                  <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-sky-700 bg-sky-50 border border-sky-200 px-2 py-0.5 rounded ml-1">
+                                                    Na Agenda
+                                                  </span>
+                                                )
+                                              ) : (
+                                                !p.paga &&
+                                                p.status !== "pago" && (
+                                                  <button
+                                                    type="button"
+                                                    disabled={
+                                                      syncingParcelaCalendarKey ===
+                                                      `detail:${selectedClient.id}:${simIndex}:${i}`
+                                                    }
+                                                    onClick={() =>
+                                                      void handleAddInstallmentToGoogleCalendar(
+                                                        {
+                                                          uniqueKey: `detail:${selectedClient.id}:${simIndex}:${i}`,
+                                                          clientId: selectedClient.id,
+                                                          simIndex,
+                                                          parcelaIndex: i,
+                                                          clientName:
+                                                            selectedClient.nomeCompleto ||
+                                                            "Cliente",
+                                                          clientPhone:
+                                                            selectedClient.telefone ||
+                                                            "",
+                                                          referencia:
+                                                            sim.prazo === "abater"
+                                                              ? `Lembrete #${p.numero || i + 1}`
+                                                              : `Parcela #${p.numero || i + 1}`,
+                                                          dateISO: String(
+                                                            p.dataVencimento || "",
+                                                          ).split("T")[0],
+                                                          valor: Number(
+                                                            p.valor || 0,
+                                                          ),
+                                                        },
+                                                      )
+                                                    }
+                                                    className="inline-flex items-center gap-1 text-[11px] font-semibold text-sky-700 bg-sky-50 hover:bg-sky-100 border border-sky-200 px-2 py-0.5 rounded ml-1 disabled:opacity-60"
+                                                    title="Salvar esta parcela no Google Agenda"
+                                                  >
+                                                    <CalendarPlus size={11} />
+                                                    {syncingParcelaCalendarKey ===
+                                                    `detail:${selectedClient.id}:${simIndex}:${i}`
+                                                      ? "..."
+                                                      : "Agenda"}
+                                                  </button>
+                                                )
                                               )}
                                             </div>
                                             <label className="flex items-center gap-2 cursor-pointer">
@@ -18213,6 +18558,58 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                                                               ? "Lembrete atualizado com sucesso!"
                                                               : "Parcela atualizada com sucesso!",
                                                           );
+                                                          const savedP = novasParcelas[i];
+                                                          if (savedP?.googleCalendarEventId) {
+                                                            const cleanDate = String(editParcelaData.dataVencimento || "").split("T")[0];
+                                                            const refTitle = isAbater
+                                                              ? `Lembrete #${savedP.numero || i + 1}`
+                                                              : `Parcela #${savedP.numero || i + 1}`;
+                                                            const evTitle = `Cobrança GM: ${latestClient.nomeCompleto || "Cliente"} — ${refTitle} (${formatCurrency(Number(editParcelaData.valor || 0))})`;
+                                                            setCalendarConfirmRequest({
+                                                              actionType: "update",
+                                                              title: "Atualizar parcela no Google Agenda?",
+                                                              description:
+                                                                "Esta parcela já estava vinculada ao Google Agenda. Deseja atualizar a data e o valor lá também?",
+                                                              eventTitle: evTitle,
+                                                              eventWhenLabel: formatISOToBR(cleanDate),
+                                                              confirmCalendarLabel: "Atualizar no Google Agenda",
+                                                              onConfirmCalendarAndLocal: async () => {
+                                                                setIsConfirmingCalendarAction(true);
+                                                                try {
+                                                                  if (!getCachedCalendarAccessToken()) {
+                                                                    const connected = await handleConnectGoogleCalendar();
+                                                                    if (!connected) return;
+                                                                  }
+                                                                  await updateCalendarEvent(savedP.googleCalendarEventId, {
+                                                                    title: evTitle,
+                                                                    dateISO: cleanDate,
+                                                                    description: `Cliente: ${latestClient.nomeCompleto || "Cliente"}\nReferência: ${refTitle}\nVencimento: ${formatISOToBR(cleanDate)}\nValor: ${formatCurrency(Number(editParcelaData.valor || 0))}`,
+                                                                  });
+                                                                  await refreshGoogleCalendarEvents();
+                                                                  toast.success("Evento atualizado no Google Agenda!");
+                                                                  setCalendarConfirmRequest(null);
+                                                                } catch (err: any) {
+                                                                  if (err instanceof GoogleCalendarAuthError) {
+                                                                    setIsGoogleCalendarConnected(false);
+                                                                    setGoogleCalendarAuthNotice(err.message);
+                                                                  }
+                                                                  toast.error(err?.message || "Erro ao atualizar Google Agenda.");
+                                                                } finally {
+                                                                  setIsConfirmingCalendarAction(false);
+                                                                }
+                                                              },
+                                                              onCancel: () => setCalendarConfirmRequest(null),
+                                                            });
+                                                          } else if (!savedP?.paga) {
+                                                            void syncUnpaidInstallmentsToGoogleCalendar(
+                                                              targetClientId,
+                                                              simIndex,
+                                                              {
+                                                                notifyIfDisconnected: true,
+                                                                onlyParcelaIndex: i,
+                                                              },
+                                                            );
+                                                          }
                                                         } else {
                                                           throw new Error(
                                                             "Failed to update",
@@ -20506,43 +20903,65 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                                             </button>
                                           )}
                                         {!p.paga && p.status !== "pago" && (
-                                          <button
-                                            type="button"
-                                            disabled={
-                                              syncingParcelaCalendarKey ===
-                                              `crono:${p.clientId}:${p.simIndex}:${p.parcelaIndex}`
-                                            }
-                                            onClick={() =>
-                                              void handleAddInstallmentToGoogleCalendar({
-                                                uniqueKey: `crono:${p.clientId}:${p.simIndex}:${p.parcelaIndex}`,
-                                                clientName: p.clientName,
-                                                clientPhone: p.clientPhone,
-                                                referencia:
-                                                  p.prazo === "abater"
-                                                    ? `Lembrete #${p.numero}`
-                                                    : `Parcela #${p.numero}`,
-                                                dateISO: p.dataVencimento,
-                                                valor: Number(
-                                                  p.valorRestante || 0,
-                                                ),
-                                                statusLabel: isVencendoHoje
-                                                  ? "Vence hoje"
-                                                  : isVencida
-                                                    ? `Vencida (${p.diasAtraso}d)`
-                                                    : "Parcela a vencer",
-                                              })
-                                            }
-                                            className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-xs font-semibold bg-sky-50 text-sky-800 hover:bg-sky-100 border border-sky-200 transition-colors whitespace-nowrap shrink-0 disabled:opacity-60"
-                                            title="Adicionar vencimento desta parcela ao Google Agenda"
-                                          >
-                                            <CalendarPlus size={13} />
-                                            <span>
-                                              {syncingParcelaCalendarKey ===
-                                              `crono:${p.clientId}:${p.simIndex}:${p.parcelaIndex}`
-                                                ? "..."
-                                                : "Agenda"}
-                                            </span>
-                                          </button>
+                                          p.googleCalendarEventId ? (
+                                            p.googleCalendarHtmlLink ? (
+                                              <a
+                                                href={p.googleCalendarHtmlLink}
+                                                target="_blank"
+                                                rel="noopener noreferrer"
+                                                className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-xs font-semibold bg-sky-50 text-sky-800 hover:bg-sky-100 border border-sky-200 transition-colors whitespace-nowrap shrink-0"
+                                                title="Salvo no Google Agenda — abrir"
+                                              >
+                                                <ExternalLink size={12} />
+                                                <span>Na Agenda</span>
+                                              </a>
+                                            ) : (
+                                              <span className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-xs font-semibold bg-sky-50 text-sky-800 border border-sky-200 whitespace-nowrap shrink-0">
+                                                Na Agenda
+                                              </span>
+                                            )
+                                          ) : (
+                                            <button
+                                              type="button"
+                                              disabled={
+                                                syncingParcelaCalendarKey ===
+                                                `crono:${p.clientId}:${p.simIndex}:${p.parcelaIndex}`
+                                              }
+                                              onClick={() =>
+                                                void handleAddInstallmentToGoogleCalendar({
+                                                  uniqueKey: `crono:${p.clientId}:${p.simIndex}:${p.parcelaIndex}`,
+                                                  clientId: p.clientId,
+                                                  simIndex: p.simIndex,
+                                                  parcelaIndex: p.parcelaIndex,
+                                                  clientName: p.clientName,
+                                                  clientPhone: p.clientPhone,
+                                                  referencia:
+                                                    p.prazo === "abater"
+                                                      ? `Lembrete #${p.numero}`
+                                                      : `Parcela #${p.numero}`,
+                                                  dateISO: p.dataVencimento,
+                                                  valor: Number(
+                                                    p.valorRestante || 0,
+                                                  ),
+                                                  statusLabel: isVencendoHoje
+                                                    ? "Vence hoje"
+                                                    : isVencida
+                                                      ? `Vencida (${p.diasAtraso}d)`
+                                                      : "Parcela a vencer",
+                                                })
+                                              }
+                                              className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-xs font-semibold bg-sky-50 text-sky-800 hover:bg-sky-100 border border-sky-200 transition-colors whitespace-nowrap shrink-0 disabled:opacity-60"
+                                              title="Adicionar vencimento desta parcela ao Google Agenda"
+                                            >
+                                              <CalendarPlus size={13} />
+                                              <span>
+                                                {syncingParcelaCalendarKey ===
+                                                `crono:${p.clientId}:${p.simIndex}:${p.parcelaIndex}`
+                                                  ? "..."
+                                                  : "Agenda"}
+                                              </span>
+                                            </button>
+                                          )
                                         )}
                                         {(() => {
                                           const customMsgs =
@@ -22153,42 +22572,64 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                                   </button>
                                 )}
                                 {!item.isPago && (
-                                  <button
-                                    type="button"
-                                    data-testid={`lembrete-agenda-btn-${item.uniqueKey}`}
-                                    disabled={
-                                      syncingParcelaCalendarKey ===
-                                      item.uniqueKey
-                                    }
-                                    onClick={() =>
-                                      void handleAddInstallmentToGoogleCalendar({
-                                        uniqueKey: item.uniqueKey,
-                                        clientName: item.clientName,
-                                        clientPhone: item.clientPhone,
-                                        referencia:
-                                          item.prazo === "abater"
-                                            ? `Lembrete #${item.numero}`
-                                            : `Parcela #${item.numero}`,
-                                        dateISO: item.dataVencimentoClean,
-                                        valor: Number(item.valorRestante || 0),
-                                        statusLabel: item.isVencendoHoje
-                                          ? "Vence hoje"
-                                          : item.isVencido
-                                            ? `Vencido (${item.diasAtraso}d)`
-                                            : "A vencer",
-                                      })
-                                    }
-                                    className="px-2.5 py-1.5 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap shrink-0 flex items-center gap-1 bg-sky-50 text-sky-800 hover:bg-sky-100 border border-sky-200 disabled:opacity-60"
-                                    title="Adicionar este compromisso ao Google Agenda"
-                                  >
-                                    <CalendarPlus size={14} />
-                                    <span>
-                                      {syncingParcelaCalendarKey ===
-                                      item.uniqueKey
-                                        ? "Enviando..."
-                                        : "Agenda"}
-                                    </span>
-                                  </button>
+                                  item.googleCalendarEventId ? (
+                                    item.googleCalendarHtmlLink ? (
+                                      <a
+                                        href={item.googleCalendarHtmlLink}
+                                        target="_blank"
+                                        rel="noopener noreferrer"
+                                        className="px-2.5 py-1.5 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap shrink-0 flex items-center gap-1 bg-sky-50 text-sky-800 hover:bg-sky-100 border border-sky-200"
+                                        title="Salvo no Google Agenda — clique para abrir"
+                                      >
+                                        <ExternalLink size={13} />
+                                        <span>Na Agenda</span>
+                                      </a>
+                                    ) : (
+                                      <span className="px-2.5 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap shrink-0 bg-sky-50 text-sky-800 border border-sky-200">
+                                        Na Agenda
+                                      </span>
+                                    )
+                                  ) : (
+                                    <button
+                                      type="button"
+                                      data-testid={`lembrete-agenda-btn-${item.uniqueKey}`}
+                                      disabled={
+                                        syncingParcelaCalendarKey ===
+                                        item.uniqueKey
+                                      }
+                                      onClick={() =>
+                                        void handleAddInstallmentToGoogleCalendar({
+                                          uniqueKey: item.uniqueKey,
+                                          clientId: item.clientId,
+                                          simIndex: item.simIndex,
+                                          parcelaIndex: item.parcelaIndex,
+                                          clientName: item.clientName,
+                                          clientPhone: item.clientPhone,
+                                          referencia:
+                                            item.prazo === "abater"
+                                              ? `Lembrete #${item.numero}`
+                                              : `Parcela #${item.numero}`,
+                                          dateISO: item.dataVencimentoClean,
+                                          valor: Number(item.valorRestante || 0),
+                                          statusLabel: item.isVencendoHoje
+                                            ? "Vence hoje"
+                                            : item.isVencido
+                                              ? `Vencido (${item.diasAtraso}d)`
+                                              : "A vencer",
+                                        })
+                                      }
+                                      className="px-2.5 py-1.5 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap shrink-0 flex items-center gap-1 bg-sky-50 text-sky-800 hover:bg-sky-100 border border-sky-200 disabled:opacity-60"
+                                      title="Adicionar este compromisso ao Google Agenda"
+                                    >
+                                      <CalendarPlus size={14} />
+                                      <span>
+                                        {syncingParcelaCalendarKey ===
+                                        item.uniqueKey
+                                          ? "Enviando..."
+                                          : "Agenda"}
+                                      </span>
+                                    </button>
+                                  )
                                 )}
                                 <button
                                   type="button"
