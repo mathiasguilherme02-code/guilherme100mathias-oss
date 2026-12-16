@@ -36,6 +36,8 @@ export interface CustomWhatsAppTemplate {
   telefone?: string;
 }
 
+export type WebhookProviderType = "generico" | "evolution_api" | "z_api";
+
 export interface AutoScheduleConfig {
   enabled: boolean;
   horarioExecucao: string;
@@ -49,6 +51,7 @@ export interface AutoScheduleConfig {
   incluirEmprestimos: boolean;
   incluirLembretesAbater: boolean;
   modoEnvio: "fila_whatsapp_business" | "webhook_api";
+  webhookProvider: WebhookProviderType;
   webhookUrl: string;
   webhookToken: string;
   lastRunDate?: string;
@@ -68,6 +71,7 @@ export const DEFAULT_AUTO_SCHEDULE_CONFIG: AutoScheduleConfig = {
   incluirEmprestimos: true,
   incluirLembretesAbater: true,
   modoEnvio: "fila_whatsapp_business",
+  webhookProvider: "generico",
   webhookUrl: "",
   webhookToken: "",
   lastRunDate: "",
@@ -967,6 +971,10 @@ export const normalizeAutoScheduleConfig = (
         : DEFAULT_AUTO_SCHEDULE_CONFIG.incluirLembretesAbater,
     modoEnvio:
       cfg.modoEnvio === "webhook_api" ? "webhook_api" : "fila_whatsapp_business",
+    webhookProvider:
+      cfg.webhookProvider === "evolution_api" || cfg.webhookProvider === "z_api"
+        ? cfg.webhookProvider
+        : "generico",
     webhookUrl: String(cfg.webhookUrl || "").trim(),
     webhookToken: String(cfg.webhookToken || "").trim(),
     lastRunDate: String(cfg.lastRunDate || ""),

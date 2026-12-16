@@ -16,10 +16,12 @@ import {
   DEFAULT_WHATSAPP_TEMPLATES,
   DEFAULT_AUTO_SCHEDULE_CONFIG,
   normalizeAutoScheduleConfig,
+  normalizeWhatsAppDigitsShared,
   evaluateAutoScheduleNotifications,
   getBrazilTodayISO,
   getBrazilTimeHHMM,
   ScheduledWhatsAppNotification,
+  WebhookProviderType,
 } from './src/utils/whatsappReminders';
 import {
   evaluateFreeze7DaysAdminAlerts,
@@ -221,11 +223,26 @@ const initFirebaseAdmin = async (): Promise<void> => {
         credential: admin.credential.cert(serviceAccount),
         storageBucket: firebaseStorageBucket,
       });
-      db = appInstance.firestore();
-      await probeStorageBucket(appInstance);
-      await ensurePersistentSessionSecret();
-      console.log("Firebase Admin initialized successfully");
-      return;
+      try {
+        const candidateDb = appInstance.firestore();
+        await Promise.race([
+          candidateDb.collection("produtos").limit(1).get(),
+          new Promise((_, reject) =>
+            setTimeout(() => reject(new Error("Firestore service account probe timeout")), 2500),
+          ),
+        ]);
+        db = candidateDb;
+        await probeStorageBucket(appInstance);
+        await ensurePersistentSessionSecret();
+        console.log("Firebase Admin initialized successfully");
+        return;
+      } catch (probeErr: any) {
+        console.warn(
+          "Firebase Admin service account probe failed (falling back safely):",
+          probeErr?.message || probeErr,
+        );
+        await appInstance.delete().catch(() => {});
+      }
     }
 
     if (!admin.apps.length) {
@@ -1952,10 +1969,20 @@ app.get("/api/app-version", (_req, res) => {
 
 app.get("/api/sysinfo", (_req, res) => {
   applyNoStoreHeaders(res);
+  const appVersion = getServerAppVersion();
+  const engine = db?.isCloudSql ? "cloudsql" : db ? "firestore" : "local";
+  const dbLabel =
+    engine === "cloudsql"
+      ? "Cloud SQL (Principal)"
+      : engine === "firestore"
+        ? `Firestore (${firebaseProjectId})`
+        : "Armazenamento Local";
   res.json({
     hasDb: !!db,
-    engine: db?.isCloudSql ? "cloudsql" : db ? "firestore" : "local",
-    buildId: getServerAppVersion().buildId,
+    engine,
+    dbLabel,
+    buildId: appVersion.buildId,
+    builtAt: appVersion.builtAt,
   });
 });
 
@@ -3389,17 +3416,18 @@ function generateHtmlReport(dbData: any): string {
 // Backup route for admin
 app.get("/api/backup", requireAdmin, async (req, res) => {
   try {
-    const archive = new ZipArchive({ zlib: { level: 9 } });
-    
-    res.attachment(`backup_gm_${new Date().toISOString().slice(0, 10)}.zip`);
-    archive.on('error', (err) => {
-      console.error("Archive error:", err);
-    });
+    const isJsonOnly = String(req.query?.format || "").toLowerCase() === "json";
+    const dateStamp = new Date().toISOString().slice(0, 10);
+    const engine = db?.isCloudSql ? "cloudsql" : db ? "firestore" : "local";
 
-    archive.pipe(res);
+    const dbData: any = {
+      backupMeta: {
+        generatedAt: new Date().toISOString(),
+        engine,
+        format: isJsonOnly ? "json" : "zip",
+      },
+    };
 
-    // 1. Export Database
-    const dbData: any = {};
     if (!db) {
       dbData.clients = mockClients.map((c) => mergeClientDocData(c.id, c));
       dbData.produtos = mockProdutos;
@@ -3408,52 +3436,84 @@ app.get("/api/backup", requireAdmin, async (req, res) => {
         ...(entry?.summary || {}),
         messages: Array.isArray(entry?.messages) ? entry.messages : [],
       }));
-      dbData.settings = normalizeLoadedSettings(mockSettings);
+      dbData.admin_settings = [normalizeLoadedSettings(mockSettings)];
       dbData.whatsapp_schedule_logs = mockScheduleLogs;
-      archive.append(JSON.stringify(dbData, null, 2), { name: 'database_backup.json' });
-      const htmlReport = generateHtmlReport(dbData);
-      archive.append(htmlReport, { name: 'relatorio_leitura.html' });
-      await archive.finalize();
-      return;
-    }
+    } else {
+      const collectionsToBackup = [
+        'clients',
+        'admin_transactions',
+        'produtos',
+        'chats',
+        'admin_settings',
+        'whatsapp_schedule_logs',
+        'audit_history',
+      ];
+      for (const colName of collectionsToBackup) {
+        try {
+          const snapshot = await db.collection(colName).get();
+          dbData[colName] = [];
+          snapshot.forEach((docSnap: any) => {
+            let data = docSnap.data();
+            if (colName === 'clients') {
+              data = mergeClientDocData(docSnap.id, data);
+            } else if (colName === 'admin_settings') {
+              const {
+                adminCredential: _ignoredCred,
+                vapidKeys: _ignoredVapid,
+                ...rest
+              } = data || {};
+              data = rest;
+            }
+            dbData[colName].push({ id: docSnap.id, ...data });
+          });
 
-    const collectionsToBackup = ['clients', 'chats', 'admin'];
-    for (const colName of collectionsToBackup) {
-      try {
-        const snapshot = await db.collection(colName).get();
-        dbData[colName] = [];
-        snapshot.forEach((doc: any) => {
-          let data = doc.data();
-          if (colName === 'clients') {
-            data = mergeClientDocData(doc.id, data);
-          } else if (data?.adminCredential) {
-            const { adminCredential: _ignored, ...rest } = data;
-            data = rest;
-          }
-          dbData[colName].push({ id: doc.id, ...data });
-        });
-        
-        if (colName === 'chats') {
-           // Fetch messages subcollections
-           for (const doc of snapshot.docs) {
-              const msgsSnap = await db.collection('chats').doc(doc.id).collection('messages').get();
+          if (colName === 'chats') {
+            for (const chatDoc of snapshot.docs) {
+              const msgsSnap = await db.collection('chats').doc(chatDoc.id).collection('messages').get();
               const msgs: any[] = [];
               msgsSnap.forEach((m: any) => msgs.push({ id: m.id, ...m.data() }));
-              const idx = dbData['chats'].findIndex((c: any) => c.id === doc.id);
+              const idx = dbData['chats'].findIndex((c: any) => c.id === chatDoc.id);
               if (idx !== -1) dbData['chats'][idx].messages = msgs;
-           }
+            }
+          }
+        } catch (e) {
+          console.error(`Error backing up collection ${colName}:`, e);
+          dbData[colName] = dbData[colName] || [];
         }
-      } catch (e) {
-        console.error(`Error backing up collection ${colName}:`, e);
       }
     }
+
+    dbData.backupMeta.counts = {
+      clients: Array.isArray(dbData.clients)
+        ? dbData.clients.filter((c: any) => c.id !== 'admin-transactions').length
+        : 0,
+      produtos: Array.isArray(dbData.produtos) ? dbData.produtos.length : 0,
+      chats: Array.isArray(dbData.chats) ? dbData.chats.length : 0,
+      whatsapp_schedule_logs: Array.isArray(dbData.whatsapp_schedule_logs)
+        ? dbData.whatsapp_schedule_logs.length
+        : 0,
+      audit_history: Array.isArray(dbData.audit_history) ? dbData.audit_history.length : 0,
+    };
+
+    if (isJsonOnly) {
+      res.setHeader("Content-Type", "application/json; charset=utf-8");
+      res.setHeader("Content-Disposition", `attachment; filename="backup_gm_${dateStamp}.json"`);
+      res.setHeader("Cache-Control", "no-store");
+      return res.send(JSON.stringify(dbData, null, 2));
+    }
+
+    const archive = new ZipArchive({ zlib: { level: 9 } });
+    res.attachment(`backup_gm_${dateStamp}.zip`);
+    archive.on('error', (err) => {
+      console.error("Archive error:", err);
+    });
+    archive.pipe(res);
+
     archive.append(JSON.stringify(dbData, null, 2), { name: 'database_backup.json' });
-    
-    // Generate readable HTML report
+    archive.append(JSON.stringify(dbData.backupMeta, null, 2), { name: 'backup_manifest.json' });
     const htmlReport = generateHtmlReport(dbData);
     archive.append(htmlReport, { name: 'relatorio_leitura.html' });
 
-    // 2. Export Storage Files
     if (storage) {
       try {
         const [files] = await storage.getFiles();
@@ -3473,6 +3533,106 @@ app.get("/api/backup", requireAdmin, async (req, res) => {
     if (!res.headersSent) {
       res.status(500).json({ error: "Falha ao gerar backup", details: error.message });
     }
+  }
+});
+
+app.get("/api/admin/db-health", requireAdmin, async (_req, res) => {
+  applyNoStoreHeaders(res);
+  try {
+    const engine = db?.isCloudSql ? "cloudsql" : db ? "firestore" : "local";
+    const clientsList = await loadAllClientsForSchedule();
+    const realClients = clientsList.filter((c) => c && c.id !== "admin-transactions");
+
+    const cpfBuckets = new Map<string, string[]>();
+    let missingCpfCount = 0;
+    let activeLoans = 0;
+    let pendingRequests = 0;
+
+    for (const c of realClients) {
+      const digits = normalizeCpfDigits(c.cpf);
+      if (!digits || digits.length !== 11) {
+        missingCpfCount++;
+      } else {
+        const list = cpfBuckets.get(digits) || [];
+        list.push(String(c.nomeCompleto || c.id));
+        cpfBuckets.set(digits, list);
+      }
+
+      const sims = Array.isArray(c.simulacoes)
+        ? c.simulacoes
+        : c.simulacao
+          ? [c.simulacao]
+          : [];
+      for (const s of sims) {
+        if (!s || s.arquivado) continue;
+        if (s.status === "pendente") {
+          pendingRequests++;
+        } else if (
+          s.status === "aprovado" &&
+          (s.clientAccepted === "sim" || (s.parcelas || []).some((p: any) => p.paga || p.status === "pago"))
+        ) {
+          activeLoans++;
+        }
+      }
+    }
+
+    const duplicateCpfs: Array<{ cpf: string; names: string[] }> = [];
+    cpfBuckets.forEach((names, cpf) => {
+      if (names.length > 1) {
+        duplicateCpfs.push({ cpf, names });
+      }
+    });
+
+    let produtosCount = mockProdutos.length;
+    let chatsCount = Object.keys(mockChats).length;
+    let scheduleLogsCount = mockScheduleLogs.length;
+    let settingsReadable = true;
+
+    if (db) {
+      try {
+        const [prodSnap, chatSnap, schedSnap, settingsSnap] = await Promise.all([
+          db.collection("produtos").get(),
+          db.collection("chats").get(),
+          db.collection("whatsapp_schedule_logs").get(),
+          db.collection("admin_settings").doc("1").get(),
+        ]);
+        produtosCount = prodSnap.size ?? prodSnap.docs?.length ?? 0;
+        chatsCount = chatSnap.size ?? chatSnap.docs?.length ?? 0;
+        scheduleLogsCount = schedSnap.size ?? schedSnap.docs?.length ?? 0;
+        settingsReadable = Boolean(settingsSnap?.exists);
+      } catch {
+        settingsReadable = false;
+      }
+    }
+
+    res.json({
+      ok: settingsReadable && duplicateCpfs.length === 0 && missingCpfCount === 0,
+      engine,
+      dbLabel:
+        engine === "cloudsql"
+          ? "Cloud SQL (Principal)"
+          : engine === "firestore"
+            ? `Firestore (${firebaseProjectId})`
+            : "Armazenamento Local",
+      checkedAt: new Date().toISOString(),
+      settingsReadable,
+      counts: {
+        clients: realClients.length,
+        activeLoans,
+        pendingRequests,
+        produtos: produtosCount,
+        chats: chatsCount,
+        scheduleLogs: scheduleLogsCount,
+      },
+      integrity: {
+        missingCpfCount,
+        duplicateCpfCount: duplicateCpfs.length,
+        duplicateCpfs: duplicateCpfs.slice(0, 10),
+      },
+    });
+  } catch (error: any) {
+    console.error("DB health check failed:", error);
+    res.status(500).json({ ok: false, error: error?.message || "Falha ao verificar integridade do banco." });
   }
 });
 
@@ -3590,7 +3750,8 @@ const sendNotificationViaWebhook = async (
   item: ScheduledWhatsAppNotification,
   webhookUrl: string,
   webhookToken: string,
-): Promise<{ ok: boolean; error?: string }> => {
+  webhookProvider: WebhookProviderType = "generico",
+): Promise<{ ok: boolean; statusCode?: number; error?: string }> => {
   const webhookValidation = await validateExternalWebhookUrl(webhookUrl);
   if (!webhookValidation.ok || !webhookValidation.parsedUrl) {
     return { ok: false, error: webhookValidation.error || "URL do Webhook/API inválida ou não configurada." };
@@ -3602,19 +3763,34 @@ const sendNotificationViaWebhook = async (
     const headers: Record<string, string> = {
       "Content-Type": "application/json",
     };
-    if (webhookToken) {
-      headers["Authorization"] = webhookToken.startsWith("Bearer ")
-        ? webhookToken
-        : `Bearer ${webhookToken}`;
-    }
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 15000);
-    const resp = await fetch(webhookValidation.parsedUrl.toString(), {
-      method: "POST",
-      headers,
-      redirect: "error",
-      signal: controller.signal,
-      body: JSON.stringify({
+    const trimmedToken = String(webhookToken || "").trim();
+    let payload: Record<string, any>;
+
+    if (webhookProvider === "evolution_api") {
+      if (trimmedToken) {
+        headers["apikey"] = trimmedToken.replace(/^Bearer\s+/i, "");
+      }
+      payload = {
+        number: item.phoneDigits,
+        text: item.message,
+        textMessage: { text: item.message },
+        delay: 1200,
+      };
+    } else if (webhookProvider === "z_api") {
+      if (trimmedToken) {
+        headers["Client-Token"] = trimmedToken.replace(/^Bearer\s+/i, "");
+      }
+      payload = {
+        phone: item.phoneDigits,
+        message: item.message,
+      };
+    } else {
+      if (trimmedToken) {
+        headers["Authorization"] = trimmedToken.startsWith("Bearer ")
+          ? trimmedToken
+          : `Bearer ${trimmedToken}`;
+      }
+      payload = {
         id: item.id,
         clientId: item.clientId,
         clientName: item.clientName,
@@ -3631,17 +3807,28 @@ const sendNotificationViaWebhook = async (
         valorDivida: item.valorDivida,
         dias: item.dias,
         dateISO: item.dateISO,
-      }),
+      };
+    }
+
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 15000);
+    const resp = await fetch(webhookValidation.parsedUrl.toString(), {
+      method: "POST",
+      headers,
+      redirect: "error",
+      signal: controller.signal,
+      body: JSON.stringify(payload),
     });
     clearTimeout(timeout);
     if (!resp.ok) {
       const txt = await resp.text().catch(() => "");
       return {
         ok: false,
+        statusCode: resp.status,
         error: `HTTP ${resp.status}${txt ? `: ${txt.slice(0, 140)}` : ""}`,
       };
     }
-    return { ok: true };
+    return { ok: true, statusCode: resp.status };
   } catch (err: any) {
     return { ok: false, error: err?.message || "Falha na requisição do Webhook" };
   }
@@ -3722,6 +3909,7 @@ const runAutoWhatsAppSchedule = async (options: {
             itemToSave,
             config.webhookUrl,
             config.webhookToken,
+            config.webhookProvider,
           );
           if (result.ok) {
             itemToSave = {
@@ -3741,6 +3929,7 @@ const runAutoWhatsAppSchedule = async (options: {
             };
             errors++;
           }
+          await new Promise((r) => setTimeout(r, 350));
         } else {
           itemToSave = {
             ...itemToSave,
@@ -5031,7 +5220,7 @@ app.post("/api/whatsapp-schedule/bulk-retry-errors", requireAdmin, async (req, r
     let errors = 0;
 
     if (config.modoEnvio === "webhook_api" && config.webhookUrl) {
-      const CONCURRENCY = 5;
+      const CONCURRENCY = 4;
       for (let i = 0; i < targets.length; i += CONCURRENCY) {
         const chunk = targets.slice(i, i + CONCURRENCY);
         const results = await Promise.all(
@@ -5040,6 +5229,7 @@ app.post("/api/whatsapp-schedule/bulk-retry-errors", requireAdmin, async (req, r
               item,
               config.webhookUrl,
               config.webhookToken,
+              config.webhookProvider,
             );
             if (result.ok) {
               sent++;
@@ -5061,6 +5251,9 @@ app.post("/api/whatsapp-schedule/bulk-retry-errors", requireAdmin, async (req, r
           }),
         );
         updatedItems.push(...results);
+        if (i + CONCURRENCY < targets.length) {
+          await new Promise((r) => setTimeout(r, 350));
+        }
       }
     } else {
       for (const item of targets) {
@@ -5167,6 +5360,7 @@ app.post("/api/whatsapp-schedule/:id/resend", requireAdmin, async (req, res) => 
         existing,
         config.webhookUrl,
         config.webhookToken,
+        config.webhookProvider,
       );
       const updated: ScheduledWhatsAppNotification = result.ok
         ? {
@@ -5195,6 +5389,188 @@ app.post("/api/whatsapp-schedule/:id/resend", requireAdmin, async (req, res) => 
   } catch (error: any) {
     console.error("Error resending schedule item:", error);
     res.status(500).json({ error: "Falha ao reenviar agendamento" });
+  }
+});
+
+app.post("/api/whatsapp-schedule/test-webhook", requireAdmin, async (req, res) => {
+  try {
+    const settings = await loadServerSettings();
+    const savedConfig = normalizeAutoScheduleConfig(settings.autoScheduleConfig);
+    const webhookUrl = String(req.body?.webhookUrl ?? savedConfig.webhookUrl ?? "").trim();
+    const webhookToken = String(req.body?.webhookToken ?? savedConfig.webhookToken ?? "").trim();
+    const rawProvider = req.body?.webhookProvider ?? savedConfig.webhookProvider;
+    const webhookProvider: WebhookProviderType =
+      rawProvider === "evolution_api" || rawProvider === "z_api" ? rawProvider : "generico";
+    const rawPhone = String(req.body?.testPhone || "").trim();
+    const phoneDigits = normalizeWhatsAppDigitsShared(rawPhone);
+    if (!phoneDigits || phoneDigits.length < 10) {
+      return res.status(400).json({
+        success: false,
+        error: "Informe um número de WhatsApp válido (com DDD) para o teste.",
+      });
+    }
+    const message =
+      String(req.body?.testMessage || "").trim() ||
+      "Teste de conexão GM-Empréstimo: envio automático via API configurado com sucesso!";
+    const todayISO = getBrazilTodayISO();
+    const testItem: ScheduledWhatsAppNotification = {
+      id: `test_${Date.now()}`,
+      dateISO: todayISO,
+      createdAt: new Date().toISOString(),
+      scheduledForTime: getBrazilTimeHHMM(),
+      clientId: "test-webhook",
+      clientName: "Teste GM-Empréstimo",
+      clientCpf: "",
+      phone: rawPhone,
+      phoneDigits,
+      hasCustomPhone: true,
+      simIndex: 0,
+      parcelaIndex: 0,
+      parcelaNumero: 1,
+      prazo: "mensal",
+      dataVencimento: todayISO,
+      situacao: "vence_hoje",
+      dias: 0,
+      valor: 0,
+      valorDivida: 0,
+      message,
+      status: "pendente",
+    };
+
+    const result = await sendNotificationViaWebhook(
+      testItem,
+      webhookUrl,
+      webhookToken,
+      webhookProvider,
+    );
+    if (!result.ok) {
+      return res.status(400).json({
+        success: false,
+        statusCode: result.statusCode || 400,
+        error: result.error || "Falha ao enviar teste para o Webhook.",
+      });
+    }
+    return res.json({
+      success: true,
+      statusCode: result.statusCode || 200,
+      provider: webhookProvider,
+      phoneDigits,
+    });
+  } catch (error: any) {
+    console.error("Error testing webhook:", error);
+    res.status(500).json({ success: false, error: error?.message || "Erro interno ao testar Webhook" });
+  }
+});
+
+app.post("/api/whatsapp-schedule/dispatch-pending", requireAdmin, async (req, res) => {
+  try {
+    const rawIds = Array.isArray(req.body?.ids)
+      ? req.body.ids
+          .filter((v: unknown): v is string => typeof v === "string" && v.trim().length > 0 && v.length <= 256)
+          .slice(0, 1000)
+      : null;
+    const scope = req.body?.scope === "todos" ? "todos" : "hoje";
+    const dateISO =
+      typeof req.body?.dateISO === "string" && /^\d{4}-\d{2}-\d{2}$/.test(req.body.dateISO)
+        ? req.body.dateISO
+        : getBrazilTodayISO();
+
+    const settings = await loadServerSettings();
+    if (!req.body?.bypassBusinessHours) {
+      const bhCheck = shouldBlockByBusinessHours(
+        normalizeBusinessHoursConfig(settings.businessHoursConfig),
+        "reminder",
+        getBrazilTimeHHMM(),
+        getBrazilDayOfWeek(),
+      );
+      if (bhCheck.blocked) {
+        return res.status(409).json({
+          success: false,
+          blockedByBusinessHours: true,
+          error: bhCheck.reason,
+        });
+      }
+    }
+
+    const config = normalizeAutoScheduleConfig(settings.autoScheduleConfig);
+    if (config.modoEnvio !== "webhook_api" || !config.webhookUrl) {
+      return res.status(400).json({
+        success: false,
+        error: "Configure o modo 'API / Webhook Automático' e a URL do Webhook nas Configurações antes de disparar via API.",
+      });
+    }
+
+    const logs = await loadScheduleLogsFromStore();
+    const idFilter = rawIds ? new Set(rawIds) : null;
+    const targets = logs.filter((item) => {
+      if (item.status !== "pendente") return false;
+      if (idFilter) return idFilter.has(item.id);
+      if (scope === "hoje" && item.dateISO !== dateISO) return false;
+      return true;
+    });
+
+    if (targets.length === 0) {
+      return res.json({ success: true, total: 0, sent: 0, errors: 0, items: [] });
+    }
+
+    const updatedItems: ScheduledWhatsAppNotification[] = [];
+    let sent = 0;
+    let errors = 0;
+    const CONCURRENCY = 4;
+
+    for (let i = 0; i < targets.length; i += CONCURRENCY) {
+      const chunk = targets.slice(i, i + CONCURRENCY);
+      const results = await Promise.all(
+        chunk.map(async (item) => {
+          const result = await sendNotificationViaWebhook(
+            item,
+            config.webhookUrl,
+            config.webhookToken,
+            config.webhookProvider,
+          );
+          if (result.ok) {
+            sent++;
+            return {
+              ...item,
+              status: "enviado" as const,
+              sentAt: new Date().toISOString(),
+              deliveryMethod: "webhook_api" as const,
+              errorMessage: "",
+            };
+          }
+          errors++;
+          return {
+            ...item,
+            status: "erro" as const,
+            deliveryMethod: "webhook_api" as const,
+            errorMessage: result.error || "Erro ao disparar via API",
+          };
+        }),
+      );
+      updatedItems.push(...results);
+      if (i + CONCURRENCY < targets.length) {
+        await new Promise((r) => setTimeout(r, 350));
+      }
+    }
+
+    await saveScheduleLogsBatchToStore(updatedItems);
+    broadcastUpdate("AUTO_SCHEDULE_BULK_UPDATE", {
+      action: "dispatch_pending",
+      total: targets.length,
+      sent,
+      errors,
+    });
+
+    res.json({
+      success: true,
+      total: targets.length,
+      sent,
+      errors,
+      items: updatedItems,
+    });
+  } catch (error: any) {
+    console.error("Error dispatching pending schedule items:", error);
+    res.status(500).json({ error: error?.message || "Falha ao disparar pendentes via API" });
   }
 });
 

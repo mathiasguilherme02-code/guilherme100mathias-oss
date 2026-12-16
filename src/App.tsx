@@ -12,7 +12,9 @@ import {
 import {
   apiFetch,
   checkClientPortalReadyState,
+  fetchBackendConnectionInfo,
   getLatestFirestoreRulesText,
+  type BackendConnectionInfo,
 } from "./utils/firestoreBridge";
 
 const fetch = apiFetch;
@@ -83,12 +85,14 @@ import {
   StickyNote,
   CalendarPlus,
   ExternalLink,
+  Database,
 } from "lucide-react";
 import {
   DEFAULT_WHATSAPP_TEMPLATES,
   DEFAULT_AUTO_SCHEDULE_CONFIG,
   AutoScheduleConfig,
   ScheduledWhatsAppNotification,
+  WebhookProviderType,
   normalizeAutoScheduleConfig,
   getBrazilTodayISO,
   getBrazilTimeHHMM,
@@ -904,6 +908,9 @@ export default function App() {
   const [clientToken, setClientToken] = useState("");
   const [needsAdminSetup, setNeedsAdminSetup] = useState<boolean | null>(null);
   const [isClientFirestoreMode, setIsClientFirestoreMode] = useState(false);
+  const [backendConnectionInfo, setBackendConnectionInfo] =
+    useState<BackendConnectionInfo | null>(null);
+  const [isCheckingBackendDb, setIsCheckingBackendDb] = useState(false);
   const [portalRulesStatus, setPortalRulesStatus] = useState<
     "ready" | "needs_rules" | "needs_sync" | null
   >(null);
@@ -1436,6 +1443,14 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    if (view === "welcome" || view === "admin_login" || view === "admin") {
+      void fetchBackendConnectionInfo(view === "admin")
+        .then((info) => {
+          setBackendConnectionInfo(info);
+          setIsClientFirestoreMode(info.isFallback);
+        })
+        .catch(() => {});
+    }
     if (view === "welcome" || view === "admin_login" || (view === "admin" && !adminToken)) {
       fetch("/api/admin/auth-status", { cache: "no-store" })
         .then((r) => (r.ok ? r.json() : { needsSetup: false }))
@@ -1499,6 +1514,23 @@ export default function App() {
   const [clientesYear, setClientesYear] = useState(
     () => safeStorageGet("gm_clientes_year") || "all",
   );
+  const [clientesPageSize, setClientesPageSize] = useState<number | "all">(() => {
+    const saved = safeStorageGet("gm_clientes_page_size");
+    if (saved === "all") return "all";
+    const n = Number(saved);
+    return n === 50 || n === 100 ? n : 25;
+  });
+  const [clientesVisibleCount, setClientesVisibleCount] = useState<number>(() => {
+    const saved = safeStorageGet("gm_clientes_page_size");
+    if (saved === "all") return 999999;
+    const n = Number(saved);
+    return n === 50 || n === 100 ? n : 25;
+  });
+  useEffect(() => {
+    setClientesVisibleCount(
+      clientesPageSize === "all" ? 999999 : clientesPageSize,
+    );
+  }, [searchTerm, statusFilter, clientesMonth, clientesYear, clientesPageSize]);
   const [selectedClient, setSelectedClient] = useState<any | null>(null);
   const lembretesSectionRef = useRef<HTMLDivElement | null>(null);
   const selectedClientRef = useRef<any | null>(null);
@@ -1995,10 +2027,16 @@ export default function App() {
   const [isLoadingWaSchedule, setIsLoadingWaSchedule] = useState(false);
   const [isRunningWaSchedule, setIsRunningWaSchedule] = useState(false);
   const [isBulkProcessingWaSchedule, setIsBulkProcessingWaSchedule] = useState<
-    "mark_sent" | "retry_errors" | null
+    "mark_sent" | "retry_errors" | "dispatch_pending" | null
   >(null);
   const [confirmBulkMarkSent, setConfirmBulkMarkSent] = useState(false);
   const [isSavingAutoSchedule, setIsSavingAutoSchedule] = useState(false);
+  const [isTestingWebhook, setIsTestingWebhook] = useState(false);
+  const [webhookTestPhone, setWebhookTestPhone] = useState("");
+  const [webhookTestFeedback, setWebhookTestFeedback] = useState<{
+    ok: boolean;
+    message: string;
+  } | null>(null);
   const [isSavingLeadTime, setIsSavingLeadTime] = useState(false);
   const [showWaSchedulePanel, setShowWaSchedulePanel] = useState(false);
   const [waScheduleStatusFilter, setWaScheduleStatusFilter] = useState<
@@ -2325,6 +2363,131 @@ export default function App() {
     } finally {
       setConfirmBulkMarkSent(false);
       setIsBulkProcessingWaSchedule(null);
+    }
+  };
+
+  const handleBulkDispatchWaSchedulePending = async (
+    pendingItems: ScheduledWhatsAppNotification[],
+  ) => {
+    if (!adminToken || pendingItems.length === 0) return;
+    const bhCheck = shouldBlockByBusinessHours(
+      adminSettingsRef.current.businessHoursConfig,
+      "reminder",
+      getBrazilTimeHHMM(),
+      getBrazilDayOfWeek(),
+    );
+    if (bhCheck.blocked) {
+      toast.warning(bhCheck.reason);
+      return;
+    }
+    setIsBulkProcessingWaSchedule("dispatch_pending");
+    try {
+      const res = await fetch("/api/whatsapp-schedule/dispatch-pending", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${adminToken}`,
+        },
+        body: JSON.stringify({
+          ids: pendingItems.map((item) => item.id),
+          scope: waScheduleDateScope,
+          dateISO: waScheduleTodayISO,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok) {
+        if (Array.isArray(data.items) && data.items.length > 0) {
+          const updatedMap = new Map<string, ScheduledWhatsAppNotification>(
+            data.items.map((it: ScheduledWhatsAppNotification) => [it.id, it]),
+          );
+          setWaScheduleLogs((prev) => prev.map((l) => updatedMap.get(l.id) || l));
+        }
+        await fetchWaSchedule();
+        const sent = Number(data.sent || 0);
+        const errors = Number(data.errors || 0);
+        if (sent > 0 && errors === 0) {
+          toast.success(
+            `${sent} lembrete(s) enviado(s) automaticamente via API!`,
+          );
+        } else if (sent > 0) {
+          toast.warning(
+            `Disparo concluído: ${sent} enviado(s) e ${errors} erro(s).`,
+          );
+        } else if (errors > 0) {
+          toast.error(
+            `Falha no disparo via API (${errors} erro(s)). Verifique a fila.`,
+          );
+        }
+      } else if (res.status === 409 || data.blockedByBusinessHours) {
+        toast.warning(
+          data.error || "Disparo bloqueado fora do horário comercial.",
+        );
+      } else {
+        toast.error(data.error || "Falha ao disparar pendentes via API.");
+      }
+    } catch {
+      toast.error("Erro de conexão ao disparar pendentes via API.");
+    } finally {
+      setIsBulkProcessingWaSchedule(null);
+    }
+  };
+
+  const handleTestWebhookConnection = async () => {
+    if (!adminTokenRef.current) return;
+    const autoCfg = normalizeAutoScheduleConfig(
+      adminSettingsRef.current.autoScheduleConfig,
+    );
+    if (!autoCfg.webhookUrl) {
+      setWebhookTestFeedback({
+        ok: false,
+        message: "Informe a URL do Webhook / API antes de testar.",
+      });
+      return;
+    }
+    const digits = webhookTestPhone.replace(/\D/g, "");
+    if (digits.length < 10) {
+      setWebhookTestFeedback({
+        ok: false,
+        message: "Digite um WhatsApp com DDD (ex: 31999999999) para receber o teste.",
+      });
+      return;
+    }
+    setIsTestingWebhook(true);
+    setWebhookTestFeedback(null);
+    try {
+      const res = await fetch("/api/whatsapp-schedule/test-webhook", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${adminTokenRef.current}`,
+        },
+        body: JSON.stringify({
+          webhookUrl: autoCfg.webhookUrl,
+          webhookToken: autoCfg.webhookToken,
+          webhookProvider: autoCfg.webhookProvider,
+          testPhone: webhookTestPhone,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.success) {
+        setWebhookTestFeedback({
+          ok: true,
+          message: `Teste enviado com sucesso (HTTP ${data.statusCode || 200}) para +${data.phoneDigits}.`,
+        });
+        toast.success("Conexão com a API do WhatsApp testada com sucesso!");
+      } else {
+        const msg = data.error || "Falha ao conectar na URL informada.";
+        setWebhookTestFeedback({ ok: false, message: msg });
+        toast.error(msg);
+      }
+    } catch {
+      setWebhookTestFeedback({
+        ok: false,
+        message: "Erro de rede ao tentar enviar mensagem de teste.",
+      });
+      toast.error("Erro de rede ao testar Webhook.");
+    } finally {
+      setIsTestingWebhook(false);
     }
   };
 
@@ -5466,6 +5629,109 @@ export default function App() {
   const [simpleReportTarget, setSimpleReportTarget] =
     useState<LoanSimpleReportTarget | null>(null);
   const [isBackingUp, setIsBackingUp] = useState(false);
+  const [isBackingUpJson, setIsBackingUpJson] = useState(false);
+  const [lastBackupAt, setLastBackupAt] = useState<string>(
+    () => safeStorageGet("gm_last_backup_at") || "",
+  );
+  const [isCheckingDbHealth, setIsCheckingDbHealth] = useState(false);
+  const [dbHealthReport, setDbHealthReport] = useState<{
+    ok: boolean;
+    engine: string;
+    dbLabel: string;
+    checkedAt: string;
+    settingsReadable: boolean;
+    counts: {
+      clients: number;
+      activeLoans: number;
+      pendingRequests: number;
+      produtos: number;
+      chats: number;
+      scheduleLogs: number;
+    };
+    integrity: {
+      missingCpfCount: number;
+      duplicateCpfCount: number;
+      duplicateCpfs: Array<{ cpf: string; names: string[] }>;
+    };
+  } | null>(null);
+
+  const handleDownloadBackup = async (format: "zip" | "json") => {
+    if (!adminTokenRef.current) return;
+    if (format === "json") {
+      setIsBackingUpJson(true);
+    } else {
+      setIsBackingUp(true);
+    }
+    try {
+      const endpoint = format === "json" ? "/api/backup?format=json" : "/api/backup";
+      const res = await fetch(endpoint, {
+        headers: {
+          Authorization: `Bearer ${adminTokenRef.current}`,
+        },
+        cache: "no-store",
+      });
+      if (!res.ok) throw new Error("Falha ao gerar backup");
+      const blob = await res.blob();
+      const url = window.URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      const contentType = res.headers.get("content-type") || "";
+      const ext =
+        format === "json" || contentType.includes("application/json")
+          ? "json"
+          : "zip";
+      a.download = `backup_gm_${new Date().toISOString().slice(0, 10)}.${ext}`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      setTimeout(() => window.URL.revokeObjectURL(url), 1000);
+      const nowIso = new Date().toISOString();
+      setLastBackupAt(nowIso);
+      safeStorageSet("gm_last_backup_at", nowIso);
+      toast.success(
+        ext === "json"
+          ? "Backup rápido (JSON) baixado com sucesso!"
+          : "Backup completo (ZIP) concluído com sucesso!",
+      );
+    } catch (error) {
+      console.error("Backup error:", error);
+      toast.error("Erro ao gerar backup. Tente novamente mais tarde.");
+    } finally {
+      if (format === "json") {
+        setIsBackingUpJson(false);
+      } else {
+        setIsBackingUp(false);
+      }
+    }
+  };
+
+  const handleCheckDbHealth = async () => {
+    if (!adminTokenRef.current) return;
+    setIsCheckingDbHealth(true);
+    try {
+      const res = await fetch(`/api/admin/db-health?_t=${Date.now()}`, {
+        headers: { Authorization: `Bearer ${adminTokenRef.current}` },
+        cache: "no-store",
+      });
+      const data = await res.json().catch(() => null);
+      if (!res.ok || !data) {
+        toast.error(data?.error || "Não foi possível verificar a integridade do banco.");
+        return;
+      }
+      setDbHealthReport(data);
+      if (data.ok) {
+        toast.success(
+          `Base íntegra (${data.counts?.clients ?? 0} clientes, 0 CPFs duplicados).`,
+        );
+      } else {
+        toast.warning("Verificação concluída com alertas de integridade.");
+      }
+    } catch {
+      toast.error("Erro de conexão ao verificar integridade do banco.");
+    } finally {
+      setIsCheckingDbHealth(false);
+    }
+  };
 
   useEffect(() => {
     let isSyncingClient = false;
@@ -11165,6 +11431,12 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
       adminTokenRef.current = token;
       setAdminToken(token);
       setNeedsAdminSetup(false);
+      void fetchBackendConnectionInfo(true)
+        .then((info) => {
+          setBackendConnectionInfo(info);
+          setIsClientFirestoreMode(info.isFallback);
+        })
+        .catch(() => {});
       const [clientsRes, settingsRes] = await Promise.all([
         fetch(`/api/clients?_t=${Date.now()}`, {
           headers: { Authorization: `Bearer ${token}` },
@@ -13409,7 +13681,7 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
         <div
           className={`max-w-[98%] mx-auto ${simpleReportTarget ? "print:hidden" : ""}`}
         >
-          <div className="flex justify-between items-center mb-8 print:hidden">
+          <div className="flex flex-col sm:flex-row sm:justify-between sm:items-start gap-4 mb-8 print:hidden">
             <div>
               <h1 className="text-3xl font-bold text-slate-800">
                 Painel do Administrador
@@ -13417,6 +13689,89 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
               <p className="text-slate-500">
                 Gerenciamento de clientes cadastrados
               </p>
+              {backendConnectionInfo && (
+                <div className="mt-2.5 flex flex-wrap items-center gap-2">
+                  <div
+                    className={`inline-flex items-center gap-2 px-2.5 py-1.5 rounded-lg border text-xs font-medium ${
+                      backendConnectionInfo.isFallback
+                        ? "bg-amber-50 border-amber-300 text-amber-900"
+                        : "bg-emerald-50 border-emerald-200 text-emerald-900"
+                    }`}
+                  >
+                    <span
+                      className={`w-2 h-2 rounded-full shrink-0 ${
+                        backendConnectionInfo.isFallback
+                          ? "bg-amber-500"
+                          : "bg-emerald-500"
+                      }`}
+                    />
+                    <Database size={13} className="shrink-0 opacity-80" />
+                    <span>
+                      Base conectada:{" "}
+                      <strong className="font-semibold">
+                        {backendConnectionInfo.dbLabel}
+                      </strong>
+                    </span>
+                    <span className="opacity-40">•</span>
+                    <span className="text-slate-700 font-semibold">
+                      {backendConnectionInfo.environmentLabel}
+                    </span>
+                    <span className="opacity-40">•</span>
+                    <span>
+                      {clients.filter((c) => c.id !== "admin-transactions").length}{" "}
+                      clientes
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={isCheckingBackendDb || isRefreshingClients}
+                    onClick={async () => {
+                      if (!adminToken) return;
+                      setIsCheckingBackendDb(true);
+                      try {
+                        const [info, res] = await Promise.all([
+                          fetchBackendConnectionInfo(true),
+                          fetch(`/api/clients?fresh=1&_t=${Date.now()}`, {
+                            headers: { Authorization: `Bearer ${adminToken}` },
+                            cache: "no-store",
+                          }),
+                        ]);
+                        setBackendConnectionInfo(info);
+                        setIsClientFirestoreMode(info.isFallback);
+                        if (res.ok) {
+                          const data = await res.json();
+                          setClients(data);
+                          const count = data.filter(
+                            (c: any) => c.id !== "admin-transactions",
+                          ).length;
+                          toast.success(
+                            `Conexão verificada: ${info.dbLabel} (${count} clientes).`,
+                          );
+                        } else {
+                          toast.error("Não foi possível atualizar a lista de clientes.");
+                        }
+                      } catch {
+                        toast.error("Erro ao verificar a base de dados.");
+                      } finally {
+                        setIsCheckingBackendDb(false);
+                      }
+                    }}
+                    title="Reverificar conexão com o banco e sincronizar clientes"
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 text-xs font-medium transition-colors disabled:opacity-60"
+                  >
+                    <RefreshCw
+                      size={13}
+                      className={isCheckingBackendDb ? "animate-spin" : ""}
+                    />
+                    <span>Verificar base</span>
+                  </button>
+                </div>
+              )}
+              {backendConnectionInfo?.isFallback && (
+                <p className="mt-1.5 text-xs text-amber-800">
+                  Atenção: este endereço está usando o Firestore alternativo em vez do Cloud SQL principal. Republique o projeto para unificar as bases.
+                </p>
+              )}
             </div>
             <div className="flex items-center gap-2 sm:gap-3">
               {/* Notification Bell Dropdown */}
@@ -14181,32 +14536,7 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                     type: "info",
                     onConfirm: async () => {
                       setConfirmModal(null);
-                      setIsBackingUp(true);
-                      try {
-                        const res = await fetch("/api/backup", {
-                          headers: {
-                            Authorization: `Bearer ${adminToken}`,
-                          },
-                        });
-                        if (!res.ok) throw new Error("Falha ao gerar backup");
-                        const blob = await res.blob();
-                        const url = window.URL.createObjectURL(blob);
-                        const a = document.createElement("a");
-                        a.href = url;
-                        const contentType = res.headers.get("content-type") || "";
-                        const ext = contentType.includes("application/json") ? "json" : "zip";
-                        a.download = `backup_gm_${new Date().toISOString().slice(0, 10)}.${ext}`;
-                        document.body.appendChild(a);
-                        a.click();
-                        document.body.removeChild(a);
-                        setTimeout(() => window.URL.revokeObjectURL(url), 1000);
-                        toast.success("Backup concluído com sucesso!");
-                      } catch (error) {
-                        console.error("Backup error:", error);
-                        toast.error("Erro ao gerar backup. Tente novamente mais tarde.");
-                      } finally {
-                        setIsBackingUp(false);
-                      }
+                      await handleDownloadBackup("zip");
                     },
                   });
                 }}
@@ -15381,38 +15711,137 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                       </div>
 
                       {autoCfg.modoEnvio === "webhook_api" && (
-                        <div className="grid grid-cols-1 md:grid-cols-3 gap-3 bg-white border border-emerald-200 rounded-xl p-3.5">
-                          <div className="md:col-span-2">
-                            <label className="block text-xs font-semibold text-slate-700 mb-1">
-                              URL do Webhook / Gateway WhatsApp (POST JSON)
-                            </label>
-                            <input
-                              type="url"
-                              value={autoCfg.webhookUrl}
-                              onChange={(e) =>
-                                updateAutoCfg({ webhookUrl: e.target.value })
-                              }
-                              placeholder="https://sua-api.com/whatsapp/send-text"
-                              className="w-full px-3 py-1.5 text-xs text-slate-800 border border-slate-300 rounded-lg focus:ring-2 focus:ring-emerald-500 outline-none"
-                            />
+                        <div className="space-y-3 bg-white border border-emerald-200 rounded-xl p-4">
+                          <div className="grid grid-cols-1 md:grid-cols-4 gap-3">
+                            <div>
+                              <label className="block text-xs font-semibold text-slate-700 mb-1">
+                                Provedor / Formato
+                              </label>
+                              <select
+                                value={autoCfg.webhookProvider}
+                                onChange={(e) =>
+                                  updateAutoCfg({
+                                    webhookProvider: e.target
+                                      .value as WebhookProviderType,
+                                  })
+                                }
+                                className="w-full px-2.5 py-1.5 text-xs font-medium text-slate-800 bg-white border border-slate-300 rounded-lg focus:ring-2 focus:ring-emerald-500 outline-none"
+                              >
+                                <option value="generico">
+                                  Webhook Genérico / n8n / Make
+                                </option>
+                                <option value="evolution_api">
+                                  Evolution API (sendText)
+                                </option>
+                                <option value="z_api">
+                                  Z-API (send-text)
+                                </option>
+                              </select>
+                            </div>
+                            <div className="md:col-span-2">
+                              <label className="block text-xs font-semibold text-slate-700 mb-1">
+                                URL do Webhook / Gateway WhatsApp (POST JSON)
+                              </label>
+                              <input
+                                type="url"
+                                value={autoCfg.webhookUrl}
+                                onChange={(e) => {
+                                  setWebhookTestFeedback(null);
+                                  updateAutoCfg({ webhookUrl: e.target.value });
+                                }}
+                                placeholder={
+                                  autoCfg.webhookProvider === "evolution_api"
+                                    ? "https://sua-evolution.com/message/sendText/SuaInstancia"
+                                    : autoCfg.webhookProvider === "z_api"
+                                      ? "https://api.z-api.io/instances/SEU_ID/token/SEU_TOKEN/send-text"
+                                      : "https://sua-api.com/whatsapp/send-text"
+                                }
+                                className="w-full px-3 py-1.5 text-xs text-slate-800 border border-slate-300 rounded-lg focus:ring-2 focus:ring-emerald-500 outline-none"
+                              />
+                            </div>
+                            <div>
+                              <label className="block text-xs font-semibold text-slate-700 mb-1">
+                                {autoCfg.webhookProvider === "evolution_api"
+                                  ? "API Key (apikey)"
+                                  : autoCfg.webhookProvider === "z_api"
+                                    ? "Client-Token (Opcional)"
+                                    : "Token / Authorization (Opcional)"}
+                              </label>
+                              <input
+                                type="password"
+                                value={autoCfg.webhookToken}
+                                onChange={(e) => {
+                                  setWebhookTestFeedback(null);
+                                  updateAutoCfg({ webhookToken: e.target.value });
+                                }}
+                                placeholder={
+                                  autoCfg.webhookProvider === "evolution_api"
+                                    ? "Sua Global/Instance apikey..."
+                                    : "Seu token..."
+                                }
+                                className="w-full px-3 py-1.5 text-xs text-slate-800 border border-slate-300 rounded-lg focus:ring-2 focus:ring-emerald-500 outline-none"
+                              />
+                            </div>
                           </div>
-                          <div>
-                            <label className="block text-xs font-semibold text-slate-700 mb-1">
-                              Token / Authorization (Opcional)
-                            </label>
-                            <input
-                              type="password"
-                              value={autoCfg.webhookToken}
-                              onChange={(e) =>
-                                updateAutoCfg({ webhookToken: e.target.value })
-                              }
-                              placeholder="Bearer seu-token..."
-                              className="w-full px-3 py-1.5 text-xs text-slate-800 border border-slate-300 rounded-lg focus:ring-2 focus:ring-emerald-500 outline-none"
-                            />
-                          </div>
-                          <p className="md:col-span-3 text-[11px] text-slate-500">
-                            Payload enviado automaticamente: <code className="bg-slate-100 px-1 rounded">{"{ phone, phoneDigits, number, clientName, message, text, situacao, parcelaNumero, dataVencimento, valor }"}</code>.
+
+                          <p className="text-[11px] text-slate-500">
+                            {autoCfg.webhookProvider === "evolution_api" ? (
+                              <>
+                                Envia cabeçalho <code className="bg-slate-100 px-1 rounded">apikey</code> e JSON{" "}
+                                <code className="bg-slate-100 px-1 rounded">{"{ number, text, delay }"}</code> compatível com Evolution API.
+                              </>
+                            ) : autoCfg.webhookProvider === "z_api" ? (
+                              <>
+                                Envia cabeçalho <code className="bg-slate-100 px-1 rounded">Client-Token</code> e JSON{" "}
+                                <code className="bg-slate-100 px-1 rounded">{"{ phone, message }"}</code> compatível com Z-API.
+                              </>
+                            ) : (
+                              <>
+                                Payload enviado automaticamente:{" "}
+                                <code className="bg-slate-100 px-1 rounded">
+                                  {"{ phone, phoneDigits, number, clientName, message, text, situacao, parcelaNumero, dataVencimento, valor }"}
+                                </code>.
+                              </>
+                            )}
                           </p>
+
+                          <div className="pt-2.5 border-t border-slate-100 flex flex-col sm:flex-row sm:items-center gap-2">
+                            <input
+                              type="tel"
+                              value={webhookTestPhone}
+                              onChange={(e) => {
+                                setWebhookTestFeedback(null);
+                                setWebhookTestPhone(e.target.value);
+                              }}
+                              placeholder="WhatsApp p/ teste com DDD (ex: 31999999999)"
+                              className="sm:w-72 px-3 py-1.5 text-xs text-slate-800 border border-slate-300 rounded-lg focus:ring-2 focus:ring-emerald-500 outline-none tabular-nums"
+                            />
+                            <button
+                              type="button"
+                              disabled={isTestingWebhook}
+                              onClick={handleTestWebhookConnection}
+                              className="inline-flex items-center justify-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-emerald-800 bg-emerald-50 hover:bg-emerald-100 border border-emerald-300 disabled:opacity-60 rounded-lg transition-colors whitespace-nowrap"
+                            >
+                              <Send
+                                size={13}
+                                className={isTestingWebhook ? "animate-pulse" : ""}
+                              />
+                              {isTestingWebhook
+                                ? "Enviando teste..."
+                                : "Enviar Mensagem de Teste"}
+                            </button>
+                            {webhookTestFeedback && (
+                              <span
+                                className={`text-xs font-medium ${
+                                  webhookTestFeedback.ok
+                                    ? "text-emerald-700"
+                                    : "text-red-600"
+                                }`}
+                              >
+                                {webhookTestFeedback.message}
+                              </span>
+                            )}
+                          </div>
                         </div>
                       )}
 
@@ -16395,6 +16824,170 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                           <li key={idx}>{item}</li>
                         ))}
                       </ul>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              {/* Painel de Saúde da Base & Backup Rápido (Item 5) */}
+              <div className="mt-6 bg-slate-50 border border-slate-200 rounded-xl p-5 shadow-sm">
+                <div className="flex flex-col md:flex-row md:items-center justify-between gap-3 mb-4">
+                  <div className="flex items-start gap-2.5">
+                    <div className="p-2 bg-blue-100 rounded-lg text-blue-700 shrink-0 mt-0.5">
+                      <Database size={18} />
+                    </div>
+                    <div>
+                      <h3 className="text-sm font-bold text-slate-800">
+                        Saúde do Banco de Dados e Backup de Segurança
+                      </h3>
+                      <p className="text-xs text-slate-600 mt-0.5">
+                        Gere uma cópia completa (ZIP com anexos ou JSON instantâneo) e confira a integridade dos CPFs e registros da base ativa.
+                      </p>
+                      {lastBackupAt && (
+                        <p className="text-[11px] text-emerald-700 font-medium mt-1 tabular-nums">
+                          Último backup baixado neste dispositivo:{" "}
+                          {new Date(lastBackupAt).toLocaleString("pt-BR")}
+                        </p>
+                      )}
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      disabled={isBackingUpJson || isBackingUp}
+                      onClick={() => void handleDownloadBackup("json")}
+                      className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 disabled:opacity-60 text-slate-800 text-xs font-semibold transition-colors"
+                      title="Baixar cópia leve e imediata de todos os clientes, parcelas e configurações em JSON"
+                    >
+                      <FileText size={14} className="text-blue-600" />
+                      {isBackingUpJson ? "Gerando JSON..." : "Backup Rápido (JSON)"}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isBackingUp || isBackingUpJson}
+                      onClick={() => void handleDownloadBackup("zip")}
+                      className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white text-xs font-semibold transition-colors"
+                      title="Baixar arquivo ZIP completo com banco de dados, relatório HTML e anexos"
+                    >
+                      <Download size={14} />
+                      {isBackingUp ? "Gerando ZIP..." : "Backup Completo (ZIP)"}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isCheckingDbHealth}
+                      onClick={() => void handleCheckDbHealth()}
+                      className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-slate-800 hover:bg-slate-900 disabled:opacity-60 text-white text-xs font-semibold transition-colors"
+                    >
+                      <RefreshCw
+                        size={14}
+                        className={isCheckingDbHealth ? "animate-spin" : ""}
+                      />
+                      {isCheckingDbHealth ? "Verificando..." : "Verificar Integridade"}
+                    </button>
+                  </div>
+                </div>
+
+                {dbHealthReport && (
+                  <div className="bg-white border border-slate-200 rounded-lg p-4 space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2 pb-2.5 border-b border-slate-100">
+                      <div className="flex items-center gap-2 text-xs font-bold text-slate-800">
+                        {dbHealthReport.ok ? (
+                          <CheckCircle2 size={16} className="text-emerald-600" />
+                        ) : (
+                          <AlertTriangle size={16} className="text-amber-600" />
+                        )}
+                        <span>
+                          {dbHealthReport.ok
+                            ? "Integridade aprovada: base consistente e pronta para uso"
+                            : "Atenção: foram encontrados pontos para revisar na base"}
+                        </span>
+                      </div>
+                      <span className="text-[11px] text-slate-500 tabular-nums">
+                        {dbHealthReport.dbLabel} ·{" "}
+                        {new Date(dbHealthReport.checkedAt).toLocaleTimeString("pt-BR")}
+                      </span>
+                    </div>
+
+                    <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5">
+                      <div className="p-2.5 rounded-lg bg-slate-50 border border-slate-200">
+                        <div className="text-[11px] text-slate-500">Clientes</div>
+                        <div className="text-base font-bold text-slate-800 tabular-nums">
+                          {dbHealthReport.counts.clients}
+                        </div>
+                      </div>
+                      <div className="p-2.5 rounded-lg bg-slate-50 border border-slate-200">
+                        <div className="text-[11px] text-slate-500">Empréstimos Ativos</div>
+                        <div className="text-base font-bold text-emerald-700 tabular-nums">
+                          {dbHealthReport.counts.activeLoans}
+                        </div>
+                      </div>
+                      <div className="p-2.5 rounded-lg bg-slate-50 border border-slate-200">
+                        <div className="text-[11px] text-slate-500">Em Análise</div>
+                        <div className="text-base font-bold text-amber-700 tabular-nums">
+                          {dbHealthReport.counts.pendingRequests}
+                        </div>
+                      </div>
+                      <div className="p-2.5 rounded-lg bg-slate-50 border border-slate-200">
+                        <div className="text-[11px] text-slate-500">Produtos</div>
+                        <div className="text-base font-bold text-slate-800 tabular-nums">
+                          {dbHealthReport.counts.produtos}
+                        </div>
+                      </div>
+                      <div className="p-2.5 rounded-lg bg-slate-50 border border-slate-200">
+                        <div className="text-[11px] text-slate-500">Conversas Chat</div>
+                        <div className="text-base font-bold text-slate-800 tabular-nums">
+                          {dbHealthReport.counts.chats}
+                        </div>
+                      </div>
+                      <div className="p-2.5 rounded-lg bg-slate-50 border border-slate-200">
+                        <div className="text-[11px] text-slate-500">Fila WhatsApp</div>
+                        <div className="text-base font-bold text-slate-800 tabular-nums">
+                          {dbHealthReport.counts.scheduleLogs}
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-4 text-xs pt-1">
+                      <span
+                        className={
+                          dbHealthReport.integrity.duplicateCpfCount === 0
+                            ? "text-emerald-700 font-medium"
+                            : "text-amber-800 font-semibold"
+                        }
+                      >
+                        CPFs duplicados: {dbHealthReport.integrity.duplicateCpfCount}
+                      </span>
+                      <span
+                        className={
+                          dbHealthReport.integrity.missingCpfCount === 0
+                            ? "text-emerald-700 font-medium"
+                            : "text-amber-800 font-semibold"
+                        }
+                      >
+                        Cadastros sem CPF válido: {dbHealthReport.integrity.missingCpfCount}
+                      </span>
+                      <span
+                        className={
+                          dbHealthReport.settingsReadable
+                            ? "text-emerald-700 font-medium"
+                            : "text-red-600 font-semibold"
+                        }
+                      >
+                        Configurações: {dbHealthReport.settingsReadable ? "OK" : "Falha na leitura"}
+                      </span>
+                    </div>
+
+                    {dbHealthReport.integrity.duplicateCpfs.length > 0 && (
+                      <div className="p-2.5 rounded-lg bg-amber-50 border border-amber-200 text-xs text-amber-900">
+                        <div className="font-semibold mb-1">CPFs com mais de uma ficha:</div>
+                        <ul className="list-disc list-inside space-y-0.5">
+                          {dbHealthReport.integrity.duplicateCpfs.map((dup) => (
+                            <li key={dup.cpf}>
+                              CPF {dup.cpf}: {dup.names.join(" · ")}
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
                     )}
                   </div>
                 )}
@@ -20192,6 +20785,20 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                 const registeredClientsCount = clients.filter(
                   (c) => c.id !== "admin-transactions",
                 ).length;
+                const effectiveLimit =
+                  clientesPageSize === "all"
+                    ? displayedClients.length
+                    : clientesVisibleCount;
+                const paginatedClients = displayedClients.slice(
+                  0,
+                  effectiveLimit,
+                );
+                const remainingClientsCount = Math.max(
+                  0,
+                  displayedClients.length - paginatedClients.length,
+                );
+                const loadMoreStep =
+                  typeof clientesPageSize === "number" ? clientesPageSize : 25;
 
                 return (
                   <>
@@ -20216,13 +20823,18 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                         </button>
                       </div>
                     )}
-                    <div className="px-6 py-3 bg-slate-50/80 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
+                    <div className="px-4 sm:px-6 py-3 bg-slate-50/80 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
                       <div
                         data-testid="clients-search-count"
                         className="text-xs font-medium text-slate-600"
                       >
                         {displayedClients.length === registeredClientsCount ? (
                           <span>
+                            Mostrando{" "}
+                            <strong className="text-slate-800">
+                              {paginatedClients.length}
+                            </strong>{" "}
+                            de{" "}
                             <strong className="text-slate-800">
                               {registeredClientsCount}
                             </strong>{" "}
@@ -20232,203 +20844,197 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                           </span>
                         ) : (
                           <span>
-                            Exibindo{" "}
+                            Mostrando{" "}
                             <strong className="text-slate-800">
-                              {displayedClients.length}
+                              {paginatedClients.length}
                             </strong>{" "}
                             de{" "}
                             <strong className="text-slate-800">
-                              {registeredClientsCount}
+                              {displayedClients.length}
                             </strong>{" "}
-                            clientes cadastrados
+                            filtrado(s) ({registeredClientsCount} no total)
                           </span>
                         )}
                       </div>
-                      <button
-                        type="button"
-                        data-testid="export-clients-xlsx-btn"
-                        disabled={registeredClientsCount === 0}
-                        onClick={async () => {
-                          try {
-                            const { exportClientsToExcel } = await import("./utils/clientsExcelExport");
-                            const exportedCount = exportClientsToExcel(clients, {
-                              taxaAtrasoDia: adminSettings.taxaAtrasoDia,
-                              getClientStatusLabel: (c) =>
-                                getStatusDisplay(getClientStatus(c)).label,
-                              getClientMaxDiasAtraso,
-                            });
-                            if (exportedCount === 0) {
-                              toast.info(
-                                "Não há clientes cadastrados para exportar.",
-                              );
-                            } else {
-                              toast.success(
-                                `${exportedCount} cliente(s) exportado(s) para Excel (XLSX).`,
+                      <div className="flex flex-wrap items-center gap-2">
+                        <div className="inline-flex items-center gap-1.5 text-xs text-slate-600 bg-white border border-slate-200 rounded-lg px-2 py-1">
+                          <span className="font-medium">Por vez:</span>
+                          {([25, 50, 100, "all"] as const).map((sz) => (
+                            <button
+                              key={String(sz)}
+                              type="button"
+                              onClick={() => {
+                                setClientesPageSize(sz);
+                                safeStorageSet(
+                                  "gm_clientes_page_size",
+                                  String(sz),
+                                );
+                              }}
+                              className={`px-2 py-0.5 rounded-md font-semibold transition-colors ${
+                                clientesPageSize === sz
+                                  ? "bg-slate-800 text-white"
+                                  : "text-slate-600 hover:bg-slate-100"
+                              }`}
+                            >
+                              {sz === "all" ? "Todos" : sz}
+                            </button>
+                          ))}
+                        </div>
+                        <button
+                          type="button"
+                          data-testid="export-clients-xlsx-btn"
+                          disabled={registeredClientsCount === 0}
+                          onClick={async () => {
+                            try {
+                              const { exportClientsToExcel } = await import("./utils/clientsExcelExport");
+                              const exportedCount = exportClientsToExcel(clients, {
+                                taxaAtrasoDia: adminSettings.taxaAtrasoDia,
+                                getClientStatusLabel: (c) =>
+                                  getStatusDisplay(getClientStatus(c)).label,
+                                getClientMaxDiasAtraso,
+                              });
+                              if (exportedCount === 0) {
+                                toast.info(
+                                  "Não há clientes cadastrados para exportar.",
+                                );
+                              } else {
+                                toast.success(
+                                  `${exportedCount} cliente(s) exportado(s) para Excel (XLSX).`,
+                                );
+                              }
+                            } catch (err) {
+                              console.error("Erro ao exportar Excel:", err);
+                              toast.error(
+                                "Não foi possível gerar o arquivo Excel.",
                               );
                             }
-                          } catch (err) {
-                            console.error("Erro ao exportar Excel:", err);
-                            toast.error(
-                              "Não foi possível gerar o arquivo Excel.",
-                            );
-                          }
-                        }}
-                        title="Exportar lista completa de clientes cadastrados para Excel (XLSX)"
-                        className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold shadow-sm transition-colors disabled:opacity-50 disabled:cursor-not-allowed whitespace-nowrap shrink-0"
-                      >
-                        <FileSpreadsheet size={16} />
-                        <span>Exportar Excel (XLSX)</span>
-                      </button>
+                          }}
+                          title="Exportar lista completa de clientes cadastrados para Excel (XLSX)"
+                          className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold shadow-sm transition-colors disabled:opacity-50 disabled:cursor-not-allowed whitespace-nowrap shrink-0"
+                        >
+                          <FileSpreadsheet size={16} />
+                          <span>Exportar Excel (XLSX)</span>
+                        </button>
+                      </div>
                     </div>
                     {displayedClients.length > 0 ? (
-                  <div className="overflow-x-auto">
-                    <table className="w-full text-left border-collapse">
-                      <thead>
-                        <tr className="bg-slate-50 border-b border-slate-200">
-                          <th className="py-4 px-6 font-semibold text-slate-700">
-                            Status
-                          </th>
-                          <th className="py-4 px-6 font-semibold text-slate-700">
-                            Nome do Cliente
-                          </th>
-                          <th className="py-4 px-6 font-semibold text-slate-700">
-                            CPF
-                          </th>
-                          <th className="py-4 px-6 font-semibold text-slate-700">
-                            Telefone
-                          </th>
-                          <th className="py-4 px-6 font-semibold text-slate-700">
-                            Valor total a pagar
-                          </th>
-                          <th className="py-4 px-6 font-semibold text-slate-700">
-                            Data de Cadastro
-                          </th>
-                          <th className="py-4 px-6 font-semibold text-slate-700">
-                            Documentos
-                          </th>
-                          <th className="py-4 px-6 font-semibold text-slate-700 text-right">
-                            Ações
-                          </th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {displayedClients.map((client) => {
-                          const status = getClientStatus(client);
-                          const statusDisplay = getStatusDisplay(status);
-                          return (
-                            <tr
-                              key={client.id}
-                              className="border-b border-slate-100 hover:bg-slate-50 transition-colors"
-                            >
-                              <td className="py-4 px-6">
-                                <span
-                                  className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium ${statusDisplay.color} ${statusDisplay.text}`}
-                                >
-                                  {statusDisplay.label}
-                                </span>
-                              </td>
-                              <td className="py-4 px-6 font-medium text-slate-800">
-                                <div className="flex items-center gap-2">
-                                  <span>{client.nomeCompleto}</span>
-                                  {(() => {
-                                    const d = client.dataCadastro
-                                      ? client.dataCadastro.includes("T")
-                                        ? client.dataCadastro.split("T")[0]
-                                        : client.dataCadastro
-                                      : "";
-                                    const isViewed =
-                                      viewedFichas.includes(client.id) ||
-                                      !!client.fichaVisualizada;
-                                    if (d === getLocalISODate() && !isViewed) {
-                                      return (
-                                        <span className="bg-emerald-100 text-emerald-800 border border-emerald-300 px-2 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wider whitespace-nowrap">
-                                          Nova Ficha
+                      <>
+                        {/* Mobile Cards View (Zero horizontal scroll on phones) */}
+                        <div className="md:hidden divide-y divide-slate-200">
+                          {paginatedClients.map((client) => {
+                            const status = getClientStatus(client);
+                            const statusDisplay = getStatusDisplay(status);
+                            const diasAtraso = getClientMaxDiasAtraso(client);
+                            const upd = evaluateClientDataUpdateStatus(
+                              client,
+                              pushConfig.clientDataUpdateMonths || 3,
+                            );
+                            const dCad = client.dataCadastro
+                              ? client.dataCadastro.includes("T")
+                                ? client.dataCadastro.split("T")[0]
+                                : client.dataCadastro
+                              : "";
+                            const isViewed =
+                              viewedFichas.includes(client.id) ||
+                              !!client.fichaVisualizada;
+                            const isNovaFicha = dCad === getLocalISODate() && !isViewed;
+                            const hasPendingSim = Boolean(
+                              client.simulacoes?.some(
+                                (s: any) => s.status === "pendente",
+                              ),
+                            );
+                            const totalAPagar = (
+                              client.simulacoes ||
+                              (client.simulacao ? [client.simulacao] : [])
+                            )
+                              .filter(isSimulacaoAtiva)
+                              .reduce(
+                                (acc: number, sim: any) =>
+                                  acc + calcularTotalAPagarAtualizado(sim),
+                                0,
+                              );
+                            return (
+                              <div
+                                key={client.id}
+                                className="p-4 bg-white space-y-3"
+                              >
+                                <div className="flex items-start justify-between gap-2">
+                                  <div className="min-w-0">
+                                    <h3 className="font-bold text-slate-800 text-base leading-snug break-words">
+                                      {client.nomeCompleto}
+                                    </h3>
+                                    <p className="text-xs text-slate-500 mt-0.5 tabular-nums">
+                                      CPF: {client.cpf || "-"} · {client.telefone || "Sem telefone"}
+                                    </p>
+                                  </div>
+                                  <span
+                                    className={`inline-flex items-center px-2 py-0.5 rounded-md text-[11px] font-semibold shrink-0 ${statusDisplay.color} ${statusDisplay.text}`}
+                                  >
+                                    {statusDisplay.label}
+                                  </span>
+                                </div>
+
+                                {(isNovaFicha ||
+                                  hasPendingSim ||
+                                  status === "congeladas" ||
+                                  diasAtraso > 0 ||
+                                  upd?.isDue) && (
+                                  <div className="flex flex-wrap gap-1.5">
+                                    {isNovaFicha && (
+                                      <span className="bg-emerald-100 text-emerald-800 border border-emerald-300 px-2 py-0.5 rounded-md text-[10px] font-bold uppercase">
+                                        Nova Ficha
+                                      </span>
+                                    )}
+                                    {hasPendingSim && (
+                                      <span className="bg-yellow-100 text-yellow-800 px-2 py-0.5 rounded-md text-[11px] font-semibold">
+                                        Análise Pendente
+                                      </span>
+                                    )}
+                                    {status === "congeladas" ? (
+                                      <span className="bg-blue-100 text-blue-700 px-2 py-0.5 rounded-md text-[11px] font-bold">
+                                        Congeladas{diasAtraso > 0 ? ` (${diasAtraso.toString().padStart(2, "0")}d)` : ""}
+                                      </span>
+                                    ) : (
+                                      diasAtraso > 0 && (
+                                        <span className="bg-rose-100 text-rose-700 px-2 py-0.5 rounded-md text-[11px] font-bold">
+                                          Atraso {diasAtraso.toString().padStart(2, "0")} {diasAtraso === 1 ? "dia" : "dias"}
                                         </span>
-                                      );
-                                    }
-                                    return null;
-                                  })()}
-                                  {client.simulacoes?.some(
-                                    (s: any) => s.status === "pendente",
-                                  ) && (
-                                    <span className="bg-yellow-100 text-yellow-700 px-2 py-0.5 rounded-full text-xs font-medium whitespace-nowrap">
-                                      Análise Pendente
-                                    </span>
-                                  )}
-                                  {(() => {
-                                    const diasAtraso =
-                                      getClientMaxDiasAtraso(client);
-                                    if (status === "congeladas") {
-                                      return (
-                                        <span className="bg-blue-100 text-blue-700 px-2 py-0.5 rounded-full text-xs font-bold whitespace-nowrap">
-                                          ❄️ Congeladas{diasAtraso > 0 ? ` (${diasAtraso.toString().padStart(2, "0")}d)` : ""}
-                                        </span>
-                                      );
-                                    } else if (diasAtraso > 0) {
-                                      return (
-                                        <span className="bg-rose-100 text-rose-700 px-2 py-0.5 rounded-full text-xs font-bold whitespace-nowrap">
-                                          Atraso{" "}
-                                          {diasAtraso
-                                            .toString()
-                                            .padStart(2, "0")}{" "}
-                                          {diasAtraso === 1 ? "dia" : "dias"}
-                                        </span>
-                                      );
-                                    }
-                                    return null;
-                                  })()}
-                                  {(() => {
-                                    const upd = evaluateClientDataUpdateStatus(
-                                      client,
-                                      pushConfig.clientDataUpdateMonths || 3,
-                                    );
-                                    if (!upd?.isDue) return null;
-                                    return (
-                                      <span
-                                        className="bg-indigo-100 text-indigo-800 border border-indigo-200 px-2 py-0.5 rounded-full text-[11px] font-bold whitespace-nowrap"
-                                        title={`Cadastro/última atualização em ${upd.referenceDateBR}. Lembrete venceu em ${upd.nextDueBR}.`}
-                                      >
+                                      )
+                                    )}
+                                    {upd?.isDue && (
+                                      <span className="bg-indigo-100 text-indigo-800 border border-indigo-200 px-2 py-0.5 rounded-md text-[11px] font-bold">
                                         Recadastro ({upd.intervalMonths}m)
                                       </span>
-                                    );
-                                  })()}
-                                </div>
-                              </td>
-                              <td className="py-4 px-6 text-slate-600">
-                                {client.cpf}
-                              </td>
-                              <td className="py-4 px-6 text-slate-600">
-                                {client.telefone}
-                              </td>
-                              <td className="py-4 px-6 font-semibold text-slate-800">
-                                {formatCurrency(
-                                  (
-                                    client.simulacoes ||
-                                    (client.simulacao ? [client.simulacao] : [])
-                                  )
-                                    .filter(isSimulacaoAtiva)
-                                    .reduce(
-                                      (acc: number, sim: any) =>
-                                        acc +
-                                        calcularTotalAPagarAtualizado(sim),
-                                      0,
-                                    ),
+                                    )}
+                                  </div>
                                 )}
-                              </td>
-                              <td className="py-4 px-6 text-slate-600">
-                                {client.dataCadastro}
-                              </td>
-                              <td className="py-4 px-6">
-                                <span className="inline-flex items-center gap-1 bg-indigo-50 text-indigo-700 px-2.5 py-1 rounded-full text-xs font-medium">
-                                  <ImageIcon size={14} />
-                                  {client.arquivos?.length || 0} arquivos
-                                </span>
-                              </td>
-                              <td className="py-4 px-6 text-right">
-                                <div className="flex items-center justify-end gap-3">
+
+                                <div className="grid grid-cols-3 gap-2 text-xs bg-slate-50 border border-slate-200 rounded-lg p-2.5">
+                                  <div>
+                                    <span className="block text-[10px] text-slate-500">Total a pagar</span>
+                                    <span className="font-bold text-slate-800 tabular-nums">
+                                      {formatCurrency(totalAPagar)}
+                                    </span>
+                                  </div>
+                                  <div>
+                                    <span className="block text-[10px] text-slate-500">Cadastro</span>
+                                    <span className="font-medium text-slate-700 tabular-nums">
+                                      {client.dataCadastro || "-"}
+                                    </span>
+                                  </div>
+                                  <div>
+                                    <span className="block text-[10px] text-slate-500">Anexos</span>
+                                    <span className="font-medium text-indigo-700">
+                                      {client.arquivos?.length || 0} arq.
+                                    </span>
+                                  </div>
+                                </div>
+
+                                <div className="flex items-center gap-2 pt-0.5">
                                   <button
+                                    type="button"
                                     onClick={() => handleSelectClient(client)}
-                                    className="text-indigo-600 hover:text-indigo-900 font-medium text-sm"
+                                    className="flex-1 py-2 px-3 rounded-lg bg-slate-800 hover:bg-slate-900 text-white text-xs font-semibold text-center transition-colors"
                                   >
                                     Ver Detalhes
                                   </button>
@@ -20446,20 +21052,221 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                                           handleDeleteClient(client.id),
                                       })
                                     }
-                                    className="text-red-500 hover:text-red-700 p-1 rounded-full hover:bg-red-50 transition-colors"
+                                    className="p-2 rounded-lg border border-red-200 bg-red-50 text-red-600 hover:bg-red-100 transition-colors"
                                     title="Excluir cliente"
                                   >
-                                    <Trash2 size={18} />
+                                    <Trash2 size={16} />
                                   </button>
                                 </div>
-                              </td>
-                            </tr>
-                          );
-                        })}
-                      </tbody>
-                    </table>
-                  </div>
-                ) : (
+                              </div>
+                            );
+                          })}
+                        </div>
+
+                        {/* Desktop Table View */}
+                        <div className="hidden md:block overflow-x-auto">
+                          <table className="w-full text-left border-collapse">
+                            <thead>
+                              <tr className="bg-slate-50 border-b border-slate-200">
+                                <th className="py-4 px-6 font-semibold text-slate-700">
+                                  Status
+                                </th>
+                                <th className="py-4 px-6 font-semibold text-slate-700">
+                                  Nome do Cliente
+                                </th>
+                                <th className="py-4 px-6 font-semibold text-slate-700">
+                                  CPF
+                                </th>
+                                <th className="py-4 px-6 font-semibold text-slate-700">
+                                  Telefone
+                                </th>
+                                <th className="py-4 px-6 font-semibold text-slate-700">
+                                  Valor total a pagar
+                                </th>
+                                <th className="py-4 px-6 font-semibold text-slate-700">
+                                  Data de Cadastro
+                                </th>
+                                <th className="py-4 px-6 font-semibold text-slate-700">
+                                  Documentos
+                                </th>
+                                <th className="py-4 px-6 font-semibold text-slate-700 text-right">
+                                  Ações
+                                </th>
+                              </tr>
+                            </thead>
+                            <tbody>
+                              {paginatedClients.map((client) => {
+                                const status = getClientStatus(client);
+                                const statusDisplay = getStatusDisplay(status);
+                                const diasAtraso = getClientMaxDiasAtraso(client);
+                                const upd = evaluateClientDataUpdateStatus(
+                                  client,
+                                  pushConfig.clientDataUpdateMonths || 3,
+                                );
+                                return (
+                                  <tr
+                                    key={client.id}
+                                    className="border-b border-slate-100 hover:bg-slate-50 transition-colors"
+                                  >
+                                    <td className="py-4 px-6">
+                                      <span
+                                        className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium ${statusDisplay.color} ${statusDisplay.text}`}
+                                      >
+                                        {statusDisplay.label}
+                                      </span>
+                                    </td>
+                                    <td className="py-4 px-6 font-medium text-slate-800">
+                                      <div className="flex items-center gap-2">
+                                        <span>{client.nomeCompleto}</span>
+                                        {(() => {
+                                          const d = client.dataCadastro
+                                            ? client.dataCadastro.includes("T")
+                                              ? client.dataCadastro.split("T")[0]
+                                              : client.dataCadastro
+                                            : "";
+                                          const isViewed =
+                                            viewedFichas.includes(client.id) ||
+                                            !!client.fichaVisualizada;
+                                          if (d === getLocalISODate() && !isViewed) {
+                                            return (
+                                              <span className="bg-emerald-100 text-emerald-800 border border-emerald-300 px-2 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wider whitespace-nowrap">
+                                                Nova Ficha
+                                              </span>
+                                            );
+                                          }
+                                          return null;
+                                        })()}
+                                        {client.simulacoes?.some(
+                                          (s: any) => s.status === "pendente",
+                                        ) && (
+                                          <span className="bg-yellow-100 text-yellow-700 px-2 py-0.5 rounded-full text-xs font-medium whitespace-nowrap">
+                                            Análise Pendente
+                                          </span>
+                                        )}
+                                        {status === "congeladas" ? (
+                                          <span className="bg-blue-100 text-blue-700 px-2 py-0.5 rounded-full text-xs font-bold whitespace-nowrap">
+                                            ❄️ Congeladas{diasAtraso > 0 ? ` (${diasAtraso.toString().padStart(2, "0")}d)` : ""}
+                                          </span>
+                                        ) : diasAtraso > 0 ? (
+                                          <span className="bg-rose-100 text-rose-700 px-2 py-0.5 rounded-full text-xs font-bold whitespace-nowrap">
+                                            Atraso{" "}
+                                            {diasAtraso
+                                              .toString()
+                                              .padStart(2, "0")}{" "}
+                                            {diasAtraso === 1 ? "dia" : "dias"}
+                                          </span>
+                                        ) : null}
+                                        {upd?.isDue && (
+                                          <span
+                                            className="bg-indigo-100 text-indigo-800 border border-indigo-200 px-2 py-0.5 rounded-full text-[11px] font-bold whitespace-nowrap"
+                                            title={`Cadastro/última atualização em ${upd.referenceDateBR}. Lembrete venceu em ${upd.nextDueBR}.`}
+                                          >
+                                            Recadastro ({upd.intervalMonths}m)
+                                          </span>
+                                        )}
+                                      </div>
+                                    </td>
+                                    <td className="py-4 px-6 text-slate-600">
+                                      {client.cpf}
+                                    </td>
+                                    <td className="py-4 px-6 text-slate-600">
+                                      {client.telefone}
+                                    </td>
+                                    <td className="py-4 px-6 font-semibold text-slate-800">
+                                      {formatCurrency(
+                                        (
+                                          client.simulacoes ||
+                                          (client.simulacao ? [client.simulacao] : [])
+                                        )
+                                          .filter(isSimulacaoAtiva)
+                                          .reduce(
+                                            (acc: number, sim: any) =>
+                                              acc +
+                                              calcularTotalAPagarAtualizado(sim),
+                                            0,
+                                          ),
+                                      )}
+                                    </td>
+                                    <td className="py-4 px-6 text-slate-600">
+                                      {client.dataCadastro}
+                                    </td>
+                                    <td className="py-4 px-6">
+                                      <span className="inline-flex items-center gap-1 bg-indigo-50 text-indigo-700 px-2.5 py-1 rounded-full text-xs font-medium">
+                                        <ImageIcon size={14} />
+                                        {client.arquivos?.length || 0} arquivos
+                                      </span>
+                                    </td>
+                                    <td className="py-4 px-6 text-right">
+                                      <div className="flex items-center justify-end gap-3">
+                                        <button
+                                          onClick={() => handleSelectClient(client)}
+                                          className="text-indigo-600 hover:text-indigo-900 font-medium text-sm"
+                                        >
+                                          Ver Detalhes
+                                        </button>
+                                        <button
+                                          type="button"
+                                          onClick={() =>
+                                            setConfirmModal({
+                                              isOpen: true,
+                                              title: "Excluir Cliente",
+                                              message: "Deseja fazer isso mesmo?",
+                                              confirmText: "Sim",
+                                              cancelText: "Não",
+                                              type: "danger",
+                                              onConfirm: () =>
+                                                handleDeleteClient(client.id),
+                                            })
+                                          }
+                                          className="text-red-500 hover:text-red-700 p-1 rounded-full hover:bg-red-50 transition-colors"
+                                          title="Excluir cliente"
+                                        >
+                                          <Trash2 size={18} />
+                                        </button>
+                                      </div>
+                                    </td>
+                                  </tr>
+                                );
+                              })}
+                            </tbody>
+                          </table>
+                        </div>
+
+                        {remainingClientsCount > 0 && (
+                          <div className="px-4 sm:px-6 py-4 bg-slate-50 border-t border-slate-200 flex flex-col sm:flex-row items-center justify-between gap-3">
+                            <span className="text-xs text-slate-600 font-medium tabular-nums">
+                              Exibindo <strong>{paginatedClients.length}</strong> de{" "}
+                              <strong>{displayedClients.length}</strong> clientes ({remainingClientsCount} restante{remainingClientsCount === 1 ? "" : "s"})
+                            </span>
+                            <div className="flex flex-wrap items-center gap-2">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setClientesVisibleCount((prev) =>
+                                    prev + loadMoreStep,
+                                  )
+                                }
+                                className="px-4 py-2 rounded-lg bg-slate-800 hover:bg-slate-900 text-white text-xs font-semibold transition-colors"
+                              >
+                                Carregar mais{" "}
+                                {Math.min(loadMoreStep, remainingClientsCount)}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setClientesVisibleCount(
+                                    displayedClients.length,
+                                  )
+                                }
+                                className="px-3.5 py-2 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 text-slate-700 text-xs font-semibold transition-colors"
+                              >
+                                Exibir todos ({displayedClients.length})
+                              </button>
+                            </div>
+                          </div>
+                        )}
+                      </>
+                    ) : (
                   <div className="p-12 text-center flex flex-col items-center justify-center">
                     <Users size={64} className="text-slate-300 mb-4" />
                     <h3 className="text-xl font-medium text-slate-700 mb-2">
@@ -21367,6 +22174,13 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                                 ? "Envio Automático via API/Webhook"
                                 : "Fila WhatsApp Business"}
                             </span>
+                            {autoCfg.enabled &&
+                              autoCfg.modoEnvio === "webhook_api" &&
+                              !autoCfg.webhookUrl && (
+                                <span className="px-2 py-0.5 rounded-md text-[11px] font-bold bg-amber-100 text-amber-900 border border-amber-300">
+                                  Configure a URL do Webhook em Configurações
+                                </span>
+                              )}
                             {(() => {
                               const bhCheck = shouldBlockByBusinessHours(
                                 adminSettings.businessHoursConfig,
@@ -21585,6 +22399,36 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                                 </button>
                               )
                             )}
+
+                            {pendingForDispatch.length > 0 &&
+                              autoCfg.modoEnvio === "webhook_api" &&
+                              Boolean(autoCfg.webhookUrl) && (
+                                <button
+                                  type="button"
+                                  disabled={isBulkProcessingWaSchedule !== null}
+                                  onClick={() =>
+                                    handleBulkDispatchWaSchedulePending(
+                                      pendingForDispatch,
+                                    )
+                                  }
+                                  className="inline-flex items-center justify-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold text-white bg-emerald-700 hover:bg-emerald-800 disabled:opacity-60 rounded-lg transition-colors shadow-xs"
+                                  title="Disparar todas as notificações pendentes automaticamente pela API configurada"
+                                >
+                                  <Send
+                                    size={13}
+                                    className={
+                                      isBulkProcessingWaSchedule ===
+                                      "dispatch_pending"
+                                        ? "animate-pulse"
+                                        : ""
+                                    }
+                                  />
+                                  {isBulkProcessingWaSchedule ===
+                                  "dispatch_pending"
+                                    ? "Disparando via API..."
+                                    : `Disparar via API (${pendingForDispatch.length})`}
+                                </button>
+                              )}
 
                             {pendingForDispatch.length > 0 && (
                               <button

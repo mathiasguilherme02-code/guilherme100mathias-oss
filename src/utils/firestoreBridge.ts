@@ -34,6 +34,82 @@ function getNativeFetch(): typeof window.fetch {
   return capturedNativeFetch;
 }
 
+export type BackendEngineType =
+  | 'cloudsql'
+  | 'firestore_server'
+  | 'firestore_fallback'
+  | 'local'
+  | 'checking';
+
+export interface BackendConnectionInfo {
+  engine: BackendEngineType;
+  dbLabel: string;
+  environment: 'preview' | 'published' | 'local';
+  environmentLabel: string;
+  hasServerDb: boolean;
+  isFallback: boolean;
+  buildId: string;
+  checkedAt: number;
+}
+
+function detectClientEnvironment(): {
+  environment: 'preview' | 'published' | 'local';
+  environmentLabel: string;
+} {
+  if (typeof window === 'undefined') {
+    return { environment: 'local', environmentLabel: 'Servidor' };
+  }
+  const hostname = window.location.hostname || '';
+  if (hostname.startsWith('ais-dev-')) {
+    return { environment: 'preview', environmentLabel: 'Pré-visualização' };
+  }
+  if (hostname === 'localhost' || hostname === '127.0.0.1') {
+    return { environment: 'local', environmentLabel: 'Local' };
+  }
+  return { environment: 'published', environmentLabel: 'Link Publicado' };
+}
+
+let cachedConnectionInfo: BackendConnectionInfo | null = null;
+
+function buildFallbackConnectionInfo(buildId = ''): BackendConnectionInfo {
+  const envInfo = detectClientEnvironment();
+  return {
+    engine: 'firestore_fallback',
+    dbLabel: 'Firestore (gmemprestimo-69965)',
+    ...envInfo,
+    hasServerDb: false,
+    isFallback: true,
+    buildId,
+    checkedAt: Date.now(),
+  };
+}
+
+function buildServerConnectionInfo(
+  serverEngine: string | undefined,
+  serverLabel: string | undefined,
+  buildId = '',
+): BackendConnectionInfo {
+  const envInfo = detectClientEnvironment();
+  const isCloudSql = serverEngine !== 'firestore' && serverEngine !== 'local';
+  const engine: BackendEngineType =
+    serverEngine === 'firestore'
+      ? 'firestore_server'
+      : serverEngine === 'local'
+        ? 'local'
+        : 'cloudsql';
+  return {
+    engine,
+    dbLabel:
+      serverLabel ||
+      (isCloudSql ? 'Cloud SQL (Principal)' : 'Firestore (Servidor)'),
+    ...envInfo,
+    hasServerDb: true,
+    isFallback: false,
+    buildId,
+    checkedAt: Date.now(),
+  };
+}
+
 function readCachedSysinfoFromSession(): boolean | null {
   try {
     const raw = window.sessionStorage?.getItem(SYSINFO_SESSION_KEY);
@@ -47,18 +123,32 @@ function readCachedSysinfoFromSession(): boolean | null {
     ) {
       cachedHasServerDb = true;
       lastSysinfoCheckAt = parsed.ts;
+      cachedConnectionInfo = buildServerConnectionInfo(
+        parsed.engine,
+        parsed.dbLabel,
+        parsed.buildId || '',
+      );
       return true;
     }
   } catch {}
   return null;
 }
 
-function writeCachedSysinfoToSession(hasDb: boolean) {
+function writeCachedSysinfoToSession(
+  hasDb: boolean,
+  meta?: { engine?: string; dbLabel?: string; buildId?: string },
+) {
   try {
     if (hasDb) {
       window.sessionStorage?.setItem(
         SYSINFO_SESSION_KEY,
-        JSON.stringify({ hasDb: true, ts: Date.now() }),
+        JSON.stringify({
+          hasDb: true,
+          engine: meta?.engine || 'cloudsql',
+          dbLabel: meta?.dbLabel || 'Cloud SQL (Principal)',
+          buildId: meta?.buildId || '',
+          ts: Date.now(),
+        }),
       );
     } else {
       window.sessionStorage?.removeItem(SYSINFO_SESSION_KEY);
@@ -66,36 +156,54 @@ function writeCachedSysinfoToSession(hasDb: boolean) {
   } catch {}
 }
 
-async function probeServerDbOnce(): Promise<'server' | 'fallback' | 'unknown'> {
+type SysinfoProbeResult =
+  | { status: 'server'; engine?: string; dbLabel?: string; buildId?: string }
+  | { status: 'fallback'; buildId?: string }
+  | { status: 'unknown' };
+
+async function probeServerDbOnce(): Promise<SysinfoProbeResult> {
   const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
   const timer = controller ? setTimeout(() => controller.abort(), SYSINFO_PROBE_TIMEOUT_MS) : null;
   try {
-    const res = await getNativeFetch()('/api/sysinfo', {
+    const res = await getNativeFetch()(`/api/sysinfo?_t=${Date.now()}`, {
       cache: 'no-store',
       ...(controller ? { signal: controller.signal } : {}),
     });
     const contentType = (res.headers.get('content-type') || '').toLowerCase();
     if (res.ok && contentType.includes('application/json')) {
       const data = await res.json();
-      return data?.hasDb ? 'server' : 'fallback';
+      if (data?.hasDb) {
+        return {
+          status: 'server',
+          engine: typeof data.engine === 'string' ? data.engine : 'cloudsql',
+          dbLabel: typeof data.dbLabel === 'string' ? data.dbLabel : 'Cloud SQL (Principal)',
+          buildId: typeof data.buildId === 'string' ? data.buildId : '',
+        };
+      }
+      return {
+        status: 'fallback',
+        buildId: typeof data?.buildId === 'string' ? data.buildId : '',
+      };
     }
-    return 'unknown';
+    return { status: 'unknown' };
   } catch {
-    return 'unknown';
+    return { status: 'unknown' };
   } finally {
     if (timer) clearTimeout(timer);
   }
 }
 
-async function checkHasServerDb(): Promise<boolean> {
+async function checkHasServerDb(forceRefresh = false): Promise<boolean> {
   const now = Date.now();
-  if (cachedHasServerDb === true && now - lastSysinfoCheckAt < SYSINFO_TTL_MS) {
-    return true;
-  }
+  if (!forceRefresh) {
+    if (cachedHasServerDb === true && now - lastSysinfoCheckAt < SYSINFO_TTL_MS) {
+      return true;
+    }
 
-  const sessionCached = readCachedSysinfoFromSession();
-  if (sessionCached === true) {
-    return true;
+    const sessionCached = readCachedSysinfoFromSession();
+    if (sessionCached === true) {
+      return true;
+    }
   }
 
   if (inFlightSysinfoPromise) {
@@ -105,25 +213,34 @@ async function checkHasServerDb(): Promise<boolean> {
   inFlightSysinfoPromise = (async () => {
     try {
       let verdict = await probeServerDbOnce();
-      if (verdict === 'unknown') {
+      if (verdict.status === 'unknown') {
         await new Promise((r) => setTimeout(r, 500));
         verdict = await probeServerDbOnce();
       }
-      if (verdict === 'fallback') {
+      if (verdict.status === 'fallback') {
         cachedHasServerDb = false;
         lastSysinfoCheckAt = Date.now();
+        cachedConnectionInfo = buildFallbackConnectionInfo(verdict.buildId || '');
         writeCachedSysinfoToSession(false);
         return false;
       }
       // On 'server' OR transient 'unknown' timeout/5xx, stay on primary /api/* backend
       // so slow cold starts on another device never split writes into client Firestore.
-      if (verdict === 'server') {
+      if (verdict.status === 'server') {
         cachedHasServerDb = true;
         lastSysinfoCheckAt = Date.now();
-        writeCachedSysinfoToSession(true);
+        cachedConnectionInfo = buildServerConnectionInfo(
+          verdict.engine,
+          verdict.dbLabel,
+          verdict.buildId || '',
+        );
+        writeCachedSysinfoToSession(true, verdict);
       } else {
         cachedHasServerDb = null;
         lastSysinfoCheckAt = 0;
+        if (!cachedConnectionInfo) {
+          cachedConnectionInfo = buildServerConnectionInfo('cloudsql', 'Cloud SQL (Principal)', '');
+        }
       }
       return true;
     } finally {
@@ -132,6 +249,22 @@ async function checkHasServerDb(): Promise<boolean> {
   })();
 
   return inFlightSysinfoPromise;
+}
+
+export async function fetchBackendConnectionInfo(
+  forceRefresh = false,
+): Promise<BackendConnectionInfo> {
+  if (forceRefresh) {
+    cachedHasServerDb = null;
+    lastSysinfoCheckAt = 0;
+  }
+  const hasServer = await checkHasServerDb(forceRefresh);
+  if (cachedConnectionInfo) {
+    return cachedConnectionInfo;
+  }
+  return hasServer
+    ? buildServerConnectionInfo('cloudsql', 'Cloud SQL (Principal)', '')
+    : buildFallbackConnectionInfo('');
 }
 
 export async function apiFetch(

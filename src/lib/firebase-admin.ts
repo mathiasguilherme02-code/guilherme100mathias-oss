@@ -39,18 +39,22 @@ const adminApp = getApps().some((app) => app.name === 'cloudsql-auth')
 export const adminAuth = getAuth(adminApp);
 
 let secondaryAuth: ReturnType<typeof getAuth> | null = null;
-const sa = parseServiceAccountFromEnv();
-if (sa && sa.project_id && sa.project_id !== firebaseConfig.projectId) {
-  const secApp = getApps().some((app) => app.name === 'service-account-auth')
-    ? getApp('service-account-auth')
-    : initializeApp(
-        {
-          credential: cert(sa),
-          projectId: sa.project_id,
-        },
-        'service-account-auth',
-      );
-  secondaryAuth = getAuth(secApp);
+try {
+  const sa = parseServiceAccountFromEnv();
+  if (sa && sa.project_id && sa.project_id !== firebaseConfig.projectId) {
+    const secApp = getApps().some((app) => app.name === 'service-account-auth')
+      ? getApp('service-account-auth')
+      : initializeApp(
+          {
+            credential: cert(sa),
+            projectId: sa.project_id,
+          },
+          'service-account-auth',
+        );
+    secondaryAuth = getAuth(secApp);
+  }
+} catch {
+  secondaryAuth = null;
 }
 
 export const verifyAnyFirebaseIdToken = async (token: string): Promise<DecodedIdToken> => {
