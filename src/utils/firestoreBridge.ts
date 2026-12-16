@@ -66,20 +66,7 @@ function writeCachedSysinfoToSession(hasDb: boolean) {
   } catch {}
 }
 
-function isManagedBackendHost(): boolean {
-  if (typeof window === 'undefined') return false;
-  const host = (window.location.hostname || '').toLowerCase();
-  return (
-    host === 'localhost' ||
-    host === '127.0.0.1' ||
-    host.endsWith('.run.app')
-  );
-}
-
 async function probeServerDbOnce(): Promise<'server' | 'fallback' | 'unknown'> {
-  if (isManagedBackendHost()) {
-    return 'server';
-  }
   const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
   const timer = controller ? setTimeout(() => controller.abort(), SYSINFO_PROBE_TIMEOUT_MS) : null;
   try {
@@ -101,11 +88,6 @@ async function probeServerDbOnce(): Promise<'server' | 'fallback' | 'unknown'> {
 }
 
 async function checkHasServerDb(): Promise<boolean> {
-  if (isManagedBackendHost()) {
-    cachedHasServerDb = true;
-    return true;
-  }
-
   const now = Date.now();
   if (cachedHasServerDb === true && now - lastSysinfoCheckAt < SYSINFO_TTL_MS) {
     return true;
