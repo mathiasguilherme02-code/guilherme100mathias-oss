@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useRef, useMemo, lazy, Suspense } from "react";
 import { toast } from "sonner";
-import { onAuthStateChanged, signInWithPopup, signOut } from "firebase/auth";
+import { getRedirectResult, onAuthStateChanged, signInWithPopup, signInWithRedirect, signOut } from "firebase/auth";
 import { auth as cloudSqlAuth, googleAuthProvider as cloudSqlGoogleProvider } from "./lib/firebase";
 import {
   ADMIN_GOOGLE_EMAIL,
@@ -1385,8 +1385,59 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    try {
+      if (sessionStorage.getItem("gm_pending_cloudsql_google_admin") !== "1") {
+        return;
+      }
+      void getRedirectResult(cloudSqlAuth)
+        .then(async (result) => {
+          sessionStorage.removeItem("gm_pending_cloudsql_google_admin");
+          if (!result?.user) return;
+          const email = (result.user.email || "").trim().toLowerCase();
+          if (
+            !result.user.emailVerified ||
+            email !== ADMIN_GOOGLE_EMAIL.toLowerCase()
+          ) {
+            await signOut(cloudSqlAuth).catch(() => {});
+            setLoginError(
+              `Entre com a conta autorizada (${ADMIN_GOOGLE_EMAIL}).`,
+            );
+            return;
+          }
+          const idToken = await result.user.getIdToken();
+          const res = await fetch("/api/admin/google-login", {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              Authorization: `Bearer ${idToken}`,
+            },
+          });
+          if (res.ok) {
+            const data = await res.json();
+            skipNextAdminClientsFetchRef.current = true;
+            adminTokenRef.current = data.token;
+            setAdminToken(data.token);
+            setNeedsAdminSetup(false);
+            setView("admin");
+            setLoginError("");
+          } else {
+            const err = await res.json().catch(() => ({}));
+            setLoginError(
+              err?.error || "Não foi possível validar o acesso Google.",
+            );
+          }
+        })
+        .catch(() => {
+          try {
+            sessionStorage.removeItem("gm_pending_cloudsql_google_admin");
+          } catch {}
+        });
+    } catch {}
+  }, []);
+
+  useEffect(() => {
     if (view === "welcome" || view === "admin_login" || (view === "admin" && !adminToken)) {
-      fetch("/api/admin/auth-status")
+      fetch("/api/admin/auth-status", { cache: "no-store" })
         .then((r) => (r.ok ? r.json() : { needsSetup: false }))
         .then((data) => {
           setNeedsAdminSetup(Boolean(data?.needsSetup));
@@ -11404,6 +11455,16 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                       );
                     }
                   } catch (err: any) {
+                    if (err?.code === "auth/popup-blocked") {
+                      try {
+                        sessionStorage.setItem("gm_pending_cloudsql_google_admin", "1");
+                        await signInWithRedirect(
+                          cloudSqlAuth,
+                          cloudSqlGoogleProvider,
+                        );
+                        return;
+                      } catch {}
+                    }
                     setLoginError(
                       err?.message || "Não foi possível entrar com a conta Google.",
                     );

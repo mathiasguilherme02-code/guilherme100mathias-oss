@@ -620,7 +620,8 @@ export async function ensurePushServiceWorkerRegistration(): Promise<ServiceWork
   }
 
   let registration = await navigator.serviceWorker.getRegistration("/");
-  if (!registration) {
+  const activeScript = registration?.active?.scriptURL || registration?.waiting?.scriptURL || registration?.installing?.scriptURL || "";
+  if (!registration || (!import.meta.env.DEV && activeScript.endsWith("/push-sw.js"))) {
     const swUrl = import.meta.env.DEV ? "/push-sw.js" : "/sw.js";
     try {
       registration = await navigator.serviceWorker.register(swUrl, {

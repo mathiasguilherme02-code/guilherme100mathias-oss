@@ -51,6 +51,12 @@ if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
   };
 
   if (!import.meta.env.DEV) {
+    if ('caches' in window) {
+      caches
+        .keys()
+        .then((keys) => Promise.all(keys.map((key) => caches.delete(key).catch(() => {}))))
+        .catch(() => {});
+    }
     navigator.serviceWorker
       .register('/sw.js', { scope: '/', updateViaCache: 'none' })
       .then((reg) => reg.update().catch(() => {}))
@@ -95,6 +101,11 @@ if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
 
   if (!import.meta.env.DEV) {
     checkLiveAppVersion(true);
+    setInterval(() => {
+      if (typeof document === 'undefined' || document.visibilityState === 'visible') {
+        checkLiveAppVersion(false);
+      }
+    }, 60000);
   }
 
   if (typeof document !== 'undefined') {
