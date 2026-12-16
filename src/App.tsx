@@ -4974,8 +4974,9 @@ export default function App() {
                     if (foundClient) {
                       handleSelectClient(foundClient);
                     } else {
-                      fetch("/api/clients", {
+                      fetch(`/api/clients?fresh=1&_t=${Date.now()}`, {
                         headers: { Authorization: `Bearer ${adminToken}` },
+                        cache: "no-store",
                       })
                         .then((res) => res.json())
                         .then((clientsData) => {
@@ -5016,8 +5017,9 @@ export default function App() {
                   if (foundClient) {
                     handleSelectClient(foundClient);
                   } else {
-                    fetch("/api/clients", {
+                    fetch(`/api/clients?fresh=1&_t=${Date.now()}`, {
                       headers: { Authorization: `Bearer ${adminToken}` },
+                      cache: "no-store",
                     })
                       .then((res) => res.json())
                       .then((clientsData) => {
@@ -11181,6 +11183,8 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
         setAdminToken("");
         setLoginError("Sessão de administrador inválida. Tente entrar novamente.");
         return;
+      } else {
+        toast.error("Não foi possível carregar a lista de clientes. Clique em 'Atualizar' na aba Clientes.");
       }
       if (settingsRes.ok) {
         const fullSettings = await settingsRes.json();
@@ -16326,8 +16330,9 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                                 text: data.message || "Dados restaurados com sucesso!",
                                 details: data.details || [],
                               });
-                              const clientsRes = await fetch("/api/clients", {
+                              const clientsRes = await fetch(`/api/clients?fresh=1&_t=${Date.now()}`, {
                                 headers: { Authorization: `Bearer ${adminToken}` },
+                                cache: "no-store",
                               });
                               if (clientsRes.ok) {
                                 const clientsData = await clientsRes.json();

@@ -9,6 +9,7 @@ import {
   orderBy,
   query,
   setDoc,
+  where,
   writeBatch,
 } from 'firebase/firestore';
 import {
@@ -639,13 +640,13 @@ export async function handleFirestoreApiRequest(
     if (!isAdminUser && (cpfDigits.length !== 11 || cpfDigits === '00000000000')) {
       return jsonResponse({ error: 'CPF inválido. Informe os 11 números do CPF.' }, 400);
     }
-    if (!isAdminUser) {
+    if (cpfDigits.length === 11 && cpfDigits !== '00000000000') {
       try {
         const existingPortal = await getDoc(doc(firestoreDb, 'client_portals', cpfDigits));
         if (existingPortal.exists()) {
           return jsonResponse(
             {
-              error: 'Este CPF já possui cadastro! Acesse pelo Portal do Cliente digitando seu CPF.',
+              error: 'Este CPF já possui cadastro! Entre na área do cliente usando seu CPF.',
               code: 'CPF_EXISTS',
             },
             409,
@@ -653,6 +654,24 @@ export async function handleFirestoreApiRequest(
         }
       } catch {
         // Ignore if client_portals rules are not deployed yet
+      }
+      if (isAdminUser) {
+        try {
+          const existingSnap = await getDocs(
+            query(collection(firestoreDb, 'clients'), where('cpf', '==', cpfDigits)),
+          );
+          if (!existingSnap.empty) {
+            return jsonResponse(
+              {
+                error: 'Este CPF já possui cadastro no banco de dados! Use a busca na aba Clientes.',
+                code: 'CPF_EXISTS',
+              },
+              409,
+            );
+          }
+        } catch {
+          // Ignore query error and continue
+        }
       }
     }
     const safeId =
