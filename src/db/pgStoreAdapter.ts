@@ -1,6 +1,6 @@
 import crypto from 'crypto';
 import { and, asc, desc, eq, sql } from 'drizzle-orm';
-import { createPool, db } from './index.ts';
+import { createPool, db, resetPool } from './index.ts';
 import {
   adminTransactions,
   appSettings,
@@ -13,6 +13,66 @@ import {
   pushSubscriptions,
   whatsappScheduleLogs,
 } from './schema.ts';
+
+const TRANSIENT_PG_CODES = new Set([
+  '57P01',
+  '57P02',
+  '57P03',
+  '08000',
+  '08001',
+  '08003',
+  '08004',
+  '08006',
+  '53300',
+  'ECONNRESET',
+  'EPIPE',
+  'ETIMEDOUT',
+  'ECONNREFUSED',
+  'ENOTFOUND',
+]);
+
+const TRANSIENT_PG_MSG_RE =
+  /connection terminated|connection closed|connection ended|socket hang up|econnreset|etimedout|epipe|econnrefused|broken pipe|terminating connection|server closed the connection|cannot_connect_now|admin_shutdown|crash_shutdown|too many clients|client has encountered a connection error|the database system is starting up/i;
+
+function isTransientPgConnectionError(err: unknown): boolean {
+  let cur: any = err;
+  for (let depth = 0; depth < 5 && cur; depth++) {
+    const code = typeof cur?.code === 'string' ? cur.code : '';
+    const msg = typeof cur?.message === 'string' ? cur.message : '';
+    if (code && TRANSIENT_PG_CODES.has(code)) return true;
+    if (msg && TRANSIENT_PG_MSG_RE.test(msg)) return true;
+    cur = cur?.cause || cur?.originalError || null;
+  }
+  return false;
+}
+
+async function withPgRetry<T>(
+  opLabel: string,
+  fn: () => Promise<T>,
+  maxAttempts = 4,
+): Promise<T> {
+  let lastError: unknown;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      return await fn();
+    } catch (error) {
+      lastError = error;
+      if (!isTransientPgConnectionError(error) || attempt >= maxAttempts) {
+        throw error;
+      }
+      if (attempt >= 2) {
+        await resetPool().catch(() => {});
+      }
+      const delayMs = 150 * attempt + Math.floor(Math.random() * 100);
+      console.warn(
+        `[PG Retry ${attempt}/${maxAttempts - 1}] Transient error in ${opLabel}, retrying in ${delayMs}ms:`,
+        (error as any)?.cause?.message || (error as any)?.message || error,
+      );
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+    }
+  }
+  throw lastError;
+}
 
 export const PG_INCREMENT_KEY = '__pgIncrement';
 
@@ -147,10 +207,11 @@ function buildQuerySnapshot(docsList: Array<{ id: string; data: Record<string, a
 async function readAllCollectionDocs(collectionPath: string): Promise<Array<{ id: string; data: Record<string, any> }>> {
   const parts = collectionPath.split('/').filter(Boolean);
   try {
-    if (parts.length === 1) {
-      const name = parts[0];
-      switch (name) {
-        case 'produtos': {
+    return await withPgRetry(`readAll(${collectionPath})`, async () => {
+      if (parts.length === 1) {
+        const name = parts[0];
+        switch (name) {
+          case 'produtos': {
           const rows = await db.select().from(produtos);
           return rows.map((r) => ({ id: r.id, data: mapProdutoRowToDoc(r) }));
         }
@@ -211,7 +272,8 @@ async function readAllCollectionDocs(collectionPath: string): Promise<Array<{ id
       return rows.map((r) => ({ id: r.id, data: mapChatMessageRowToDoc(r) }));
     }
 
-    return [];
+      return [];
+    });
   } catch (error) {
     console.error(`PostgreSQL readAll failed for ${collectionPath}:`, error);
     throw new Error('Database query failed. Please try again later.', { cause: error });
@@ -221,10 +283,11 @@ async function readAllCollectionDocs(collectionPath: string): Promise<Array<{ id
 async function readSingleDoc(docPath: string): Promise<Record<string, any> | null> {
   const parts = docPath.split('/').filter(Boolean);
   try {
-    if (parts.length === 2) {
-      const [col, id] = parts;
-      switch (col) {
-        case 'produtos': {
+    return await withPgRetry(`readSingleDoc(${docPath})`, async () => {
+      if (parts.length === 2) {
+        const [col, id] = parts;
+        switch (col) {
+          case 'produtos': {
           const rows = await db.select().from(produtos).where(eq(produtos.id, id));
           return rows[0] ? mapProdutoRowToDoc(rows[0]) : null;
         }
@@ -286,7 +349,8 @@ async function readSingleDoc(docPath: string): Promise<Record<string, any> | nul
       return rows[0] ? mapChatMessageRowToDoc(rows[0]) : null;
     }
 
-    return null;
+      return null;
+    });
   } catch (error) {
     console.error(`PostgreSQL readSingleDoc failed for ${docPath}:`, error);
     throw new Error('Database query failed. Please try again later.', { cause: error });
@@ -330,9 +394,10 @@ async function writeSingleDoc(
         ? applyFieldUpdates({}, rawData)
         : applyFieldUpdates(existing || {}, rawData);
 
-    if (parts.length === 2) {
-      const [col, id] = parts;
-      switch (col) {
+    await withPgRetry(`writeSingleDoc(${docPath})`, async () => {
+      if (parts.length === 2) {
+        const [col, id] = parts;
+        switch (col) {
         case 'produtos': {
           const values = {
             id,
@@ -592,7 +657,8 @@ async function writeSingleDoc(
             read: msgValues.read,
           },
         });
-    }
+      }
+    });
   } catch (error) {
     console.error(`PostgreSQL writeSingleDoc failed for ${docPath}:`, error);
     throw new Error('Database write failed. Please try again later.', { cause: error });
@@ -602,9 +668,10 @@ async function writeSingleDoc(
 async function deleteSingleDoc(docPath: string): Promise<void> {
   const parts = docPath.split('/').filter(Boolean);
   try {
-    if (parts.length === 2) {
-      const [col, id] = parts;
-      switch (col) {
+    await withPgRetry(`deleteSingleDoc(${docPath})`, async () => {
+      if (parts.length === 2) {
+        const [col, id] = parts;
+        switch (col) {
         case 'produtos':
           await db.delete(produtos).where(eq(produtos.id, id));
           return;
@@ -639,7 +706,8 @@ async function deleteSingleDoc(docPath: string): Promise<void> {
     if (parts.length === 4 && parts[0] === 'chats' && parts[2] === 'messages') {
       const msgId = parts[3];
       await db.delete(chatMessages).where(eq(chatMessages.id, msgId));
-    }
+      }
+    });
   } catch (error) {
     console.error(`PostgreSQL deleteSingleDoc failed for ${docPath}:`, error);
     throw new Error('Database delete failed. Please try again later.', { cause: error });
@@ -709,19 +777,17 @@ function createCollectionRef(
       if (parts.length === 1 && parts[0] === 'clients' && filters.length > 0) {
         const cpfFilter = filters.find((f) => f.field === 'cpf' && f.op === '==');
         if (cpfFilter) {
-          const matched = await db
-            .select()
-            .from(clients)
-            .where(eq(clients.cpf, String(cpfFilter.value ?? '')));
+          const matched = await withPgRetry('query(clients.cpf)', () =>
+            db.select().from(clients).where(eq(clients.cpf, String(cpfFilter.value ?? ''))),
+          );
           rows = matched.map((r) => ({ id: r.id, data: mapClientRowToDoc(r) }));
         }
       } else if (parts.length === 1 && parts[0] === 'push_sent_logs' && filters.length > 0) {
         const dateFilter = filters.find((f) => f.field === 'dateISO' && f.op === '==');
         if (dateFilter) {
-          const matched = await db
-            .select()
-            .from(pushSentLogs)
-            .where(eq(pushSentLogs.dateISO, String(dateFilter.value ?? '')));
+          const matched = await withPgRetry('query(push_sent_logs.dateISO)', () =>
+            db.select().from(pushSentLogs).where(eq(pushSentLogs.dateISO, String(dateFilter.value ?? ''))),
+          );
           rows = matched.map((r) => ({
             id: r.id,
             data: { id: r.id, dateISO: r.dateISO, sentAt: r.sentAt },
@@ -734,10 +800,12 @@ function createCollectionRef(
         if (dateFilter) conds.push(eq(whatsappScheduleLogs.dateISO, String(dateFilter.value ?? '')));
         if (statusFilter) conds.push(eq(whatsappScheduleLogs.status, String(statusFilter.value ?? '')));
         if (conds.length > 0) {
-          const matched = await db
-            .select()
-            .from(whatsappScheduleLogs)
-            .where(conds.length === 1 ? conds[0] : and(...conds));
+          const matched = await withPgRetry('query(whatsapp_schedule_logs)', () =>
+            db
+              .select()
+              .from(whatsappScheduleLogs)
+              .where(conds.length === 1 ? conds[0] : and(...conds)),
+          );
           rows = matched.map((r) => ({ id: r.id, data: { ...(r.data || {}), id: r.id } }));
         }
       } else if (parts.length === 3 && parts[0] === 'chats' && parts[2] === 'messages') {
@@ -747,11 +815,13 @@ function createCollectionRef(
         const conds: any[] = [eq(chatMessages.clientId, clientId)];
         if (senderFilter) conds.push(eq(chatMessages.sender, String(senderFilter.value ?? '')));
         if (readFilter) conds.push(eq(chatMessages.read, Boolean(readFilter.value)));
-        const matched = await db
-          .select()
-          .from(chatMessages)
-          .where(conds.length === 1 ? conds[0] : and(...conds))
-          .orderBy(asc(chatMessages.timestamp));
+        const matched = await withPgRetry(`query(chats/${clientId}/messages)`, () =>
+          db
+            .select()
+            .from(chatMessages)
+            .where(conds.length === 1 ? conds[0] : and(...conds))
+            .orderBy(asc(chatMessages.timestamp)),
+        );
         rows = matched.map((r) => ({ id: r.id, data: mapChatMessageRowToDoc(r) }));
       }
 
@@ -804,8 +874,8 @@ function createCollectionRef(
 }
 
 async function readClientsLightweight(): Promise<Array<{ id: string; data: Record<string, any> }>> {
-  const pool = createPool();
-  const res = await pool.query(`
+  const res = await withPgRetry('readClientsLightweight', () =>
+    createPool().query(`
     SELECT
       id,
       cpf,
@@ -835,7 +905,8 @@ async function readClientsLightweight(): Promise<Array<{ id: string; data: Recor
         '[]'::jsonb
       ) AS arquivos_meta
     FROM clients
-  `);
+  `),
+  );
   return res.rows.map((r: any) => ({
     id: r.id,
     data: mapClientRowToDoc({
@@ -852,8 +923,8 @@ async function readClientsLightweight(): Promise<Array<{ id: string; data: Recor
 }
 
 async function readSingleClientLightweight(id: string): Promise<Record<string, any> | null> {
-  const pool = createPool();
-  const res = await pool.query(
+  const res = await withPgRetry(`readSingleClientLightweight(${id})`, () =>
+    createPool().query(
     `
     SELECT
       id,
@@ -888,6 +959,7 @@ async function readSingleClientLightweight(id: string): Promise<Record<string, a
     LIMIT 1
     `,
     [id],
+  ),
   );
   const r = res.rows[0];
   if (!r) return null;
@@ -923,19 +995,21 @@ async function writeClientDocPreserveArquivos(
     payload.fichaVisualizada ?? dadosObj.fichaVisualizada ?? false,
   );
 
-  const updated = await db
-    .update(clients)
-    .set({
-      cpf: cpfVal,
-      nomeCompleto: nomeVal,
-      dataCadastro: dataCadVal,
-      dataAtualizacaoDados: dataAtuVal,
-      fichaVisualizada: fichaVal,
-      dados: dadosObj,
-      updatedAt: new Date(),
-    })
-    .where(eq(clients.id, id))
-    .returning({ id: clients.id });
+  const updated = await withPgRetry(`writeClientDocPreserveArquivos(${id})`, () =>
+    db
+      .update(clients)
+      .set({
+        cpf: cpfVal,
+        nomeCompleto: nomeVal,
+        dataCadastro: dataCadVal,
+        dataAtualizacaoDados: dataAtuVal,
+        fichaVisualizada: fichaVal,
+        dados: dadosObj,
+        updatedAt: new Date(),
+      })
+      .where(eq(clients.id, id))
+      .returning({ id: clients.id }),
+  );
 
   return updated.length > 0;
 }
@@ -944,8 +1018,8 @@ async function fastConfirmClientDataUpdateInPg(
   id: string,
   nowISO: string,
 ): Promise<Record<string, any> | null> {
-  const pool = createPool();
-  const res = await pool.query(
+  const res = await withPgRetry(`fastConfirmClientDataUpdateInPg(${id})`, () =>
+    createPool().query(
     `
     UPDATE clients
     SET
@@ -963,6 +1037,7 @@ async function fastConfirmClientDataUpdateInPg(
       (dados - 'arquivos') AS dados
     `,
     [nowISO, id],
+  ),
   );
   const r = res.rows[0];
   if (!r) return null;
@@ -979,32 +1054,36 @@ async function fastConfirmClientDataUpdateInPg(
 }
 
 async function fastMarkClientFichaViewedInPg(id: string): Promise<boolean> {
-  const updated = await db
-    .update(clients)
-    .set({
-      fichaVisualizada: true,
-      dados: sql`jsonb_set(COALESCE(${clients.dados}, '{}'::jsonb) - 'arquivos', '{fichaVisualizada}', 'true'::jsonb, true)`,
-      updatedAt: new Date(),
-    })
-    .where(eq(clients.id, id))
-    .returning({ id: clients.id });
+  const updated = await withPgRetry(`fastMarkClientFichaViewedInPg(${id})`, () =>
+    db
+      .update(clients)
+      .set({
+        fichaVisualizada: true,
+        dados: sql`jsonb_set(COALESCE(${clients.dados}, '{}'::jsonb) - 'arquivos', '{fichaVisualizada}', 'true'::jsonb, true)`,
+        updatedAt: new Date(),
+      })
+      .where(eq(clients.id, id))
+      .returning({ id: clients.id }),
+  );
   return updated.length > 0;
 }
 
 async function runClientDbMaintenance(): Promise<void> {
-  const pool = createPool();
   try {
-    await pool.query(`
+    await withPgRetry('runClientDbMaintenance.indexes', () =>
+      createPool().query(`
       CREATE INDEX IF NOT EXISTS clients_cpf_idx ON clients (cpf);
       CREATE INDEX IF NOT EXISTS chat_messages_client_id_idx ON chat_messages (client_id);
       CREATE INDEX IF NOT EXISTS whatsapp_schedule_logs_date_idx ON whatsapp_schedule_logs (date_iso);
       CREATE INDEX IF NOT EXISTS push_sent_logs_date_idx ON push_sent_logs (date_iso);
-    `);
+    `),
+    );
   } catch {
     // App DB role may not own tables in managed Cloud SQL; ignore index creation errors
   }
   // Remove duplicated arquivos from dados JSONB while preserving arquivos column if empty
-  await pool.query(`
+  await withPgRetry('runClientDbMaintenance.cleanup', () =>
+    createPool().query(`
     UPDATE clients
     SET
       arquivos = CASE
@@ -1015,7 +1094,8 @@ async function runClientDbMaintenance(): Promise<void> {
       END,
       dados = dados - 'arquivos'
     WHERE dados ? 'arquivos';
-  `);
+  `),
+  );
 }
 
 export function createCloudSqlDbAdapter() {
