@@ -1,15 +1,22 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import {
   Calendar,
   CalendarCheck,
   CalendarPlus,
   Clock,
+  Repeat,
   Save,
   StickyNote,
   X,
 } from "lucide-react";
 import { toast } from "sonner";
-import type { AdminPersonalReminder } from "../utils/adminPersonalReminders";
+import {
+  type AdminPersonalReminder,
+  type AdminReminderRepeatFrequency,
+  computeNextReminderDateISO,
+  getRepeatFrequencyShortLabel,
+} from "../utils/adminPersonalReminders";
+import { formatISOToBR } from "../utils/installmentMath";
 import { getBrazilTodayISO, getBrazilTimeHHMM } from "../utils/whatsappReminders";
 
 interface AdminPersonalReminderModalProps {
@@ -25,6 +32,8 @@ interface AdminPersonalReminderModalProps {
     timeHHMM: string;
     note: string;
     syncToGoogleCalendar: boolean;
+    repeatFrequency: AdminReminderRepeatFrequency;
+    repeatCount?: number;
   }) => Promise<boolean>;
 }
 
@@ -42,6 +51,12 @@ export const AdminPersonalReminderModal: React.FC<
   const [dateISO, setDateISO] = useState<string>("");
   const [timeHHMM, setTimeHHMM] = useState<string>("");
   const [note, setNote] = useState<string>("");
+  const [repeatFrequency, setRepeatFrequency] =
+    useState<AdminReminderRepeatFrequency>("none");
+  const [repeatLimitMode, setRepeatLimitMode] = useState<
+    "continuous" | "limited"
+  >("continuous");
+  const [repeatCountInput, setRepeatCountInput] = useState<string>("6");
   const [syncToGoogleCalendar, setSyncToGoogleCalendar] =
     useState<boolean>(false);
   const [isConnectingCalendar, setIsConnectingCalendar] = useState(false);
@@ -52,6 +67,15 @@ export const AdminPersonalReminderModal: React.FC<
       setDateISO(editingReminder.dateISO || getBrazilTodayISO());
       setTimeHHMM(editingReminder.timeHHMM || "");
       setNote(editingReminder.note || "");
+      const freq = editingReminder.repeatFrequency || "none";
+      setRepeatFrequency(freq);
+      if (editingReminder.repeatCount && editingReminder.repeatCount >= 2) {
+        setRepeatLimitMode("limited");
+        setRepeatCountInput(String(editingReminder.repeatCount));
+      } else {
+        setRepeatLimitMode("continuous");
+        setRepeatCountInput("6");
+      }
       setSyncToGoogleCalendar(
         Boolean(editingReminder.googleCalendarEventId) ||
           isGoogleCalendarConnected,
@@ -60,9 +84,42 @@ export const AdminPersonalReminderModal: React.FC<
       setDateISO(getBrazilTodayISO());
       setTimeHHMM(getBrazilTimeHHMM());
       setNote("");
+      setRepeatFrequency("none");
+      setRepeatLimitMode("continuous");
+      setRepeatCountInput("6");
       setSyncToGoogleCalendar(isGoogleCalendarConnected);
     }
   }, [isOpen, editingReminder, isGoogleCalendarConnected]);
+
+  const currentCycleIndex = editingReminder?.repeatCurrentIndex ?? 1;
+  const parsedRepeatCount = useMemo(() => {
+    if (repeatFrequency === "none" || repeatLimitMode === "continuous") {
+      return undefined;
+    }
+    const n = Math.floor(Number(repeatCountInput));
+    if (!Number.isFinite(n)) return undefined;
+    return n;
+  }, [repeatFrequency, repeatLimitMode, repeatCountInput]);
+
+  const nextPreviewDateISO = useMemo(() => {
+    if (repeatFrequency === "none" || !dateISO) return "";
+    if (
+      parsedRepeatCount !== undefined &&
+      currentCycleIndex >= parsedRepeatCount
+    ) {
+      return "";
+    }
+    const anchorDay =
+      editingReminder?.repeatAnchorDay ??
+      (Number(dateISO.split("-")[2]) || undefined);
+    return computeNextReminderDateISO(dateISO, repeatFrequency, anchorDay);
+  }, [
+    repeatFrequency,
+    dateISO,
+    parsedRepeatCount,
+    currentCycleIndex,
+    editingReminder?.repeatAnchorDay,
+  ]);
 
   if (!isOpen) return null;
 
@@ -96,12 +153,31 @@ export const AdminPersonalReminderModal: React.FC<
       toast.error("Escreva uma anotação para o lembrete.");
       return;
     }
+    if (repeatFrequency !== "none" && repeatLimitMode === "limited") {
+      const count = parsedRepeatCount ?? 0;
+      if (count < 2 || count > 999) {
+        toast.error("Informe uma quantidade de repetições entre 2 e 999.");
+        return;
+      }
+      if (count < currentCycleIndex) {
+        toast.error(
+          `Este lembrete já está na ocorrência ${currentCycleIndex}. Informe pelo menos ${currentCycleIndex} repetições.`,
+        );
+        return;
+      }
+    }
     const ok = await onSave({
       ...(editingReminder ? { id: editingReminder.id } : {}),
       dateISO,
       timeHHMM: timeHHMM.trim(),
       note: note.trim(),
       syncToGoogleCalendar,
+      repeatFrequency,
+      ...(repeatFrequency !== "none" &&
+      repeatLimitMode === "limited" &&
+      parsedRepeatCount
+        ? { repeatCount: parsedRepeatCount }
+        : {}),
     });
     if (ok) {
       onClose();
@@ -217,6 +293,115 @@ export const AdminPersonalReminderModal: React.FC<
             />
           </div>
 
+          <div className="rounded-xl border border-slate-200 bg-slate-50/90 p-3.5 space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <label
+                htmlFor="apr-repeat-frequency"
+                className="flex items-center gap-1.5 text-xs font-bold text-slate-800"
+              >
+                <Repeat size={14} className="text-amber-600" />
+                Repetições do mesmo lembrete
+              </label>
+              {editingReminder?.repeatCurrentIndex &&
+                repeatFrequency !== "none" && (
+                  <span className="text-[11px] font-semibold text-indigo-700 bg-indigo-50 border border-indigo-200 px-2 py-0.5 rounded-md tabular-nums">
+                    Ocorrência atual:{" "}
+                    {editingReminder.repeatCount
+                      ? `${editingReminder.repeatCurrentIndex}/${editingReminder.repeatCount}`
+                      : `#${editingReminder.repeatCurrentIndex}`}
+                  </span>
+                )}
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              <div>
+                <select
+                  id="apr-repeat-frequency"
+                  data-testid="apr-repeat-frequency"
+                  value={repeatFrequency}
+                  onChange={(e) =>
+                    setRepeatFrequency(
+                      e.target.value as AdminReminderRepeatFrequency,
+                    )
+                  }
+                  className="w-full px-3 py-2 text-sm font-medium text-slate-900 bg-white border border-slate-300 rounded-xl focus:ring-2 focus:ring-amber-500 outline-none"
+                >
+                  <option value="none">Não repetir (lembrete único)</option>
+                  <option value="daily">Diariamente (todos os dias)</option>
+                  <option value="weekly">Semanalmente (a cada 7 dias)</option>
+                  <option value="biweekly">Quinzenalmente (a cada 14 dias)</option>
+                  <option value="monthly">Mensalmente (todo mês)</option>
+                  <option value="yearly">Anualmente (todo ano)</option>
+                </select>
+              </div>
+
+              {repeatFrequency !== "none" && (
+                <div className="flex items-center gap-2">
+                  <select
+                    aria-label="Modo de quantidade de repetições"
+                    data-testid="apr-repeat-mode"
+                    value={repeatLimitMode}
+                    onChange={(e) =>
+                      setRepeatLimitMode(
+                        e.target.value as "continuous" | "limited",
+                      )
+                    }
+                    className="flex-1 px-3 py-2 text-sm font-medium text-slate-900 bg-white border border-slate-300 rounded-xl focus:ring-2 focus:ring-amber-500 outline-none"
+                  >
+                    <option value="continuous">Contínuo (sem parar)</option>
+                    <option value="limited">Definir vezes</option>
+                  </select>
+
+                  {repeatLimitMode === "limited" && (
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <input
+                        type="number"
+                        min={Math.max(2, currentCycleIndex)}
+                        max={999}
+                        step={1}
+                        data-testid="apr-repeat-count"
+                        value={repeatCountInput}
+                        onChange={(e) => setRepeatCountInput(e.target.value)}
+                        className="w-20 px-2.5 py-2 text-sm font-bold text-center text-slate-900 bg-white border border-slate-300 rounded-xl focus:ring-2 focus:ring-amber-500 outline-none tabular-nums"
+                      />
+                      <span className="text-xs font-medium text-slate-600">
+                        x
+                      </span>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+
+            {repeatFrequency !== "none" && (
+              <p className="text-[11px] text-slate-600 leading-relaxed">
+                {nextPreviewDateISO ? (
+                  <>
+                    <strong>
+                      Repetição{" "}
+                      {getRepeatFrequencyShortLabel(repeatFrequency).toLowerCase()}
+                      :
+                    </strong>{" "}
+                    ao concluir este lembrete, o próximo será agendado
+                    automaticamente para{" "}
+                    <strong className="text-slate-900">
+                      {formatISOToBR(nextPreviewDateISO)}
+                    </strong>
+                    {parsedRepeatCount
+                      ? ` (${currentCycleIndex + 1}/${parsedRepeatCount}).`
+                      : " (contínuo até você desativar ou excluir)."}
+                  </>
+                ) : (
+                  <>
+                    Esta já é a última ocorrência configurada (
+                    {currentCycleIndex}/{parsedRepeatCount}). Ao concluir, a
+                    série será finalizada.
+                  </>
+                )}
+              </p>
+            )}
+          </div>
+
           <div
             className={`rounded-xl border p-3 transition-colors ${
               syncToGoogleCalendar || isAlreadySynced
@@ -252,7 +437,9 @@ export const AdminPersonalReminderModal: React.FC<
                     : isAlreadySynced
                       ? "Este lembrete já está vinculado ao seu Google Agenda. Ao salvar alterações, confirmaremos antes de atualizar lá."
                       : isGoogleCalendarConnected
-                        ? "Ao salvar, o evento será criado automaticamente no seu Google Agenda."
+                        ? repeatFrequency !== "none"
+                          ? "Ao salvar, o evento recorrente será criado automaticamente no seu Google Agenda."
+                          : "Ao salvar, o evento será criado automaticamente no seu Google Agenda."
                         : "Google Agenda ainda não conectado nesta sessão. Marque para conectar sua conta Google."}
                 </p>
               </div>

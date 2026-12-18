@@ -8,6 +8,13 @@ import {
   verifyClientSecondFactor,
   enforceNonAdminClientUpdateBoundaries,
 } from "../src/utils/clientSecurity";
+import {
+  buildGoogleCalendarRecurrenceRules,
+  buildNextRecurringReminder,
+  computeNextReminderDateISO,
+  formatReminderRecurrenceBadge,
+  normalizeAdminPersonalReminders,
+} from "../src/utils/adminPersonalReminders";
 
 test("calculateParcelaDetails computes late interest and abatimentos accurately", () => {
   const hoje = new Date(2026, 4, 15, 0, 0, 0, 0); // 2026-05-15
@@ -193,4 +200,75 @@ test("enforceNonAdminClientUpdateBoundaries prevents tampering with approved loa
   assert.equal(tampered.simulacoes[0].parcelas[0].valor, "700");
   assert.equal(tampered.simulacoes[0].parcelas[0].paga, false);
   assert.equal(tampered.simulacoes[0].parcelas[0].dataVencimento, "2026-02-01");
+});
+
+test("admin personal reminder recurrence computes dates, clamps month-ends, and stops at repeatCount", () => {
+  // Daily, weekly, biweekly
+  assert.equal(computeNextReminderDateISO("2026-12-31", "daily"), "2027-01-01");
+  assert.equal(computeNextReminderDateISO("2026-12-18", "weekly"), "2026-12-25");
+  assert.equal(computeNextReminderDateISO("2026-12-18", "biweekly"), "2027-01-01");
+
+  // Monthly preserving anchorDay 31 through Feb and back to Mar
+  assert.equal(computeNextReminderDateISO("2026-01-31", "monthly", 31), "2026-02-28");
+  assert.equal(computeNextReminderDateISO("2026-02-28", "monthly", 31), "2026-03-31");
+
+  // Yearly leap-year clamping (Feb 29 -> Feb 28)
+  assert.equal(computeNextReminderDateISO("2024-02-29", "yearly", 29), "2025-02-28");
+
+  // Normalized storage preserves recurrence metadata cleanly
+  const [normalized] = normalizeAdminPersonalReminders([
+    {
+      id: "apr-1",
+      dateISO: "2026-12-18",
+      timeHHMM: "09:30",
+      note: "Pagar internet",
+      completed: false,
+      createdAt: "2026-12-18T09:00:00.000Z",
+      repeatFrequency: "monthly",
+      repeatCount: 3,
+      repeatCurrentIndex: 2,
+      repeatAnchorDay: 18,
+    },
+  ]);
+
+  assert.equal(normalized.repeatFrequency, "monthly");
+  assert.equal(normalized.repeatCount, 3);
+  assert.equal(normalized.repeatCurrentIndex, 2);
+  assert.equal(formatReminderRecurrenceBadge(normalized), "Mensal (2/3)");
+
+  // Occurrence 2 -> 3 spawns next reminder
+  const third = buildNextRecurringReminder(normalized, "2026-12-18T10:00:00.000Z");
+  assert.ok(third);
+  assert.equal(third?.dateISO, "2027-01-18");
+  assert.equal(third?.repeatCurrentIndex, 3);
+  assert.equal(third?.repeatCount, 3);
+
+  // Occurrence 3 -> stops because repeatCount === 3
+  const fourth = third ? buildNextRecurringReminder(third, "2027-01-18T10:00:00.000Z") : null;
+  assert.equal(fourth, null);
+
+  // Continuous series keeps spawning without limit
+  const continuousNext = buildNextRecurringReminder({
+    id: "apr-cont",
+    dateISO: "2026-12-18",
+    timeHHMM: "",
+    note: "Backup semanal",
+    completed: false,
+    createdAt: "2026-12-18T09:00:00.000Z",
+    repeatFrequency: "weekly",
+    repeatCurrentIndex: 4,
+  });
+  assert.ok(continuousNext);
+  assert.equal(continuousNext?.dateISO, "2026-12-25");
+  assert.equal(continuousNext?.repeatCurrentIndex, 5);
+  assert.equal(continuousNext?.repeatCount, undefined);
+
+  // Google Calendar RRULE mapping
+  assert.deepEqual(buildGoogleCalendarRecurrenceRules("biweekly", 5, 2), [
+    "RRULE:FREQ=WEEKLY;INTERVAL=2;COUNT=4",
+  ]);
+  assert.deepEqual(buildGoogleCalendarRecurrenceRules("monthly"), [
+    "RRULE:FREQ=MONTHLY",
+  ]);
+  assert.equal(buildGoogleCalendarRecurrenceRules("none"), undefined);
 });

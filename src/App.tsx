@@ -88,6 +88,7 @@ import {
   Database,
   Receipt,
   FileSignature,
+  Repeat,
 } from "lucide-react";
 import {
   DEFAULT_WHATSAPP_TEMPLATES,
@@ -245,6 +246,10 @@ const AdminPersonalRemindersSection = lazy(() =>
 );
 import {
   AdminPersonalReminder,
+  AdminReminderRepeatFrequency,
+  buildGoogleCalendarRecurrenceRules,
+  buildNextRecurringReminder,
+  formatReminderRecurrenceBadge,
   normalizeAdminPersonalReminders,
   getAdminPersonalReminderStatus,
   sortAdminPersonalReminders,
@@ -3222,6 +3227,7 @@ export default function App() {
     dateISO: string;
     timeHHMM?: string;
     description?: string;
+    recurrence?: string[];
   }): Promise<{ id: string; htmlLink?: string } | null> => {
     if (!getCachedCalendarAccessToken()) {
       const connected = await handleConnectGoogleCalendar();
@@ -3249,14 +3255,58 @@ export default function App() {
     timeHHMM: string;
     note: string;
     syncToGoogleCalendar: boolean;
+    repeatFrequency: AdminReminderRepeatFrequency;
+    repeatCount?: number;
   }): Promise<boolean> => {
     const current = normalizeAdminPersonalReminders(
       adminSettingsRef.current.adminPersonalReminders,
     );
     const nowISO = new Date().toISOString();
+    const isRecurring = payload.repeatFrequency !== "none";
+    const parsedDayFromDate =
+      Number(String(payload.dateISO || "").split("-")[2]) || undefined;
 
     if (payload.id) {
       const existing = current.find((item) => item.id === payload.id);
+      const nextCurrentIndex = isRecurring
+        ? existing?.repeatCurrentIndex ?? 1
+        : undefined;
+      const nextAnchorDay = isRecurring
+        ? parsedDayFromDate ?? existing?.repeatAnchorDay
+        : undefined;
+      const recurrenceRules = buildGoogleCalendarRecurrenceRules(
+        payload.repeatFrequency,
+        payload.repeatCount,
+        nextCurrentIndex ?? 1,
+      );
+      const buildEditedReminderFields = (item: AdminPersonalReminder): AdminPersonalReminder => {
+        const base: AdminPersonalReminder = {
+          ...item,
+          dateISO: payload.dateISO,
+          timeHHMM: payload.timeHHMM,
+          note: payload.note,
+          updatedAt: nowISO,
+        };
+        if (isRecurring) {
+          base.repeatFrequency = payload.repeatFrequency;
+          base.repeatCurrentIndex = nextCurrentIndex ?? 1;
+          if (payload.repeatCount && payload.repeatCount >= 2) {
+            base.repeatCount = payload.repeatCount;
+          } else {
+            delete base.repeatCount;
+          }
+          if (nextAnchorDay) {
+            base.repeatAnchorDay = nextAnchorDay;
+          }
+        } else {
+          delete base.repeatFrequency;
+          delete base.repeatCount;
+          delete base.repeatCurrentIndex;
+          delete base.repeatAnchorDay;
+        }
+        return base;
+      };
+
       if (
         existing?.googleCalendarEventId &&
         payload.syncToGoogleCalendar
@@ -3292,6 +3342,7 @@ export default function App() {
                     dateISO: payload.dateISO,
                     timeHHMM: payload.timeHHMM,
                     description: payload.note,
+                    ...(recurrenceRules ? { recurrence: recurrenceRules } : {}),
                   });
                 } catch (err: any) {
                   if (err instanceof GoogleCalendarAuthError) {
@@ -3306,16 +3357,13 @@ export default function App() {
                     dateISO: payload.dateISO,
                     timeHHMM: payload.timeHHMM,
                     description: payload.note,
+                    ...(recurrenceRules ? { recurrence: recurrenceRules } : {}),
                   });
                 }
                 const nextList = current.map((item) =>
                   item.id === payload.id
                     ? {
-                        ...item,
-                        dateISO: payload.dateISO,
-                        timeHHMM: payload.timeHHMM,
-                        note: payload.note,
-                        updatedAt: nowISO,
+                        ...buildEditedReminderFields(item),
                         googleCalendarEventId: updatedEv.id,
                         googleCalendarHtmlLink:
                           updatedEv.htmlLink || item.googleCalendarHtmlLink,
@@ -3340,13 +3388,7 @@ export default function App() {
               try {
                 const nextList = current.map((item) =>
                   item.id === payload.id
-                    ? {
-                        ...item,
-                        dateISO: payload.dateISO,
-                        timeHHMM: payload.timeHHMM,
-                        note: payload.note,
-                        updatedAt: nowISO,
-                      }
+                    ? buildEditedReminderFields(item)
                     : item,
                 );
                 const saved = await handleSavePersonalRemindersList(
@@ -3374,6 +3416,7 @@ export default function App() {
           dateISO: payload.dateISO,
           timeHHMM: payload.timeHHMM,
           description: payload.note,
+          ...(recurrenceRules ? { recurrence: recurrenceRules } : {}),
         });
         if (created?.id) {
           syncedMeta = created;
@@ -3383,11 +3426,7 @@ export default function App() {
       const nextList = current.map((item) =>
         item.id === payload.id
           ? {
-              ...item,
-              dateISO: payload.dateISO,
-              timeHHMM: payload.timeHHMM,
-              note: payload.note,
-              updatedAt: nowISO,
+              ...buildEditedReminderFields(item),
               ...(syncedMeta.id
                 ? {
                     googleCalendarEventId: syncedMeta.id,
@@ -3405,6 +3444,11 @@ export default function App() {
       );
     }
 
+    const recurrenceRules = buildGoogleCalendarRecurrenceRules(
+      payload.repeatFrequency,
+      payload.repeatCount,
+      1,
+    );
     let createdCalendar: { id: string; htmlLink?: string } | null = null;
     if (payload.syncToGoogleCalendar) {
       createdCalendar = await createCommitmentInGoogleCalendar({
@@ -3412,6 +3456,7 @@ export default function App() {
         dateISO: payload.dateISO,
         timeHHMM: payload.timeHHMM,
         description: payload.note,
+        ...(recurrenceRules ? { recurrence: recurrenceRules } : {}),
       });
     }
 
@@ -3422,6 +3467,18 @@ export default function App() {
       note: payload.note,
       completed: false,
       createdAt: nowISO,
+      ...(isRecurring
+        ? {
+            repeatFrequency: payload.repeatFrequency,
+            repeatCurrentIndex: 1,
+            ...(payload.repeatCount && payload.repeatCount >= 2
+              ? { repeatCount: payload.repeatCount }
+              : {}),
+            ...(parsedDayFromDate
+              ? { repeatAnchorDay: parsedDayFromDate }
+              : {}),
+          }
+        : {}),
       ...(createdCalendar?.id
         ? {
             googleCalendarEventId: createdCalendar.id,
@@ -3443,11 +3500,17 @@ export default function App() {
   ) => {
     setSyncingPersonalCalendarId(item.id);
     try {
+      const recurrenceRules = buildGoogleCalendarRecurrenceRules(
+        item.repeatFrequency,
+        item.repeatCount,
+        item.repeatCurrentIndex ?? 1,
+      );
       const created = await createCommitmentInGoogleCalendar({
         title: `Lembrete Admin: ${item.note.split("\n")[0].slice(0, 80)}`,
         dateISO: item.dateISO,
         timeHHMM: item.timeHHMM,
         description: item.note,
+        ...(recurrenceRules ? { recurrence: recurrenceRules } : {}),
       });
       if (!created?.id) return;
       const current = normalizeAdminPersonalReminders(
@@ -3535,22 +3598,58 @@ export default function App() {
       adminSettingsRef.current.adminPersonalReminders,
     );
     const nowISO = new Date().toISOString();
-    const nextList = current.map((r) =>
+    const markingCompleted = !item.completed;
+
+    let nextOccurrence: AdminPersonalReminder | null = null;
+    if (markingCompleted) {
+      const candidate = buildNextRecurringReminder(item, nowISO);
+      if (candidate) {
+        const alreadyExists = current.some(
+          (r) =>
+            !r.completed &&
+            r.dateISO === candidate.dateISO &&
+            r.note === candidate.note &&
+            (r.repeatFrequency || "none") === (candidate.repeatFrequency || "none"),
+        );
+        if (!alreadyExists) {
+          nextOccurrence = candidate;
+        }
+      }
+    }
+
+    const updatedCurrent = current.map((r) =>
       r.id === item.id
         ? {
             ...r,
-            completed: !r.completed,
-            completedAt: !r.completed ? nowISO : undefined,
+            completed: markingCompleted,
+            completedAt: markingCompleted ? nowISO : undefined,
             updatedAt: nowISO,
           }
         : r,
     );
-    await handleSavePersonalRemindersList(
-      nextList,
-      item.completed
-        ? "Lembrete pessoal reaberto!"
-        : "Lembrete pessoal concluído!",
-    );
+    const nextList = nextOccurrence
+      ? [nextOccurrence, ...updatedCurrent]
+      : updatedCurrent;
+
+    let successMsg = markingCompleted
+      ? "Lembrete pessoal concluído!"
+      : "Lembrete pessoal reaberto!";
+    if (markingCompleted && nextOccurrence) {
+      const nextCounter = nextOccurrence.repeatCount
+        ? ` (${nextOccurrence.repeatCurrentIndex}/${nextOccurrence.repeatCount})`
+        : "";
+      successMsg = `Lembrete concluído! Próxima repetição em ${formatISOToBR(nextOccurrence.dateISO)}${nextCounter}.`;
+    } else if (
+      markingCompleted &&
+      item.repeatFrequency &&
+      item.repeatFrequency !== "none" &&
+      item.repeatCount &&
+      (item.repeatCurrentIndex ?? 1) >= item.repeatCount
+    ) {
+      successMsg = `Última repetição concluída (${item.repeatCurrentIndex ?? 1}/${item.repeatCount})!`;
+    }
+
+    await handleSavePersonalRemindersList(nextList, successMsg);
   };
 
   const handleDeletePersonalReminder = async (item: AdminPersonalReminder) => {
@@ -14202,6 +14301,7 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
                     {urgentPersonal.map((item) => {
                       const st = getAdminPersonalReminderStatus(item, todayISO);
+                      const recurrenceBadge = formatReminderRecurrenceBadge(item);
                       return (
                         <div
                           key={item.id}
@@ -14228,6 +14328,12 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                                 {formatISOToBR(item.dateISO)}
                                 {item.timeHHMM ? ` às ${item.timeHHMM}` : ""}
                               </span>
+                              {recurrenceBadge && (
+                                <span className="inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-md bg-indigo-50 text-indigo-800 border border-indigo-200">
+                                  <Repeat size={10} />
+                                  {recurrenceBadge}
+                                </span>
+                              )}
                             </div>
                             <p className="text-xs sm:text-sm font-semibold text-slate-950 whitespace-pre-wrap break-words">
                               {item.note}

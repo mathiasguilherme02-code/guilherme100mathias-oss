@@ -57,6 +57,7 @@ export interface CalendarCommitmentInput {
   timeHHMM?: string;
   durationMinutes?: number;
   location?: string;
+  recurrence?: string[];
 }
 
 export class GoogleCalendarAuthError extends Error {
@@ -173,6 +174,10 @@ export function buildCalendarEventPayload(input: CalendarCommitmentInput) {
   const summary = String(input.title || "Compromisso GM-Empréstimo").trim();
   const description = String(input.description || "").trim();
   const location = String(input.location || "").trim();
+  const recurrence =
+    Array.isArray(input.recurrence) && input.recurrence.length > 0
+      ? input.recurrence
+      : undefined;
 
   if (hasTime) {
     const duration = input.durationMinutes ?? 30;
@@ -193,6 +198,7 @@ export function buildCalendarEventPayload(input: CalendarCommitmentInput) {
         dateTime: `${endDateISO}T${endTimeHHMM}:00-03:00`,
         timeZone: TIME_ZONE,
       },
+      ...(recurrence ? { recurrence } : {}),
       reminders: {
         useDefault: false,
         overrides: [
@@ -214,6 +220,7 @@ export function buildCalendarEventPayload(input: CalendarCommitmentInput) {
     end: {
       date: nextDayISO,
     },
+    ...(recurrence ? { recurrence } : {}),
     reminders: {
       useDefault: true,
     },

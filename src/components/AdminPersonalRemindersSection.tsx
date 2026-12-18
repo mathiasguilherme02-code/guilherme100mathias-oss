@@ -10,12 +10,14 @@ import {
   Edit2,
   ExternalLink,
   Plus,
+  Repeat,
   RotateCcw,
   StickyNote,
   Trash2,
 } from "lucide-react";
 import {
   AdminPersonalReminder,
+  formatReminderRecurrenceBadge,
   getAdminPersonalReminderStatus,
   sortAdminPersonalReminders,
 } from "../utils/adminPersonalReminders";
@@ -151,6 +153,7 @@ export const AdminPersonalRemindersSection: React.FC<
             const st = getAdminPersonalReminderStatus(item, todayISO);
             const isSyncing = syncingReminderId === item.id;
             const isSyncedToCalendar = Boolean(item.googleCalendarEventId);
+            const recurrenceLabel = formatReminderRecurrenceBadge(item);
             const cardCls =
               st.phase === "hoje"
                 ? "bg-white border-2 border-amber-500 ring-2 ring-amber-300/60 shadow-md"
@@ -187,6 +190,15 @@ export const AdminPersonalRemindersSection: React.FC<
                         <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-slate-100 text-slate-800 border border-slate-200">
                           <Clock size={12} />
                           {item.timeHHMM}
+                        </span>
+                      )}
+                      {recurrenceLabel && (
+                        <span
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-indigo-50 text-indigo-800 border border-indigo-200 text-[11px] font-semibold"
+                          title="Lembrete com repetição automática ao concluir"
+                        >
+                          <Repeat size={11} />
+                          {recurrenceLabel}
                         </span>
                       )}
                       {isSyncedToCalendar && (
