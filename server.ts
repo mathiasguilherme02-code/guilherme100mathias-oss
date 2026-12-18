@@ -1986,6 +1986,87 @@ app.get("/api/sysinfo", (_req, res) => {
   });
 });
 
+function sanitizeComprovantePixForList(comp: any) {
+  if (!comp || typeof comp !== "object") return comp;
+  const { dataUrl, ...rest } = comp;
+  const isRemoteUrl = typeof dataUrl === "string" && dataUrl.startsWith("http");
+  return {
+    ...rest,
+    ...(isRemoteUrl ? { dataUrl } : {}),
+    hasFile: Boolean(dataUrl || comp.hasFile),
+  };
+}
+
+function sanitizeContratoDigitalForList(cd: any) {
+  if (!cd || typeof cd !== "object") return cd;
+  const { signatureDataUrl, ...rest } = cd;
+  return {
+    ...rest,
+    hasSignatureImage: Boolean(signatureDataUrl || cd.hasSignatureImage),
+  };
+}
+
+function sanitizeSimulacoesForList(sims: any) {
+  if (!Array.isArray(sims)) return sims;
+  return sims.map((sim: any) => {
+    if (!sim || typeof sim !== "object") return sim;
+    const nextSim: any = { ...sim };
+    if (nextSim.contratoDigital) {
+      nextSim.contratoDigital = sanitizeContratoDigitalForList(nextSim.contratoDigital);
+    }
+    if (Array.isArray(nextSim.parcelas)) {
+      nextSim.parcelas = nextSim.parcelas.map((p: any) => {
+        if (!p || typeof p !== "object" || !p.comprovantePix) return p;
+        return {
+          ...p,
+          comprovantePix: sanitizeComprovantePixForList(p.comprovantePix),
+        };
+      });
+    }
+    return nextSim;
+  });
+}
+
+function restoreMissingParcelComprovantes(incomingSims: any, existingSims: any) {
+  if (!Array.isArray(incomingSims) || !Array.isArray(existingSims)) return incomingSims;
+  return incomingSims.map((sim: any, sIdx: number) => {
+    if (!sim || typeof sim !== "object") return sim;
+    const prevSim = existingSims[sIdx];
+    const nextSim: any = { ...sim };
+    if (
+      nextSim.contratoDigital &&
+      !nextSim.contratoDigital.signatureDataUrl &&
+      prevSim?.contratoDigital?.signatureDataUrl
+    ) {
+      nextSim.contratoDigital = {
+        ...nextSim.contratoDigital,
+        signatureDataUrl: prevSim.contratoDigital.signatureDataUrl,
+      };
+    }
+    if (!Array.isArray(nextSim.parcelas)) return nextSim;
+    const prevParcelas = Array.isArray(prevSim?.parcelas) ? prevSim.parcelas : [];
+    nextSim.parcelas = nextSim.parcelas.map((p: any, pIdx: number) => {
+      if (!p || typeof p !== "object" || !p.comprovantePix) return p;
+      const comp = p.comprovantePix;
+      if (comp.dataUrl) return p;
+      const prevP =
+        prevParcelas.find((x: any) => x?.numero !== undefined && x.numero === p.numero) ||
+        prevParcelas[pIdx];
+      if (prevP?.comprovantePix?.dataUrl) {
+        return {
+          ...p,
+          comprovantePix: {
+            ...comp,
+            dataUrl: prevP.comprovantePix.dataUrl,
+          },
+        };
+      }
+      return p;
+    });
+    return nextSim;
+  });
+}
+
 function sanitizeClientForList(c: any) {
   const shallow = { ...c };
   if (Array.isArray(shallow.arquivos)) {
@@ -2003,6 +2084,12 @@ function sanitizeClientForList(c: any) {
       }
       return a;
     });
+  }
+  if (Array.isArray(shallow.simulacoes)) {
+    shallow.simulacoes = sanitizeSimulacoesForList(shallow.simulacoes);
+  }
+  if (shallow.simulacao && Array.isArray(shallow.simulacao.parcelas)) {
+    shallow.simulacao = sanitizeSimulacoesForList([shallow.simulacao])[0];
   }
   return shallow;
 }
@@ -2179,6 +2266,7 @@ const sanitizePublicSubmittedSimulations = (clientObj: any) => {
     const copy = { ...sim, status: "pendente" };
     delete copy.clientAccepted;
     delete copy.observacoesAdmin;
+    delete copy.contratoDigital;
     if (Array.isArray(copy.parcelas)) {
       copy.parcelas = copy.parcelas.map((p: any) => ({ ...p, paga: false, status: "pendente" }));
     }
@@ -2499,6 +2587,15 @@ app.put("/api/clients/:id", async (req, res) => {
         const existingUpdateDate =
           prevDadosObj?.dataAtualizacaoDados || existingLite.dataAtualizacaoDados || "";
 
+        const prevSimsForRestore =
+          prevDadosObj?.simulacoes || existingLite.simulacoes || [];
+        if (Array.isArray(client.simulacoes)) {
+          client.simulacoes = restoreMissingParcelComprovantes(
+            client.simulacoes,
+            prevSimsForRestore,
+          );
+        }
+
         const updateData: any = {
           ...client,
           ...(client.dataAtualizacaoDados
@@ -2620,6 +2717,11 @@ app.put("/api/clients/:id", async (req, res) => {
 
     const existingUpdateDate =
       prevDadosObj?.dataAtualizacaoDados || prevDataSnapshot?.dataAtualizacaoDados || "";
+
+    const prevSimsStd = prevDadosObj?.simulacoes || prevDataSnapshot?.simulacoes || [];
+    if (Array.isArray(client.simulacoes)) {
+      client.simulacoes = restoreMissingParcelComprovantes(client.simulacoes, prevSimsStd);
+    }
 
     let updateData = {
       ...client,
@@ -2774,6 +2876,680 @@ app.post("/api/clients/:id/confirm-data-update", requireAdmin, async (req, res) 
   } catch (error) {
     console.error("Error confirming client data update:", error);
     res.status(500).json({ error: "Falha ao confirmar atualização de dados do cliente" });
+  }
+});
+
+const SAFE_RECEIPT_DATA_URL_PREFIXES = [
+  "data:image/jpeg;base64,",
+  "data:image/jpg;base64,",
+  "data:image/png;base64,",
+  "data:image/webp;base64,",
+  "data:application/pdf;base64,",
+];
+
+function isSafeReceiptDataUrl(url: unknown): url is string {
+  if (typeof url !== "string") return false;
+  const trimmed = url.trim();
+  const lower = trimmed.toLowerCase();
+  if (!SAFE_RECEIPT_DATA_URL_PREFIXES.some((prefix) => lower.startsWith(prefix))) {
+    return false;
+  }
+  const base64Part = trimmed.slice(trimmed.indexOf(",") + 1);
+  if (!base64Part || base64Part.length > 7 * 1024 * 1024) {
+    return false;
+  }
+  return /^[A-Za-z0-9+/=\s]+$/.test(base64Part);
+}
+
+// Upload PIX receipt on an installment (Owning Client or Admin)
+app.post("/api/clients/:id/parcelas/:simIdx/:parcIdx/comprovante", async (req, res) => {
+  applyNoStoreHeaders(res);
+  try {
+    const { id, simIdx: simIdxRaw, parcIdx: parcIdxRaw } = req.params;
+    if (!id || typeof id !== "string" || id.includes("/") || id.length > 128) {
+      return res.status(400).json({ error: "ID de cliente inválido" });
+    }
+    const isAdmin = isAdminRequest(req);
+    const clientSession = isAdmin ? null : isAuthorizedClientRequest(req, id);
+    if (!isAdmin && !clientSession) {
+      return res.status(403).json({ error: "Acesso negado" });
+    }
+
+    const simIdx = parseInt(simIdxRaw, 10);
+    const parcIdx = parseInt(parcIdxRaw, 10);
+    if (!Number.isInteger(simIdx) || simIdx < 0 || !Number.isInteger(parcIdx) || parcIdx < 0) {
+      return res.status(400).json({ error: "Índice de parcela inválido" });
+    }
+
+    const { dataUrl, fileName, mimeType, observacaoCliente, valorInformado } = req.body || {};
+    if (!isSafeReceiptDataUrl(dataUrl)) {
+      return res.status(400).json({
+        error: "Formato ou tamanho de comprovante inválido. Envie imagem (JPG/PNG/WebP) ou PDF de até 5 MB.",
+      });
+    }
+
+    const safeFileName = String(fileName || "comprovante_pix").slice(0, 140);
+    const safeMimeType = String(mimeType || "image/jpeg").slice(0, 80);
+    const safeObs = typeof observacaoCliente === "string" ? observacaoCliente.trim().slice(0, 300) : "";
+    const parsedValorInformado =
+      valorInformado !== undefined && Number.isFinite(Number(valorInformado)) && Number(valorInformado) > 0
+        ? Number(valorInformado)
+        : undefined;
+
+    const receiptEntry = {
+      id: crypto.randomUUID(),
+      status: "em_conferencia" as const,
+      uploadedAt: new Date().toISOString(),
+      fileName: safeFileName,
+      mimeType: safeMimeType,
+      dataUrl: dataUrl.trim(),
+      ...(safeObs ? { observacaoCliente: safeObs } : {}),
+      ...(parsedValorInformado !== undefined ? { valorInformado: parsedValorInformado } : {}),
+    };
+
+    if (!db) {
+      const idx = mockClients.findIndex((c) => c.id === id);
+      if (idx === -1) return res.status(404).json({ error: "Cliente não encontrado" });
+      const merged = mergeClientDocData(id, mockClients[idx]);
+      if (!isAdmin && normalizeCpfDigits(merged.cpf) !== normalizeCpfDigits(clientSession!.cpf)) {
+        return res.status(403).json({ error: "Acesso negado" });
+      }
+      const sims = Array.isArray(merged.simulacoes)
+        ? [...merged.simulacoes]
+        : merged.simulacao
+          ? [merged.simulacao]
+          : [];
+      if (!sims[simIdx] || !Array.isArray(sims[simIdx].parcelas) || !sims[simIdx].parcelas[parcIdx]) {
+        return res.status(404).json({ error: "Parcela não encontrada" });
+      }
+      const parcelas = [...sims[simIdx].parcelas];
+      parcelas[parcIdx] = { ...parcelas[parcIdx], comprovantePix: receiptEntry };
+      sims[simIdx] = { ...sims[simIdx], parcelas };
+      const updatedMock = { ...merged, simulacoes: sims };
+      mockClients[idx] = updatedMock;
+      syncData();
+      upsertClientInCache(updatedMock);
+      broadcastUpdate("UPDATE_CLIENTS", { clientId: id });
+      return res.json({ ok: true, comprovantePix: receiptEntry, client: updatedMock });
+    }
+
+    const result = await enqueueClientWrite(id, async () => {
+      const docRef = doc(db, "clients", id);
+      const docSnap = await getDoc(docRef);
+      if (!docSnap.exists()) {
+        return { status: 404, body: { error: "Cliente não encontrado" } };
+      }
+      const merged = mergeClientDocData(id, docSnap.data());
+      if (!isAdmin && normalizeCpfDigits(merged.cpf) !== normalizeCpfDigits(clientSession!.cpf)) {
+        return { status: 403, body: { error: "Acesso negado" } };
+      }
+
+      const sims = Array.isArray(merged.simulacoes)
+        ? [...merged.simulacoes]
+        : merged.simulacao
+          ? [{ ...merged.simulacao }]
+          : [];
+      if (!sims[simIdx] || !Array.isArray(sims[simIdx].parcelas) || !sims[simIdx].parcelas[parcIdx]) {
+        return { status: 404, body: { error: "Parcela não encontrada" } };
+      }
+
+      const parcelas = [...sims[simIdx].parcelas];
+      const targetParcela = parcelas[parcIdx];
+      if (targetParcela.paga || targetParcela.status === "pago") {
+        return { status: 400, body: { error: "Esta parcela já consta como paga." } };
+      }
+
+      parcelas[parcIdx] = {
+        ...targetParcela,
+        comprovantePix: receiptEntry,
+      };
+      sims[simIdx] = {
+        ...sims[simIdx],
+        parcelas,
+      };
+
+      const {
+        id: _i,
+        cpf: _c,
+        nomeCompleto: _nc,
+        dataCadastro: _dc,
+        dataAtualizacaoDados: _dad,
+        fichaVisualizada: _fv,
+        arquivos: _arq,
+        dados: _d,
+        ...dadosRest
+      } = { ...merged, simulacoes: sims };
+
+      const payloadToWrite = sanitizeForFirestore({
+        id,
+        cpf: normalizeCpfDigits(merged.cpf) || merged.cpf || "",
+        nomeCompleto: merged.nomeCompleto || "Cliente",
+        dataCadastro: merged.dataCadastro || new Date().toISOString(),
+        ...(merged.dataAtualizacaoDados ? { dataAtualizacaoDados: merged.dataAtualizacaoDados } : {}),
+        fichaVisualizada: Boolean(merged.fichaVisualizada ?? false),
+        arquivos: Array.isArray(merged.arquivos) ? merged.arquivos : [],
+        dados: dadosRest,
+      });
+
+      await setDoc(docRef, payloadToWrite);
+      const updatedMerged = mergeClientDocData(id, payloadToWrite);
+      upsertClientInCache(updatedMerged);
+      broadcastUpdate("UPDATE_CLIENTS", { clientId: id });
+
+      const parcelaNum = targetParcela.numero || parcIdx + 1;
+      void sendAdminWebPushNotification({
+        title: "Comprovante PIX recebido",
+        body: `${merged.nomeCompleto || "Cliente"} enviou comprovante da parcela #${parcelaNum} para conferência.`,
+        tag: `pix-receipt-${id}-${simIdx}-${parcIdx}`,
+        url: "/?admin=true",
+      }).catch(() => {});
+
+      return {
+        status: 200,
+        body: { ok: true, comprovantePix: receiptEntry, client: updatedMerged },
+      };
+    });
+
+    return res.status(result.status).json(result.body);
+  } catch (error: any) {
+    console.error("Error uploading PIX receipt:", error);
+    res.status(500).json({ error: error?.message || "Falha ao enviar comprovante PIX." });
+  }
+});
+
+// Get full PIX receipt dataUrl on demand (Owning Client or Admin)
+app.get("/api/clients/:id/parcelas/:simIdx/:parcIdx/comprovante", async (req, res) => {
+  applyNoStoreHeaders(res);
+  try {
+    const { id, simIdx: simIdxRaw, parcIdx: parcIdxRaw } = req.params;
+    if (!id || typeof id !== "string" || id.includes("/") || id.length > 128) {
+      return res.status(400).json({ error: "ID de cliente inválido" });
+    }
+    const isAdmin = isAdminRequest(req);
+    const clientSession = isAdmin ? null : isAuthorizedClientRequest(req, id);
+    if (!isAdmin && !clientSession) {
+      return res.status(403).json({ error: "Acesso negado" });
+    }
+    const simIdx = parseInt(simIdxRaw, 10);
+    const parcIdx = parseInt(parcIdxRaw, 10);
+    if (!Number.isInteger(simIdx) || simIdx < 0 || !Number.isInteger(parcIdx) || parcIdx < 0) {
+      return res.status(400).json({ error: "Índice inválido" });
+    }
+
+    let merged: any = null;
+    if (!db) {
+      const c = mockClients.find((x) => x.id === id);
+      if (c) merged = mergeClientDocData(id, c);
+    } else {
+      const snap = await getDoc(doc(db, "clients", id));
+      if (snap.exists()) merged = mergeClientDocData(id, snap.data());
+    }
+    if (!merged) return res.status(404).json({ error: "Cliente não encontrado" });
+    if (!isAdmin && normalizeCpfDigits(merged.cpf) !== normalizeCpfDigits(clientSession!.cpf)) {
+      return res.status(403).json({ error: "Acesso negado" });
+    }
+    const sims = Array.isArray(merged.simulacoes)
+      ? merged.simulacoes
+      : merged.simulacao
+        ? [merged.simulacao]
+        : [];
+    const parcela = sims[simIdx]?.parcelas?.[parcIdx];
+    if (!parcela?.comprovantePix) {
+      return res.status(404).json({ error: "Comprovante não encontrado nesta parcela." });
+    }
+    res.json({ ok: true, comprovantePix: parcela.comprovantePix });
+  } catch (error: any) {
+    console.error("Error fetching PIX receipt:", error);
+    res.status(500).json({ error: "Falha ao carregar comprovante." });
+  }
+});
+
+// Admin Review of PIX receipt (Approve & settle or Reject)
+app.post("/api/clients/:id/parcelas/:simIdx/:parcIdx/comprovante/review", requireAdmin, async (req, res) => {
+  applyNoStoreHeaders(res);
+  try {
+    const { id, simIdx: simIdxRaw, parcIdx: parcIdxRaw } = req.params;
+    if (!id || typeof id !== "string" || id.includes("/") || id.length > 128) {
+      return res.status(400).json({ error: "ID de cliente inválido" });
+    }
+    const simIdx = parseInt(simIdxRaw, 10);
+    const parcIdx = parseInt(parcIdxRaw, 10);
+    if (!Number.isInteger(simIdx) || simIdx < 0 || !Number.isInteger(parcIdx) || parcIdx < 0) {
+      return res.status(400).json({ error: "Índice de parcela inválido" });
+    }
+
+    const action = req.body?.action === "recusar" ? "recusar" : "aprovar";
+    const motivoRecusa =
+      typeof req.body?.motivoRecusa === "string"
+        ? req.body.motivoRecusa.trim().slice(0, 300)
+        : "";
+    const valorFinalNum = Number(req.body?.valorFinal);
+
+    if (action === "recusar" && !motivoRecusa) {
+      return res.status(400).json({ error: "Informe o motivo da recusa do comprovante." });
+    }
+
+    const computeBaixaDataPagamento = (p: any) => {
+      const todayISO = getBrazilTodayISO();
+      const vencStr = String(p?.dataVencimento || "").split("T")[0];
+      if (vencStr && todayISO > vencStr) {
+        return p.dataVencimento;
+      }
+      return `${todayISO}T12:00:00.000Z`;
+    };
+
+    const nowISO = new Date().toISOString();
+
+    if (!db) {
+      const idx = mockClients.findIndex((c) => c.id === id);
+      if (idx === -1) return res.status(404).json({ error: "Cliente não encontrado" });
+      const merged = mergeClientDocData(id, mockClients[idx]);
+      const sims = Array.isArray(merged.simulacoes) ? [...merged.simulacoes] : [];
+      if (!sims[simIdx]?.parcelas?.[parcIdx]) {
+        return res.status(404).json({ error: "Parcela não encontrada" });
+      }
+      const parcelas = [...sims[simIdx].parcelas];
+      const target = parcelas[parcIdx];
+      if (action === "aprovar") {
+        parcelas[parcIdx] = {
+          ...target,
+          paga: true,
+          status: "pago",
+          dataPagamento: computeBaixaDataPagamento(target),
+          ...(Number.isFinite(valorFinalNum) && valorFinalNum > 0 ? { valor: valorFinalNum } : {}),
+          comprovantePix: {
+            ...(target.comprovantePix || {}),
+            status: "aprovado",
+            reviewedAt: nowISO,
+            motivoRecusa: undefined,
+          },
+        };
+      } else {
+        parcelas[parcIdx] = {
+          ...target,
+          comprovantePix: {
+            ...(target.comprovantePix || {}),
+            status: "recusado",
+            reviewedAt: nowISO,
+            motivoRecusa,
+          },
+        };
+      }
+      sims[simIdx] = { ...sims[simIdx], parcelas };
+      const updated = { ...merged, simulacoes: sims };
+      mockClients[idx] = updated;
+      syncData();
+      upsertClientInCache(updated);
+      broadcastUpdate("UPDATE_CLIENTS", { clientId: id });
+      return res.json({ ok: true, action, client: updated });
+    }
+
+    const result = await enqueueClientWrite(id, async () => {
+      const docRef = doc(db, "clients", id);
+      const docSnap = await getDoc(docRef);
+      if (!docSnap.exists()) {
+        return { status: 404, body: { error: "Cliente não encontrado" } };
+      }
+      const merged = mergeClientDocData(id, docSnap.data());
+      const sims = Array.isArray(merged.simulacoes)
+        ? [...merged.simulacoes]
+        : merged.simulacao
+          ? [{ ...merged.simulacao }]
+          : [];
+      if (!sims[simIdx]?.parcelas?.[parcIdx]) {
+        return { status: 404, body: { error: "Parcela não encontrada" } };
+      }
+
+      const parcelas = [...sims[simIdx].parcelas];
+      const target = parcelas[parcIdx];
+      if (action === "aprovar") {
+        const nextComp = { ...(target.comprovantePix || {}), status: "aprovado", reviewedAt: nowISO };
+        delete nextComp.motivoRecusa;
+        parcelas[parcIdx] = {
+          ...target,
+          paga: true,
+          status: "pago",
+          dataPagamento: computeBaixaDataPagamento(target),
+          ...(Number.isFinite(valorFinalNum) && valorFinalNum > 0 ? { valor: valorFinalNum } : {}),
+          comprovantePix: nextComp,
+        };
+      } else {
+        parcelas[parcIdx] = {
+          ...target,
+          comprovantePix: {
+            ...(target.comprovantePix || {}),
+            status: "recusado",
+            reviewedAt: nowISO,
+            motivoRecusa,
+          },
+        };
+      }
+
+      sims[simIdx] = { ...sims[simIdx], parcelas };
+      const {
+        id: _i,
+        cpf: _c,
+        nomeCompleto: _nc,
+        dataCadastro: _dc,
+        dataAtualizacaoDados: _dad,
+        fichaVisualizada: _fv,
+        arquivos: _arq,
+        dados: _d,
+        ...dadosRest
+      } = { ...merged, simulacoes: sims };
+
+      const payloadToWrite = sanitizeForFirestore({
+        id,
+        cpf: normalizeCpfDigits(merged.cpf) || merged.cpf || "",
+        nomeCompleto: merged.nomeCompleto || "Cliente",
+        dataCadastro: merged.dataCadastro || new Date().toISOString(),
+        ...(merged.dataAtualizacaoDados ? { dataAtualizacaoDados: merged.dataAtualizacaoDados } : {}),
+        fichaVisualizada: Boolean(merged.fichaVisualizada ?? false),
+        arquivos: Array.isArray(merged.arquivos) ? merged.arquivos : [],
+        dados: dadosRest,
+      });
+
+      await setDoc(docRef, payloadToWrite);
+      const updatedMerged = mergeClientDocData(id, payloadToWrite);
+      upsertClientInCache(updatedMerged);
+      broadcastUpdate("UPDATE_CLIENTS", { clientId: id });
+
+      if (db) {
+        const now = new Date();
+        void setDoc(
+          doc(db, "audit_history", `pixrev_${now.getTime()}_${crypto.randomUUID().slice(0, 8)}`),
+          {
+            type: "PIX_RECEIPT_REVIEWED",
+            clientId: id,
+            clientName: merged.nomeCompleto || "Cliente",
+            simIndex: simIdx,
+            parcelaIndex: parcIdx,
+            parcelaNumero: Number(parcelas[parcIdx]?.numero || parcIdx + 1),
+            action,
+            valorPago:
+              Number.isFinite(valorFinalNum) && valorFinalNum > 0
+                ? valorFinalNum
+                : Number(target?.valor || 0),
+            observacaoAdmin: motivoRecusa,
+            actor: (req as AuthRequest).user?.email || "admin",
+            timestamp: now.toISOString(),
+          },
+        ).catch(() => {});
+      }
+
+      return { status: 200, body: { ok: true, action, client: updatedMerged } };
+    });
+
+    return res.status(result.status).json(result.body);
+  } catch (error: any) {
+    console.error("Error reviewing PIX receipt:", error);
+    res.status(500).json({ error: error?.message || "Falha ao conferir comprovante." });
+  }
+});
+
+function isSafePngSignatureDataUrl(url: unknown): url is string {
+  if (typeof url !== "string") return false;
+  const trimmed = url.trim();
+  if (!trimmed.toLowerCase().startsWith("data:image/png;base64,")) {
+    return false;
+  }
+  const base64Part = trimmed.slice(trimmed.indexOf(",") + 1);
+  if (!base64Part || base64Part.length > 900 * 1024) {
+    return false;
+  }
+  return /^[A-Za-z0-9+/=\s]+$/.test(base64Part);
+}
+
+// Sign Digital Contract / Promissory Note (Owning Client or Admin)
+app.post("/api/clients/:id/simulacoes/:simIdx/contrato/assinar", async (req, res) => {
+  applyNoStoreHeaders(res);
+  try {
+    const { id, simIdx: simIdxRaw } = req.params;
+    if (!id || typeof id !== "string" || id.includes("/") || id.length > 128) {
+      return res.status(400).json({ error: "ID de cliente inválido" });
+    }
+    const isAdmin = isAdminRequest(req);
+    const clientSession = isAdmin ? null : isAuthorizedClientRequest(req, id);
+    if (!isAdmin && !clientSession) {
+      return res.status(403).json({ error: "Acesso negado" });
+    }
+
+    const simIdx = parseInt(simIdxRaw, 10);
+    if (!Number.isInteger(simIdx) || simIdx < 0) {
+      return res.status(400).json({ error: "Índice de empréstimo inválido" });
+    }
+
+    const { aceiteTermos, signatureDataUrl, assinaturaTexto } = req.body || {};
+    if (aceiteTermos !== true) {
+      return res.status(400).json({ error: "É obrigatório confirmar a leitura e o aceite dos termos." });
+    }
+
+    const cleanTexto =
+      typeof assinaturaTexto === "string" ? assinaturaTexto.trim().slice(0, 120) : "";
+    const hasDrawnSig = Boolean(signatureDataUrl);
+    if (hasDrawnSig && !isSafePngSignatureDataUrl(signatureDataUrl)) {
+      return res.status(400).json({ error: "Assinatura digital inválida. Assine novamente na tela." });
+    }
+    if (!hasDrawnSig && cleanTexto.length < 3) {
+      return res.status(400).json({ error: "Desenhe sua assinatura na tela ou digite seu nome completo." });
+    }
+
+    const nowDate = new Date();
+    const nowISO = nowDate.toISOString();
+    const assinadoEmBR = nowDate.toLocaleString("pt-BR", {
+      timeZone: "America/Sao_Paulo",
+      day: "2-digit",
+      month: "2-digit",
+      year: "numeric",
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+    });
+    const codeSuffix = crypto.randomBytes(3).toString("hex").toUpperCase();
+    const codigoAutenticacao = `GM-${getBrazilTodayISO().replace(/-/g, "")}-${codeSuffix}`;
+    const ipOrigem = String(req.headers["x-forwarded-for"] || req.ip || "")
+      .split(",")[0]
+      .trim()
+      .slice(0, 64);
+    const userAgent = String(req.headers["user-agent"] || "").slice(0, 140);
+
+    const buildUpdatedSimulacoes = (existingSims: any[], clientName: string, clientCpf: string) => {
+      const target = existingSims[simIdx];
+      if (!target) return null;
+      const contratoDigital = {
+        assinado: true,
+        codigoAutenticacao,
+        assinadoEm: nowISO,
+        assinadoEmBR,
+        nomeSignatario: cleanTexto || clientName || "Cliente",
+        cpfSignatario: formatCpfMask(normalizeCpfDigits(clientCpf)) || clientCpf || "",
+        ...(hasDrawnSig ? { signatureDataUrl: String(signatureDataUrl).trim() } : {}),
+        ...(cleanTexto ? { assinaturaTexto: cleanTexto } : {}),
+        aceiteTermos: true,
+        ipOrigem,
+        userAgent,
+      };
+
+      return existingSims.map((s: any, idx: number) => {
+        if (idx === simIdx) {
+          return {
+            ...s,
+            clientAccepted: "sim",
+            contratoDigital,
+          };
+        }
+        if (
+          !s.arquivado &&
+          (!s.clientAccepted || s.clientAccepted === "pendente") &&
+          (s.status === "pendente" || s.status === "aprovado" || !s.status)
+        ) {
+          return {
+            ...s,
+            clientAccepted: "nao",
+            arquivado: true,
+            status: "reprovado",
+            observacoesAdmin:
+              (s.observacoesAdmin ? s.observacoesAdmin + "\n" : "") +
+              "Cancelada/arquivada automaticamente devido ao aceite/assinatura de outra proposta pelo cliente.",
+          };
+        }
+        return s;
+      });
+    };
+
+    if (!db) {
+      const idx = mockClients.findIndex((c) => c.id === id);
+      if (idx === -1) return res.status(404).json({ error: "Cliente não encontrado" });
+      const merged = mergeClientDocData(id, mockClients[idx]);
+      if (!isAdmin && normalizeCpfDigits(merged.cpf) !== normalizeCpfDigits(clientSession!.cpf)) {
+        return res.status(403).json({ error: "Acesso negado" });
+      }
+      const sims = Array.isArray(merged.simulacoes)
+        ? [...merged.simulacoes]
+        : merged.simulacao
+          ? [{ ...merged.simulacao }]
+          : [];
+      const nextSims = buildUpdatedSimulacoes(sims, merged.nomeCompleto, merged.cpf);
+      if (!nextSims) return res.status(404).json({ error: "Empréstimo não encontrado" });
+      const updated = { ...merged, simulacoes: nextSims };
+      mockClients[idx] = updated;
+      syncData();
+      upsertClientInCache(updated);
+      broadcastUpdate("UPDATE_CLIENTS", { clientId: id });
+      return res.json({ ok: true, contratoDigital: nextSims[simIdx].contratoDigital, client: updated });
+    }
+
+    const result = await enqueueClientWrite(id, async () => {
+      const docRef = doc(db, "clients", id);
+      const docSnap = await getDoc(docRef);
+      if (!docSnap.exists()) {
+        return { status: 404, body: { error: "Cliente não encontrado" } };
+      }
+      const merged = mergeClientDocData(id, docSnap.data());
+      if (!isAdmin && normalizeCpfDigits(merged.cpf) !== normalizeCpfDigits(clientSession!.cpf)) {
+        return { status: 403, body: { error: "Acesso negado" } };
+      }
+
+      const sims = Array.isArray(merged.simulacoes)
+        ? [...merged.simulacoes]
+        : merged.simulacao
+          ? [{ ...merged.simulacao }]
+          : [];
+      const nextSims = buildUpdatedSimulacoes(sims, merged.nomeCompleto, merged.cpf);
+      if (!nextSims) {
+        return { status: 404, body: { error: "Empréstimo não encontrado" } };
+      }
+
+      const {
+        id: _i,
+        cpf: _c,
+        nomeCompleto: _nc,
+        dataCadastro: _dc,
+        dataAtualizacaoDados: _dad,
+        fichaVisualizada: _fv,
+        arquivos: _arq,
+        dados: _d,
+        ...dadosRest
+      } = { ...merged, simulacoes: nextSims };
+
+      const payloadToWrite = sanitizeForFirestore({
+        id,
+        cpf: normalizeCpfDigits(merged.cpf) || merged.cpf || "",
+        nomeCompleto: merged.nomeCompleto || "Cliente",
+        dataCadastro: merged.dataCadastro || new Date().toISOString(),
+        ...(merged.dataAtualizacaoDados ? { dataAtualizacaoDados: merged.dataAtualizacaoDados } : {}),
+        fichaVisualizada: Boolean(merged.fichaVisualizada ?? false),
+        arquivos: Array.isArray(merged.arquivos) ? merged.arquivos : [],
+        dados: dadosRest,
+      });
+
+      await setDoc(docRef, payloadToWrite);
+      const updatedMerged = mergeClientDocData(id, payloadToWrite);
+      upsertClientInCache(updatedMerged);
+      broadcastUpdate("UPDATE_CLIENTS", { clientId: id });
+
+      if (db) {
+        const now = new Date();
+        void setDoc(
+          doc(db, "audit_history", `contract_${now.getTime()}_${crypto.randomUUID().slice(0, 8)}`),
+          {
+            type: "DIGITAL_CONTRACT_SIGNED",
+            clientId: id,
+            clientName: merged.nomeCompleto || "Cliente",
+            simIndex: simIdx,
+            codigoAutenticacao,
+            assinanteNome: merged.nomeCompleto || cleanTexto || "Cliente",
+            metodo: hasDrawnSig ? (cleanTexto ? "canvas_e_texto" : "canvas") : "texto",
+            timestamp: now.toISOString(),
+          },
+        ).catch(() => {});
+      }
+
+      void sendAdminWebPushNotification({
+        title: "Contrato assinado digitalmente",
+        body: `${merged.nomeCompleto || "Cliente"} assinou a Nota Promissória / Contrato (${codigoAutenticacao}).`,
+        tag: `contract-signed-${id}-${simIdx}`,
+        url: "/?admin=true",
+      }).catch(() => {});
+
+      return {
+        status: 200,
+        body: {
+          ok: true,
+          contratoDigital: nextSims[simIdx].contratoDigital,
+          client: updatedMerged,
+        },
+      };
+    });
+
+    return res.status(result.status).json(result.body);
+  } catch (error: any) {
+    console.error("Error signing digital contract:", error);
+    res.status(500).json({ error: error?.message || "Falha ao registrar assinatura digital." });
+  }
+});
+
+// Get Full Digital Contract Signature (Owning Client or Admin)
+app.get("/api/clients/:id/simulacoes/:simIdx/contrato", async (req, res) => {
+  applyNoStoreHeaders(res);
+  try {
+    const { id, simIdx: simIdxRaw } = req.params;
+    if (!id || typeof id !== "string" || id.includes("/") || id.length > 128) {
+      return res.status(400).json({ error: "ID de cliente inválido" });
+    }
+    const isAdmin = isAdminRequest(req);
+    const clientSession = isAdmin ? null : isAuthorizedClientRequest(req, id);
+    if (!isAdmin && !clientSession) {
+      return res.status(403).json({ error: "Acesso negado" });
+    }
+    const simIdx = parseInt(simIdxRaw, 10);
+    if (!Number.isInteger(simIdx) || simIdx < 0) {
+      return res.status(400).json({ error: "Índice de empréstimo inválido" });
+    }
+
+    let merged: any = null;
+    if (!db) {
+      const c = mockClients.find((x) => x.id === id);
+      if (c) merged = mergeClientDocData(id, c);
+    } else {
+      const snap = await getDoc(doc(db, "clients", id));
+      if (snap.exists()) merged = mergeClientDocData(id, snap.data());
+    }
+    if (!merged) return res.status(404).json({ error: "Cliente não encontrado" });
+    if (!isAdmin && normalizeCpfDigits(merged.cpf) !== normalizeCpfDigits(clientSession!.cpf)) {
+      return res.status(403).json({ error: "Acesso negado" });
+    }
+    const sims = Array.isArray(merged.simulacoes)
+      ? merged.simulacoes
+      : merged.simulacao
+        ? [merged.simulacao]
+        : [];
+    const sim = sims[simIdx];
+    if (!sim) return res.status(404).json({ error: "Empréstimo não encontrado" });
+    res.json({ ok: true, contratoDigital: sim.contratoDigital || null });
+  } catch (error: any) {
+    console.error("Error fetching digital contract:", error);
+    res.status(500).json({ error: "Falha ao carregar contrato digital." });
   }
 });
 
@@ -3633,6 +4409,894 @@ app.get("/api/admin/db-health", requireAdmin, async (_req, res) => {
   } catch (error: any) {
     console.error("DB health check failed:", error);
     res.status(500).json({ ok: false, error: error?.message || "Falha ao verificar integridade do banco." });
+  }
+});
+
+// Audit History Viewer & Safe Restore (Admin only)
+function formatAuditEntryForAdmin(
+  docId: string,
+  raw: Record<string, any>,
+  activeClientIds: Set<string>,
+) {
+  const type = String(raw?.type || "unknown");
+  const clientId = String(raw?.clientId || raw?.clientData?.id || "");
+  const clientName = String(
+    raw?.clientName ||
+      raw?.clientData?.nomeCompleto ||
+      raw?.clientData?.dados?.nomeCompleto ||
+      raw?.assinanteNome ||
+      "",
+  );
+  const timestamp = String(raw?.timestamp || "");
+  const timestampBR = timestamp
+    ? new Date(timestamp).toLocaleString("pt-BR", { timeZone: "America/Sao_Paulo" })
+    : "";
+
+  let label = "Registro do Sistema";
+  let summary = "";
+  let category: "pix" | "contract" | "backup" | "danger" | "edit" = "edit";
+
+  if (type === "PIX_RECEIPT_REVIEWED") {
+    category = "pix";
+    const approved = raw?.action === "aprovar";
+    label = approved ? "PIX Aprovado" : "PIX Recusado";
+    const parcLabel = raw?.parcelaNumero ? `Parcela #${raw.parcelaNumero}` : "Parcela";
+    const valStr =
+      approved && Number(raw?.valorPago || 0) > 0
+        ? ` · R$ ${Number(raw.valorPago).toFixed(2).replace(".", ",")}`
+        : "";
+    const reasonStr =
+      !approved && raw?.observacaoAdmin ? ` · Motivo: ${String(raw.observacaoAdmin)}` : "";
+    summary = `${parcLabel}${valStr}${reasonStr}`;
+  } else if (type === "DIGITAL_CONTRACT_SIGNED") {
+    category = "contract";
+    label = "Contrato Assinado";
+    summary = `Cód. ${String(raw?.codigoAutenticacao || "-")} · Empréstimo #${Number(raw?.simIndex ?? 0) + 1}`;
+  } else if (type === "BACKUP_RESTORE") {
+    category = "backup";
+    label = "Backup Restaurado";
+    const s = raw?.summary || {};
+    summary = `Modo: ${raw?.mode === "upsert_all" ? "Atualizar existentes" : "Apenas novos"} · Clientes +${Number(s.clientsInserted || 0)} / ~${Number(s.clientsUpdated || 0)}`;
+  } else if (type === "client_deleted") {
+    category = "danger";
+    label = "Cliente Excluído";
+    const cpf = raw?.clientData?.cpf || raw?.clientData?.dados?.cpf || "";
+    summary = cpf ? `CPF ${cpf}` : "Cadastro removido da lista ativa";
+  } else if (type === "simulation_or_note_modified") {
+    category = "edit";
+    label = "Empréstimo / Nota Alterada";
+    const prevCount = Array.isArray(raw?.previousSimulacoes) ? raw.previousSimulacoes.length : 0;
+    const nextCount = Array.isArray(raw?.newSimulacoes) ? raw.newSimulacoes.length : 0;
+    summary =
+      prevCount > nextCount
+        ? `Quantidade de empréstimos reduzida de ${prevCount} para ${nextCount}`
+        : "Anotações ou simulações modificadas";
+  } else {
+    summary = `Evento: ${type}`;
+  }
+
+  return {
+    id: docId,
+    type,
+    category,
+    label,
+    clientId,
+    clientName,
+    timestamp,
+    timestampBR,
+    summary,
+    actor: typeof raw?.actor === "string" ? raw.actor : "",
+    canRestoreClient:
+      type === "client_deleted" &&
+      Boolean(clientId) &&
+      Boolean(raw?.clientData) &&
+      !activeClientIds.has(clientId),
+  };
+}
+
+app.get("/api/admin/audit-history", requireAdmin, async (req, res) => {
+  try {
+    if (!db) {
+      return res.json({ ok: true, entries: [], totalCount: 0 });
+    }
+
+    const typeFilter = typeof req.query.type === "string" ? req.query.type.trim() : "all";
+    const search = typeof req.query.search === "string" ? req.query.search.trim().toLowerCase() : "";
+    const parsedLimit = Number(req.query.limit || 80);
+    const limit = Number.isFinite(parsedLimit)
+      ? Math.max(1, Math.min(200, Math.floor(parsedLimit)))
+      : 80;
+
+    const [auditSnap, clientsSnap] = await Promise.all([
+      db.collection("audit_history").get(),
+      db.collection("clients").get(),
+    ]);
+
+    const activeClientIds = new Set<string>(clientsSnap.docs.map((d: any) => String(d.id)));
+    const allFormatted = auditSnap.docs
+      .map((d: any) => formatAuditEntryForAdmin(String(d.id), d.data() || {}, activeClientIds))
+      .sort((a: any, b: any) =>
+        String(b.timestamp || "").localeCompare(String(a.timestamp || "")),
+      );
+
+    const filtered = allFormatted.filter((entry: any) => {
+      if (typeFilter && typeFilter !== "all" && entry.type !== typeFilter) {
+        return false;
+      }
+      if (search) {
+        const haystack =
+          `${entry.label} ${entry.clientName} ${entry.clientId} ${entry.summary} ${entry.actor}`.toLowerCase();
+        if (!haystack.includes(search)) return false;
+      }
+      return true;
+    });
+
+    res.json({
+      ok: true,
+      entries: filtered.slice(0, limit),
+      totalCount: filtered.length,
+    });
+  } catch (error: any) {
+    console.error("Failed to fetch audit history:", error);
+    res.status(500).json({ ok: false, error: error?.message || "Falha ao carregar histórico de auditoria." });
+  }
+});
+
+app.post("/api/admin/audit-history/:auditId/restore-client", requireAdmin, async (req, res) => {
+  try {
+    if (!db) {
+      return res.status(400).json({ ok: false, error: "Auditoria indisponível no modo local." });
+    }
+    const auditId = String(req.params.auditId || "").trim();
+    if (!auditId || auditId.includes("/") || auditId.length > 160) {
+      return res.status(400).json({ ok: false, error: "Identificador de auditoria inválido." });
+    }
+
+    const auditSnap = await getDoc(doc(db, "audit_history", auditId));
+    if (!auditSnap.exists()) {
+      return res.status(404).json({ ok: false, error: "Registro de auditoria não encontrado." });
+    }
+
+    const auditData = auditSnap.data() || {};
+    if (auditData.type !== "client_deleted" || !auditData.clientData || typeof auditData.clientData !== "object") {
+      return res.status(400).json({ ok: false, error: "Este registro não contém um cliente excluído para restaurar." });
+    }
+
+    const targetId = String(auditData.clientId || auditData.clientData.id || "").trim();
+    if (!targetId || targetId.includes("/") || targetId.length > 128) {
+      return res.status(400).json({ ok: false, error: "ID de cliente inválido no registro de auditoria." });
+    }
+
+    const existingSnap = await getDoc(doc(db, "clients", targetId));
+    if (existingSnap.exists()) {
+      return res.status(409).json({ ok: false, error: "Este cliente já existe na base ativa." });
+    }
+
+    const sanitized = sanitizeForFirestore({ ...auditData.clientData, id: targetId });
+    await setDoc(doc(db, "clients", targetId), sanitized);
+    const restoredMerged = mergeClientDocData(targetId, sanitized);
+    upsertClientInCache(restoredMerged);
+    broadcastUpdate("UPDATE_CLIENTS", { clientId: targetId });
+
+    const now = new Date();
+    void setDoc(
+      doc(db, "audit_history", `restored_${now.getTime()}_${crypto.randomUUID().slice(0, 8)}`),
+      {
+        type: "BACKUP_RESTORE",
+        clientId: targetId,
+        clientName: restoredMerged.nomeCompleto || "Cliente",
+        timestamp: now.toISOString(),
+        mode: "audit_client_restore",
+        summary: { clientsInserted: 1, clientsUpdated: 0 },
+        actor: (req as AuthRequest).user?.email || "admin",
+      },
+    ).catch(() => {});
+
+    res.json({ ok: true, client: restoredMerged });
+  } catch (error: any) {
+    console.error("Failed to restore deleted client from audit:", error);
+    res.status(500).json({ ok: false, error: error?.message || "Falha ao restaurar cliente excluído." });
+  }
+});
+
+const SAFE_BACKUP_DOC_ID_RE = /^[a-zA-Z0-9_-]{1,128}$/;
+const DANGEROUS_OBJECT_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
+function stripDangerousObjectKeys(val: any, depth = 0): any {
+  if (depth > 20 || val === null || typeof val !== "object") {
+    return val;
+  }
+  if (Array.isArray(val)) {
+    return val.map((item) => stripDangerousObjectKeys(item, depth + 1));
+  }
+  const clean: Record<string, any> = {};
+  for (const [k, v] of Object.entries(val)) {
+    if (DANGEROUS_OBJECT_KEYS.has(k)) continue;
+    clean[k] = stripDangerousObjectKeys(v, depth + 1);
+  }
+  return clean;
+}
+
+function validateAndNormalizeBackupPayload(rawBody: any):
+  | {
+      ok: true;
+      data: {
+        backupMeta: { generatedAt: string; engine: string; format: string };
+        clients: any[];
+        legacyAdminTransactionsDoc: any | null;
+        produtos: any[];
+        chats: any[];
+        admin_transactions: any[];
+        adminSettings: Record<string, any> | null;
+        whatsapp_schedule_logs: any[];
+        audit_history: any[];
+      };
+    }
+  | { ok: false; error: string } {
+  const rawBackup = rawBody?.backup;
+  if (!rawBackup || typeof rawBackup !== "object" || Array.isArray(rawBackup)) {
+    return { ok: false, error: "Arquivo inválido: estrutura de backup ausente." };
+  }
+
+  const backup = stripDangerousObjectKeys(rawBackup);
+  const hasAnySection =
+    Array.isArray(backup.clients) ||
+    Array.isArray(backup.produtos) ||
+    Array.isArray(backup.chats) ||
+    Array.isArray(backup.admin_transactions) ||
+    Array.isArray(backup.whatsapp_schedule_logs) ||
+    Array.isArray(backup.audit_history) ||
+    Array.isArray(backup.admin_settings) ||
+    (backup.admin_settings && typeof backup.admin_settings === "object");
+
+  if (!hasAnySection) {
+    return {
+      ok: false,
+      error: "O arquivo selecionado não contém coleções reconhecidas de backup do GM-Empréstimo.",
+    };
+  }
+
+  const rawClients = Array.isArray(backup.clients) ? backup.clients : [];
+  let legacyAdminTransactionsDoc: any | null = null;
+  const normalizedClients: any[] = [];
+  for (const rawItem of rawClients) {
+    if (!rawItem || typeof rawItem !== "object" || Array.isArray(rawItem)) continue;
+    if (rawItem.id === "admin-transactions") {
+      legacyAdminTransactionsDoc = rawItem;
+      continue;
+    }
+    const merged = mergeClientDocData(String(rawItem.id || ""), rawItem);
+    delete merged.clientToken;
+    normalizedClients.push(merged);
+  }
+
+  const normalizedProdutos = (Array.isArray(backup.produtos) ? backup.produtos : []).filter(
+    (p: any) => p && typeof p === "object" && !Array.isArray(p),
+  );
+  const normalizedChats = (Array.isArray(backup.chats) ? backup.chats : []).filter(
+    (c: any) => c && typeof c === "object" && !Array.isArray(c),
+  );
+  const normalizedTransactions = (
+    Array.isArray(backup.admin_transactions) ? backup.admin_transactions : []
+  ).filter((t: any) => t && typeof t === "object" && !Array.isArray(t));
+  const normalizedScheduleLogs = (
+    Array.isArray(backup.whatsapp_schedule_logs) ? backup.whatsapp_schedule_logs : []
+  ).filter((l: any) => l && typeof l === "object" && !Array.isArray(l));
+  const normalizedAudit = (Array.isArray(backup.audit_history) ? backup.audit_history : []).filter(
+    (a: any) => a && typeof a === "object" && !Array.isArray(a),
+  );
+
+  let rawSettings: Record<string, any> | null = null;
+  if (Array.isArray(backup.admin_settings) && backup.admin_settings.length > 0) {
+    const picked =
+      backup.admin_settings.find((s: any) => s && s.id === "1") || backup.admin_settings[0];
+    if (picked && typeof picked === "object") {
+      const { adminCredential: _c, vapidKeys: _v, id: _id, ...safeRest } = picked;
+      rawSettings = safeRest;
+    }
+  } else if (
+    backup.admin_settings &&
+    typeof backup.admin_settings === "object" &&
+    !Array.isArray(backup.admin_settings)
+  ) {
+    const { adminCredential: _c, vapidKeys: _v, id: _id, ...safeRest } = backup.admin_settings;
+    rawSettings = safeRest;
+  }
+
+  const meta =
+    backup.backupMeta && typeof backup.backupMeta === "object" ? backup.backupMeta : {};
+
+  return {
+    ok: true,
+    data: {
+      backupMeta: {
+        generatedAt: typeof meta.generatedAt === "string" ? meta.generatedAt : "",
+        engine: typeof meta.engine === "string" ? meta.engine : "desconhecido",
+        format: typeof meta.format === "string" ? meta.format : "json",
+      },
+      clients: normalizedClients,
+      legacyAdminTransactionsDoc,
+      produtos: normalizedProdutos,
+      chats: normalizedChats,
+      admin_transactions: normalizedTransactions,
+      adminSettings: rawSettings,
+      whatsapp_schedule_logs: normalizedScheduleLogs,
+      audit_history: normalizedAudit,
+    },
+  };
+}
+
+app.post("/api/backup/preview", requireAdmin, async (req, res) => {
+  applyNoStoreHeaders(res);
+  try {
+    const validated = validateAndNormalizeBackupPayload(req.body);
+    if ("error" in validated) {
+      return res.status(400).json({ ok: false, error: validated.error });
+    }
+    const parsed = validated.data;
+    const engine = db?.isCloudSql ? "cloudsql" : db ? "firestore" : "local";
+
+    const existingClientsList = await loadAllClientsForSchedule();
+    const existingClientIds = new Set<string>();
+    const existingCpfs = new Set<string>();
+    for (const c of existingClientsList) {
+      if (!c || c.id === "admin-transactions") continue;
+      if (c.id) existingClientIds.add(String(c.id));
+      const d = normalizeCpfDigits(c.cpf);
+      if (d.length === 11) existingCpfs.add(d);
+    }
+
+    let clientNewCount = 0;
+    let clientExistingCount = 0;
+    let missingCpfCount = 0;
+    const seenBackupCpfs = new Set<string>();
+    let duplicateCpfInBackupCount = 0;
+    const sampleNewNames: string[] = [];
+    const sampleExistingNames: string[] = [];
+
+    for (const c of parsed.clients) {
+      const id = String(c.id || "");
+      const digits = normalizeCpfDigits(c.cpf);
+      if (digits.length !== 11) {
+        missingCpfCount++;
+      } else {
+        if (seenBackupCpfs.has(digits)) duplicateCpfInBackupCount++;
+        seenBackupCpfs.add(digits);
+      }
+
+      const matchesExisting =
+        (id && existingClientIds.has(id)) || (digits.length === 11 && existingCpfs.has(digits));
+      const label = String(c.nomeCompleto || c.cpf || id || "Sem nome");
+      if (matchesExisting) {
+        clientExistingCount++;
+        if (sampleExistingNames.length < 10) sampleExistingNames.push(label);
+      } else {
+        clientNewCount++;
+        if (sampleNewNames.length < 10) sampleNewNames.push(label);
+      }
+    }
+
+    const countExistingMatches = async (
+      colName: string,
+      items: any[],
+      mockArr?: any[],
+    ): Promise<{ totalInBackup: number; newCount: number; existingCount: number }> => {
+      const existingIds = new Set<string>();
+      if (!db) {
+        (mockArr || []).forEach((item: any) => {
+          if (item?.id) existingIds.add(String(item.id));
+        });
+      } else {
+        const snap = await db.collection(colName).get();
+        snap.forEach((docSnap: any) => existingIds.add(String(docSnap.id)));
+      }
+      let newCount = 0;
+      let existingCount = 0;
+      for (const item of items) {
+        const itemId = String(item?.id || "");
+        if (itemId && existingIds.has(itemId)) existingCount++;
+        else newCount++;
+      }
+      return { totalInBackup: items.length, newCount, existingCount };
+    };
+
+    const [produtosStats, chatsStats, transactionsStats, schedStats, auditStats] =
+      await Promise.all([
+        countExistingMatches("produtos", parsed.produtos, mockProdutos),
+        countExistingMatches("chats", parsed.chats, Object.keys(mockChats).map((id) => ({ id }))),
+        countExistingMatches("admin_transactions", parsed.admin_transactions),
+        countExistingMatches("whatsapp_schedule_logs", parsed.whatsapp_schedule_logs, mockScheduleLogs),
+        countExistingMatches("audit_history", parsed.audit_history),
+      ]);
+
+    const totalMessagesInBackup = parsed.chats.reduce(
+      (sum, ch) => sum + (Array.isArray(ch.messages) ? ch.messages.length : 0),
+      0,
+    );
+
+    res.json({
+      ok: true,
+      engine,
+      dbLabel:
+        engine === "cloudsql"
+          ? "Cloud SQL (Principal)"
+          : engine === "firestore"
+            ? `Firestore (${firebaseProjectId})`
+            : "Armazenamento Local",
+      preview: {
+        backupMeta: parsed.backupMeta,
+        sections: {
+          clients: {
+            totalInBackup: parsed.clients.length,
+            newCount: clientNewCount,
+            existingCount: clientExistingCount,
+            missingCpfCount,
+            duplicateCpfInBackupCount,
+            sampleNewNames,
+            sampleExistingNames,
+          },
+          produtos: produtosStats,
+          chats: {
+            ...chatsStats,
+            totalMessagesInBackup,
+          },
+          admin_transactions: {
+            ...transactionsStats,
+            hasLegacyDoc: Boolean(parsed.legacyAdminTransactionsDoc),
+          },
+          admin_settings: {
+            available: Boolean(parsed.adminSettings),
+          },
+          whatsapp_schedule_logs: schedStats,
+          audit_history: auditStats,
+        },
+      },
+    });
+  } catch (error: any) {
+    console.error("Backup preview failed:", error);
+    res.status(500).json({
+      ok: false,
+      error: error?.message || "Falha ao analisar o arquivo de backup.",
+    });
+  }
+});
+
+app.post("/api/backup/restore", requireAdmin, async (req, res) => {
+  applyNoStoreHeaders(res);
+  try {
+    const validated = validateAndNormalizeBackupPayload(req.body);
+    if ("error" in validated) {
+      return res.status(400).json({ ok: false, error: validated.error });
+    }
+    const parsed = validated.data;
+    const mode: "merge_missing" | "upsert_all" =
+      req.body?.mode === "upsert_all" ? "upsert_all" : "merge_missing";
+
+    const rawSections =
+      req.body?.includeSections && typeof req.body.includeSections === "object"
+        ? req.body.includeSections
+        : {};
+    const includeSections = {
+      clients: rawSections.clients !== false,
+      produtos: rawSections.produtos !== false,
+      chats: rawSections.chats !== false,
+      admin_transactions: rawSections.admin_transactions !== false,
+      admin_settings: rawSections.admin_settings === true,
+      whatsapp_schedule_logs: rawSections.whatsapp_schedule_logs !== false,
+      audit_history: rawSections.audit_history !== false,
+    };
+
+    const summary = {
+      clientsCreated: 0,
+      clientsUpdated: 0,
+      clientsSkipped: 0,
+      produtosRestored: 0,
+      produtosSkipped: 0,
+      chatsRestored: 0,
+      messagesRestored: 0,
+      transactionsRestored: 0,
+      scheduleLogsRestored: 0,
+      auditRestored: 0,
+      settingsRestored: false,
+    };
+
+    // 1. Restore clients
+    if (includeSections.clients && parsed.clients.length > 0) {
+      const existingList = await loadAllClientsForSchedule();
+      const existingById = new Map<string, any>();
+      const existingByCpf = new Map<string, any>();
+      for (const ec of existingList) {
+        if (!ec || ec.id === "admin-transactions") continue;
+        if (ec.id) existingById.set(String(ec.id), ec);
+        const cpfD = normalizeCpfDigits(ec.cpf);
+        if (cpfD.length === 11 && !existingByCpf.has(cpfD)) {
+          existingByCpf.set(cpfD, ec);
+        }
+      }
+
+      for (const rawClient of parsed.clients) {
+        const rawId = String(rawClient.id || "");
+        const cpfDigits = normalizeCpfDigits(rawClient.cpf);
+        const match =
+          (rawId && existingById.get(rawId)) ||
+          (cpfDigits.length === 11 ? existingByCpf.get(cpfDigits) : undefined);
+
+        if (match && mode === "merge_missing") {
+          summary.clientsSkipped++;
+          continue;
+        }
+
+        const targetId = match
+          ? String(match.id)
+          : SAFE_BACKUP_DOC_ID_RE.test(rawId) && !existingById.has(rawId)
+            ? rawId
+            : crypto.randomUUID();
+
+        const formattedCpf =
+          cpfDigits.length === 11 ? cpfDigits : String(rawClient.cpf || "").trim();
+        const nomeCompleto = String(
+          rawClient.nomeCompleto || rawClient.nome || match?.nomeCompleto || "Cliente",
+        );
+        const dataCadastro = String(
+          rawClient.dataCadastro || match?.dataCadastro || new Date().toISOString(),
+        );
+        const dataAtualizacaoDados = rawClient.dataAtualizacaoDados
+          ? String(rawClient.dataAtualizacaoDados)
+          : undefined;
+        const fichaVisualizada = Boolean(rawClient.fichaVisualizada ?? false);
+        const arquivosArr = Array.isArray(rawClient.arquivos) ? rawClient.arquivos : [];
+
+        const {
+          id: _i,
+          cpf: _cpf,
+          nomeCompleto: _nc,
+          dataCadastro: _dc,
+          dataAtualizacaoDados: _dad,
+          fichaVisualizada: _fv,
+          arquivos: _arq,
+          dados: _nestedDados,
+          clientToken: _ct,
+          ...restFields
+        } = rawClient;
+
+        const dadosObj = {
+          ...restFields,
+          nomeCompleto,
+          cpf: formattedCpf,
+          dataCadastro,
+          ...(dataAtualizacaoDados ? { dataAtualizacaoDados } : {}),
+          fichaVisualizada,
+        };
+
+        if (!db) {
+          const mockIdx = mockClients.findIndex((m) => m.id === targetId);
+          const mockPayload = {
+            id: targetId,
+            cpf: formattedCpf,
+            nomeCompleto,
+            dataCadastro,
+            ...(dataAtualizacaoDados ? { dataAtualizacaoDados } : {}),
+            fichaVisualizada,
+            arquivos: arquivosArr,
+            ...dadosObj,
+          };
+          if (mockIdx >= 0) mockClients[mockIdx] = mockPayload;
+          else mockClients.push(mockPayload);
+        } else {
+          const savedDoc = sanitizeForFirestore({
+            id: targetId,
+            cpf: formattedCpf,
+            nomeCompleto,
+            dataCadastro,
+            ...(dataAtualizacaoDados ? { dataAtualizacaoDados } : {}),
+            fichaVisualizada,
+            arquivos: arquivosArr,
+            dados: dadosObj,
+          });
+          await setDoc(doc(db, "clients", targetId), savedDoc);
+        }
+
+        const mergedEntry = {
+          id: targetId,
+          cpf: formattedCpf,
+          nomeCompleto,
+          dataCadastro,
+          ...(dataAtualizacaoDados ? { dataAtualizacaoDados } : {}),
+          fichaVisualizada,
+          arquivos: arquivosArr,
+          ...dadosObj,
+        };
+        existingById.set(targetId, mergedEntry);
+        if (cpfDigits.length === 11) existingByCpf.set(cpfDigits, mergedEntry);
+
+        if (match) summary.clientsUpdated++;
+        else summary.clientsCreated++;
+      }
+      if (!db) syncData();
+      invalidateClientsCache();
+    }
+
+    // 2. Restore produtos
+    if (includeSections.produtos && parsed.produtos.length > 0) {
+      const existingProdIds = new Set<string>();
+      if (!db) {
+        mockProdutos.forEach((p: any) => existingProdIds.add(String(p.id)));
+      } else {
+        const snap = await db.collection("produtos").get();
+        snap.forEach((d: any) => existingProdIds.add(String(d.id)));
+      }
+
+      for (const prod of parsed.produtos) {
+        const prodId = SAFE_BACKUP_DOC_ID_RE.test(String(prod.id || ""))
+          ? String(prod.id)
+          : crypto.randomUUID();
+        const exists = existingProdIds.has(prodId);
+        if (exists && mode === "merge_missing") {
+          summary.produtosSkipped++;
+          continue;
+        }
+        const prodPayload = {
+          id: prodId,
+          nome: String(prod.nome || ""),
+          descricao: String(prod.descricao || ""),
+          preco: prod.preco ?? "",
+          precoOferta: prod.precoOferta ?? "",
+          imagemUrl: String(prod.imagemUrl || ""),
+        };
+        if (!db) {
+          const idx = mockProdutos.findIndex((p: any) => p.id === prodId);
+          if (idx >= 0) mockProdutos[idx] = prodPayload;
+          else mockProdutos.push(prodPayload);
+        } else {
+          await setDoc(doc(db, "produtos", prodId), sanitizeForFirestore(prodPayload));
+        }
+        existingProdIds.add(prodId);
+        summary.produtosRestored++;
+      }
+      if (!db) syncData();
+      invalidateProdutosCache();
+    }
+
+    // 3. Restore chats & messages
+    if (includeSections.chats && parsed.chats.length > 0) {
+      const existingChatIds = new Set<string>();
+      if (!db) {
+        Object.keys(mockChats).forEach((id) => existingChatIds.add(id));
+      } else {
+        const snap = await db.collection("chats").get();
+        snap.forEach((d: any) => existingChatIds.add(String(d.id)));
+      }
+
+      for (const chat of parsed.chats) {
+        const chatId = String(chat.id || "");
+        if (!SAFE_BACKUP_DOC_ID_RE.test(chatId)) continue;
+        const exists = existingChatIds.has(chatId);
+        if (!exists || mode === "upsert_all") {
+          const summaryDoc = {
+            id: chatId,
+            clientName: String(chat.clientName || ""),
+            lastMessage: String(chat.lastMessage || ""),
+            lastMessageTimestamp: String(chat.lastMessageTimestamp || ""),
+            lastSender: String(chat.lastSender || "client"),
+            unreadAdmin: Number(chat.unreadAdmin || 0),
+            unreadClient: Number(chat.unreadClient || 0),
+          };
+          if (!db) {
+            mockChats[chatId] = {
+              summary: summaryDoc,
+              messages: mockChats[chatId]?.messages || [],
+            };
+          } else {
+            await setDoc(doc(db, "chats", chatId), sanitizeForFirestore(summaryDoc));
+          }
+          existingChatIds.add(chatId);
+          summary.chatsRestored++;
+        }
+
+        const msgs = Array.isArray(chat.messages) ? chat.messages : [];
+        if (msgs.length > 0) {
+          const existingMsgIds = new Set<string>();
+          if (!db) {
+            (mockChats[chatId]?.messages || []).forEach((m: any) => {
+              if (m?.id) existingMsgIds.add(String(m.id));
+            });
+          } else {
+            const msgSnap = await db.collection("chats").doc(chatId).collection("messages").get();
+            msgSnap.forEach((m: any) => existingMsgIds.add(String(m.id)));
+          }
+
+          for (const m of msgs) {
+            if (!m || typeof m !== "object") continue;
+            const msgId = SAFE_BACKUP_DOC_ID_RE.test(String(m.id || ""))
+              ? String(m.id)
+              : crypto.randomUUID();
+            if (existingMsgIds.has(msgId) && mode === "merge_missing") continue;
+            const msgPayload = {
+              id: msgId,
+              sender: String(m.sender || "client"),
+              text: String(m.text || ""),
+              timestamp: String(m.timestamp || new Date().toISOString()),
+              read: Boolean(m.read ?? true),
+            };
+            if (!db) {
+              if (!mockChats[chatId]) mockChats[chatId] = { summary: { id: chatId }, messages: [] };
+              const idx = mockChats[chatId].messages.findIndex((x: any) => x.id === msgId);
+              if (idx >= 0) mockChats[chatId].messages[idx] = msgPayload;
+              else mockChats[chatId].messages.push(msgPayload);
+            } else {
+              await setDoc(
+                doc(db, "chats", chatId, "messages", msgId),
+                sanitizeForFirestore(msgPayload),
+              );
+            }
+            existingMsgIds.add(msgId);
+            summary.messagesRestored++;
+          }
+        }
+      }
+      if (!db) syncData();
+    }
+
+    // 4. Restore admin_transactions
+    if (includeSections.admin_transactions) {
+      if (parsed.admin_transactions.length > 0 && db) {
+        const existingTxIds = new Set<string>();
+        const txSnap = await db.collection("admin_transactions").get();
+        txSnap.forEach((d: any) => existingTxIds.add(String(d.id)));
+        for (const tx of parsed.admin_transactions) {
+          const txId = SAFE_BACKUP_DOC_ID_RE.test(String(tx.id || ""))
+            ? String(tx.id)
+            : crypto.randomUUID();
+          if (existingTxIds.has(txId) && mode === "merge_missing") continue;
+          await setDoc(
+            doc(db, "admin_transactions", txId),
+            sanitizeForFirestore({ ...tx, id: txId }),
+          );
+          existingTxIds.add(txId);
+          summary.transactionsRestored++;
+        }
+      }
+      if (parsed.legacyAdminTransactionsDoc && db) {
+        const existingLegacy = await getDoc(doc(db, "clients", "admin-transactions"));
+        if (!existingLegacy.exists() || mode === "upsert_all") {
+          const { id: _lid, ...restLegacy } = parsed.legacyAdminTransactionsDoc;
+          await setDoc(
+            doc(db, "clients", "admin-transactions"),
+            sanitizeForFirestore({
+              id: "admin-transactions",
+              nomeCompleto: "Admin Transactions",
+              cpf: "",
+              dataCadastro: new Date().toISOString(),
+              arquivos: [],
+              dados: restLegacy,
+            }),
+          );
+          summary.transactionsRestored++;
+        }
+      }
+    }
+
+    // 5. Restore whatsapp_schedule_logs
+    if (includeSections.whatsapp_schedule_logs && parsed.whatsapp_schedule_logs.length > 0) {
+      const existingLogIds = new Set<string>();
+      if (!db) {
+        mockScheduleLogs.forEach((l: any) => existingLogIds.add(String(l.id)));
+      } else {
+        const snap = await db.collection("whatsapp_schedule_logs").get();
+        snap.forEach((d: any) => existingLogIds.add(String(d.id)));
+      }
+      for (const logItem of parsed.whatsapp_schedule_logs) {
+        const logId = SAFE_BACKUP_DOC_ID_RE.test(String(logItem.id || ""))
+          ? String(logItem.id)
+          : crypto.randomUUID();
+        if (existingLogIds.has(logId) && mode === "merge_missing") continue;
+        const cleanLog = { ...logItem, id: logId };
+        if (!db) {
+          const idx = mockScheduleLogs.findIndex((x: any) => x.id === logId);
+          if (idx >= 0) mockScheduleLogs[idx] = cleanLog;
+          else mockScheduleLogs.push(cleanLog);
+        } else {
+          await setDoc(doc(db, "whatsapp_schedule_logs", logId), sanitizeForFirestore(cleanLog));
+        }
+        existingLogIds.add(logId);
+        summary.scheduleLogsRestored++;
+      }
+      if (!db) syncData();
+      invalidateScheduleLogsCache();
+    }
+
+    // 6. Restore audit_history
+    if (includeSections.audit_history && parsed.audit_history.length > 0 && db) {
+      const existingAuditIds = new Set<string>();
+      const snap = await db.collection("audit_history").get();
+      snap.forEach((d: any) => existingAuditIds.add(String(d.id)));
+      for (const entry of parsed.audit_history) {
+        const entryId = SAFE_BACKUP_DOC_ID_RE.test(String(entry.id || ""))
+          ? String(entry.id)
+          : crypto.randomUUID();
+        if (existingAuditIds.has(entryId) && mode === "merge_missing") continue;
+        await setDoc(
+          doc(db, "audit_history", entryId),
+          sanitizeForFirestore({ ...entry, id: entryId }),
+        );
+        existingAuditIds.add(entryId);
+        summary.auditRestored++;
+      }
+    }
+
+    // 7. Restore admin_settings (optional, never overwrites credentials/vapidKeys)
+    if (includeSections.admin_settings && parsed.adminSettings) {
+      await enqueueSettingsWrite(async () => {
+        const currentSettings = await loadServerSettings(true);
+        const {
+          adminCredential: _c,
+          vapidKeys: _v,
+          ...safeIncoming
+        } = parsed.adminSettings as Record<string, any>;
+
+        const combined =
+          mode === "merge_missing"
+            ? normalizeLoadedSettings({ ...safeIncoming, ...currentSettings })
+            : normalizeLoadedSettings({ ...currentSettings, ...safeIncoming });
+
+        if (!db) {
+          mockSettings = {
+            ...combined,
+            ...(mockSettings?.adminCredential ? { adminCredential: mockSettings.adminCredential } : {}),
+          };
+          syncData();
+        } else {
+          await setDoc(
+            doc(db, "admin_settings", "1"),
+            sanitizeForFirestore(combined),
+            { merge: true },
+          );
+          await setDoc(
+            doc(db, "public_settings", "1"),
+            sanitizeForFirestore({
+              ...pickPublicSettings(combined),
+              updatedAt: new Date().toISOString(),
+            }),
+            { merge: true },
+          );
+          invalidateSettingsCache();
+        }
+      });
+      summary.settingsRestored = true;
+    }
+
+    // Record restore audit log
+    if (db) {
+      try {
+        const auditId = `restore_${Date.now()}_${crypto.randomUUID().slice(0, 8)}`;
+        await setDoc(doc(db, "audit_history", auditId), {
+          id: auditId,
+          type: "BACKUP_RESTORE",
+          timestamp: new Date().toISOString(),
+          mode,
+          summary,
+          backupGeneratedAt: parsed.backupMeta.generatedAt || null,
+        });
+      } catch (auditErr) {
+        console.warn("Could not write backup restore audit entry:", auditErr);
+      }
+    }
+
+    broadcastUpdate("UPDATE_CLIENTS");
+    broadcastUpdate("UPDATE_PRODUCTS");
+    broadcastUpdate("UPDATE_SETTINGS");
+
+    res.json({
+      ok: true,
+      mode,
+      summary,
+    });
+  } catch (error: any) {
+    console.error("Backup restore failed:", error);
+    res.status(500).json({
+      ok: false,
+      error: error?.message || "Falha ao restaurar o arquivo de backup.",
+    });
   }
 });
 

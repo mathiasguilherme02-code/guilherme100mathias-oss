@@ -810,3 +810,256 @@ export const exportEmprestimoSimplificadoPDF = ({
   );
 };
 
+export interface DigitalContractData {
+  assinado?: boolean;
+  codigoAutenticacao?: string;
+  assinadoEm?: string;
+  assinadoEmBR?: string;
+  nomeSignatario?: string;
+  cpfSignatario?: string;
+  signatureDataUrl?: string;
+  assinaturaTexto?: string;
+  hasSignatureImage?: boolean;
+  aceiteTermos?: boolean;
+}
+
+export interface ExportDigitalContractPDFParams {
+  clientName: string;
+  clientCpf: string;
+  clientPhone: string;
+  clientAddress: string;
+  loanNumber: number;
+  loanDate: string;
+  prazoLabel: string;
+  principalValue: number;
+  totalValue: number;
+  taxaJurosLabel: string;
+  taxaMoraLabel: string;
+  parcelas: Array<{
+    numero: number;
+    dataVencimento: string;
+    valor: number;
+    paga: boolean;
+    statusLabel: string;
+  }>;
+  contratoDigital?: DigitalContractData | null;
+  formatCurrency: (val: number) => string;
+  formatDate: (val: string) => string;
+}
+
+export const exportDigitalContractPDF = ({
+  clientName,
+  clientCpf,
+  clientPhone,
+  clientAddress,
+  loanNumber,
+  loanDate,
+  prazoLabel,
+  principalValue,
+  totalValue,
+  taxaJurosLabel,
+  taxaMoraLabel,
+  parcelas,
+  contratoDigital,
+  formatCurrency,
+  formatDate,
+}: ExportDigitalContractPDFParams) => {
+  const doc = new jsPDF({ orientation: "portrait", unit: "mm", format: "a4" });
+  const pageWidth = doc.internal.pageSize.getWidth();
+
+  let cursorY = addPdfHeaderAndFooters(
+    doc,
+    "NOTA PROMISSÓRIA E CONTRATO DIGITAL — GM-EMPRÉSTIMO",
+    `Instrumento Particular de Confissão de Dívida · Contrato #${loanNumber} (${loanDate || "Data atual"})`,
+    `Emitido em: ${getNowFormatted()}`,
+  );
+
+  // Quadro Identificação do Devedor / Emitente
+  doc.setFillColor(248, 250, 252);
+  doc.setDrawColor(226, 232, 240);
+  doc.roundedRect(14, cursorY, pageWidth - 28, 24, 2, 2, "FD");
+
+  doc.setFont("helvetica", "bold");
+  doc.setFontSize(9.5);
+  doc.setTextColor(15, 23, 42);
+  doc.text("IDENTIFICAÇÃO DO EMITENTE / DEVEDOR", 18, cursorY + 5.5);
+
+  doc.setFont("helvetica", "normal");
+  doc.setFontSize(8.8);
+  doc.setTextColor(51, 65, 85);
+  doc.text(`Nome: ${clientName || "-"}`, 18, cursorY + 11);
+  doc.text(`CPF: ${clientCpf || "-"}    ·    Telefone: ${clientPhone || "-"}`, 18, cursorY + 16);
+  doc.text(`Endereço: ${(clientAddress || "Conforme ficha cadastral").slice(0, 88)}`, 18, cursorY + 21);
+
+  cursorY += 29;
+
+  // Quadro Condições Financeiras
+  doc.setFillColor(254, 252, 232);
+  doc.setDrawColor(250, 204, 21);
+  doc.roundedRect(14, cursorY, pageWidth - 28, 22, 2, 2, "FD");
+
+  doc.setFont("helvetica", "bold");
+  doc.setFontSize(9.5);
+  doc.setTextColor(113, 63, 18);
+  doc.text("RESUMO DAS CONDIÇÕES APROVADAS", 18, cursorY + 5.5);
+
+  doc.setFont("helvetica", "normal");
+  doc.setFontSize(8.8);
+  doc.setTextColor(30, 41, 59);
+  doc.text(
+    `Valor Liberado (Principal): ${formatCurrency(principalValue)}    ·    Total do Contrato: ${formatCurrency(totalValue)}`,
+    18,
+    cursorY + 11.5,
+  );
+  doc.text(
+    `Plano / Parcelamento: ${prazoLabel}    ·    Juros: ${taxaJurosLabel}    ·    Mora em atraso: ${taxaMoraLabel}`,
+    18,
+    cursorY + 17.5,
+  );
+
+  cursorY += 27;
+
+  // Cláusulas do compromisso
+  doc.setFont("helvetica", "bold");
+  doc.setFontSize(9.5);
+  doc.setTextColor(15, 23, 42);
+  doc.text("CLÁUSULAS E DECLARAÇÃO DE CONFISSÃO DE DÍVIDA", 14, cursorY);
+  cursorY += 4.5;
+
+  doc.setFont("helvetica", "normal");
+  doc.setFontSize(8.2);
+  doc.setTextColor(51, 65, 85);
+  const clauses = [
+    `1. Pelo presente instrumento particular com força de Nota Promissória, o(a) EMITENTE identificado(a) acima reconhece dever e compromete-se a pagar à credora GM-EMPRÉSTIMO o valor total de ${formatCurrency(totalValue)}, dividido nas datas e parcelas discriminadas abaixo.`,
+    `2. Em caso de atraso no pagamento de qualquer parcela, incidirão juros diários de mora conforme taxa informada (${taxaMoraLabel}) até a efetiva quitação ou eventual acordo de congelamento registrado pelo credor.`,
+    `3. O aceite eletrônico acompanhado de assinatura digital na tela, CPF do titular e carimbo de data/hora constitui manifestação inequívoca de vontade e concordância integral com estes termos.`,
+  ];
+
+  for (const clause of clauses) {
+    const wrapped = doc.splitTextToSize(clause, pageWidth - 28);
+    doc.text(wrapped, 14, cursorY);
+    cursorY += wrapped.length * 3.8 + 1.5;
+  }
+
+  cursorY += 2;
+
+  // Tabela de Parcelas
+  autoTable(doc, {
+    startY: cursorY,
+    head: [["Referência", "Data de Vencimento", "Valor Original", "Situação"]],
+    body: parcelas.map((p) => [
+      `Parcela #${p.numero}`,
+      formatDate(p.dataVencimento),
+      formatCurrency(p.valor),
+      p.statusLabel,
+    ]),
+    margin: { left: 14, right: 14 },
+    styles: { fontSize: 8.5, cellPadding: 2.3 },
+    headStyles: {
+      fillColor: [30, 41, 59],
+      textColor: [255, 255, 255],
+      fontStyle: "bold",
+    },
+    alternateRowStyles: { fillColor: [248, 250, 252] },
+    columnStyles: {
+      0: { cellWidth: 36, fontStyle: "bold" },
+      1: { cellWidth: 46 },
+      2: { cellWidth: 42, halign: "right", fontStyle: "bold" },
+      3: { cellWidth: 58 },
+    },
+  });
+
+  const finalY = ((doc as any).lastAutoTable?.finalY || cursorY + 30) + 8;
+  const pageHeight = doc.internal.pageSize.getHeight();
+  let sigY = finalY;
+  if (sigY + 46 > pageHeight - 18) {
+    doc.addPage();
+    sigY = 20;
+  }
+
+  if (contratoDigital?.assinado) {
+    doc.setFillColor(236, 253, 245);
+    doc.setDrawColor(16, 185, 129);
+    doc.roundedRect(14, sigY, pageWidth - 28, 42, 2, 2, "FD");
+
+    doc.setFont("helvetica", "bold");
+    doc.setFontSize(9.5);
+    doc.setTextColor(6, 95, 70);
+    doc.text("ASSINATURA DIGITAL REGISTRADA E VERIFICADA", 18, sigY + 6);
+
+    doc.setFont("helvetica", "normal");
+    doc.setFontSize(8.3);
+    doc.setTextColor(15, 23, 42);
+    doc.text(
+      `Signatário: ${contratoDigital.nomeSignatario || clientName}   ·   CPF: ${contratoDigital.cpfSignatario || clientCpf}`,
+      18,
+      sigY + 12,
+    );
+    doc.text(
+      `Assinado em: ${contratoDigital.assinadoEmBR || "-"}   ·   Código: ${contratoDigital.codigoAutenticacao || "-"}`,
+      18,
+      sigY + 17,
+    );
+
+    if (
+      contratoDigital.signatureDataUrl &&
+      contratoDigital.signatureDataUrl.toLowerCase().startsWith("data:image/png;base64,")
+    ) {
+      try {
+        doc.setFillColor(255, 255, 255);
+        doc.setDrawColor(203, 213, 225);
+        doc.roundedRect(18, sigY + 20, 74, 18, 1.5, 1.5, "FD");
+        doc.addImage(contratoDigital.signatureDataUrl, "PNG", 20, sigY + 21, 70, 16);
+      } catch {
+        doc.text(
+          `Assinatura eletrônica: ${contratoDigital.assinaturaTexto || contratoDigital.nomeSignatario || clientName}`,
+          18,
+          sigY + 28,
+        );
+      }
+    } else {
+      doc.setFont("helvetica", "italic");
+      doc.setFontSize(11);
+      doc.text(
+        `/s/ ${contratoDigital.assinaturaTexto || contratoDigital.nomeSignatario || clientName}`,
+        18,
+        sigY + 29,
+      );
+    }
+  } else {
+    doc.setFillColor(248, 250, 252);
+    doc.setDrawColor(203, 213, 225);
+    doc.roundedRect(14, sigY, pageWidth - 28, 28, 2, 2, "FD");
+    doc.setFont("helvetica", "bold");
+    doc.setFontSize(9);
+    doc.setTextColor(71, 85, 105);
+    doc.text("AGUARDANDO ASSINATURA DIGITAL DO CLIENTE", 18, sigY + 8);
+    doc.setFont("helvetica", "normal");
+    doc.setFontSize(8.2);
+    doc.text(
+      "O cliente ainda não registrou o aceite e a assinatura eletrônica no Portal do Cliente.",
+      18,
+      sigY + 14.5,
+    );
+    doc.line(18, sigY + 23, 108, sigY + 23);
+    doc.setFontSize(7.5);
+    doc.text(`${clientName} (${clientCpf})`, 18, sigY + 26.5);
+  }
+
+  addPageFooters(
+    doc,
+    `GM-Empréstimo · Contrato Digital #${loanNumber} (${clientName})`,
+  );
+
+  const safeSlug =
+    clientName
+      .normalize("NFD")
+      .replace(/[\u0300-\u036f]/g, "")
+      .replace(/[^a-zA-Z0-9]+/g, "-")
+      .replace(/^-|-$/g, "")
+      .toLowerCase() || "cliente";
+
+  doc.save(`contrato-promissoria-${safeSlug}-emprestimo-${loanNumber}.pdf`);
+};
+
+

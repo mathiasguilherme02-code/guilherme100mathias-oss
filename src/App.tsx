@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useRef, useMemo, lazy, Suspense } from "react";
+import JSZip from "jszip";
 import { toast } from "sonner";
 import { getRedirectResult, onAuthStateChanged, signInWithPopup, signInWithRedirect, signOut } from "firebase/auth";
 import { auth as cloudSqlAuth, googleAuthProvider as cloudSqlGoogleProvider } from "./lib/firebase";
@@ -86,6 +87,8 @@ import {
   CalendarPlus,
   ExternalLink,
   Database,
+  Receipt,
+  FileSignature,
 } from "lucide-react";
 import {
   DEFAULT_WHATSAPP_TEMPLATES,
@@ -134,6 +137,26 @@ import { CepLookupStatusBadge } from "./components/CepLookupStatusBadge";
 import type { PixQrModalTarget } from "./components/PixQrModal";
 import { DEFAULT_PIX_CONFIG, PixConfig } from "./utils/pixPayload";
 import type { LoanSimpleReportTarget } from "./components/LoanSimpleReportModal";
+import {
+  compressReceiptFileToDataUrl,
+  PixReceiptQueueBanner,
+  PixReceiptViewerModal,
+  type ParcelComprovantePix,
+  type PendingPixReceiptItem,
+} from "./components/PixReceiptReviewPanel";
+import {
+  DigitalContractModal,
+  type DigitalContractModalTarget,
+} from "./components/DigitalContractModal";
+import {
+  evaluateClientCreditScore,
+  type ClientCreditScoreResult,
+} from "./utils/creditScore";
+import {
+  ClientCreditScoreCard,
+  CreditApprovalAdvisorBanner,
+  CreditScoreMiniBadge,
+} from "./components/ClientCreditScoreCard";
 
 const PushNotificationPanel = lazy(() =>
   import("./components/PushNotificationPanel").then((m) => ({
@@ -166,6 +189,11 @@ const LoanSimpleReportModal = lazy(() =>
 const FeriadosManagementPanel = lazy(() =>
   import("./components/FeriadosManagementPanel").then((m) => ({
     default: m.FeriadosManagementPanel,
+  })),
+);
+const AuditHistoryPanel = lazy(() =>
+  import("./components/AuditHistoryPanel").then((m) => ({
+    default: m.AuditHistoryPanel,
   })),
 );
 const ReminderLeadTimePanel = lazy(() =>
@@ -1531,6 +1559,9 @@ export default function App() {
       clientesPageSize === "all" ? 999999 : clientesPageSize,
     );
   }, [searchTerm, statusFilter, clientesMonth, clientesYear, clientesPageSize]);
+  const [clientesSortOrder, setClientesSortOrder] = useState<
+    "nome" | "score_desc" | "score_asc"
+  >("nome");
   const [selectedClient, setSelectedClient] = useState<any | null>(null);
   const lembretesSectionRef = useRef<HTMLDivElement | null>(null);
   const selectedClientRef = useRef<any | null>(null);
@@ -5733,6 +5764,263 @@ export default function App() {
     }
   };
 
+  const backupFileInputRef = useRef<HTMLInputElement | null>(null);
+  const [importBackupFileName, setImportBackupFileName] = useState("");
+  const [importBackupPayload, setImportBackupPayload] = useState<any>(null);
+  const [isParsingBackupFile, setIsParsingBackupFile] = useState(false);
+  const [isRestoringBackupFile, setIsRestoringBackupFile] = useState(false);
+  const [importRestoreMode, setImportRestoreMode] = useState<
+    "merge_missing" | "upsert_all"
+  >("merge_missing");
+  const [importSections, setImportSections] = useState({
+    clients: true,
+    produtos: true,
+    chats: true,
+    admin_transactions: true,
+    admin_settings: false,
+    whatsapp_schedule_logs: true,
+    audit_history: true,
+  });
+  const [importPreviewData, setImportPreviewData] = useState<{
+    dbLabel: string;
+    preview: {
+      backupMeta: { generatedAt: string; engine: string; format: string };
+      sections: {
+        clients: {
+          totalInBackup: number;
+          newCount: number;
+          existingCount: number;
+          missingCpfCount: number;
+          duplicateCpfInBackupCount: number;
+          sampleNewNames: string[];
+          sampleExistingNames: string[];
+        };
+        produtos: { totalInBackup: number; newCount: number; existingCount: number };
+        chats: {
+          totalInBackup: number;
+          newCount: number;
+          existingCount: number;
+          totalMessagesInBackup: number;
+        };
+        admin_transactions: {
+          totalInBackup: number;
+          newCount: number;
+          existingCount: number;
+          hasLegacyDoc: boolean;
+        };
+        admin_settings: { available: boolean };
+        whatsapp_schedule_logs: {
+          totalInBackup: number;
+          newCount: number;
+          existingCount: number;
+        };
+        audit_history: {
+          totalInBackup: number;
+          newCount: number;
+          existingCount: number;
+        };
+      };
+    };
+  } | null>(null);
+  const [importRestoreResult, setImportRestoreResult] = useState<{
+    type: "success" | "error";
+    text: string;
+    details?: string[];
+  } | null>(null);
+
+  const handleClearImportBackup = () => {
+    setImportBackupFileName("");
+    setImportBackupPayload(null);
+    setImportPreviewData(null);
+    setImportRestoreResult(null);
+    if (backupFileInputRef.current) {
+      backupFileInputRef.current.value = "";
+    }
+  };
+
+  const handleSelectBackupFile = async (
+    e: React.ChangeEvent<HTMLInputElement>,
+  ) => {
+    const file = e.target.files?.[0];
+    if (!file || !adminTokenRef.current) return;
+
+    setIsParsingBackupFile(true);
+    setImportRestoreResult(null);
+    setImportPreviewData(null);
+    setImportBackupPayload(null);
+    setImportBackupFileName(file.name);
+
+    try {
+      let jsonText = "";
+      const lowerName = file.name.toLowerCase();
+      if (lowerName.endsWith(".zip")) {
+        const zip = await JSZip.loadAsync(file);
+        const preferred =
+          zip.file("database_backup.json") ||
+          Object.values(zip.files).find(
+            (f) =>
+              !f.dir &&
+              f.name.toLowerCase().endsWith(".json") &&
+              !f.name.toLowerCase().endsWith("backup_manifest.json"),
+          );
+        if (!preferred) {
+          throw new Error(
+            "O arquivo ZIP não contém um arquivo de backup JSON reconhecido (database_backup.json).",
+          );
+        }
+        jsonText = await preferred.async("string");
+      } else {
+        jsonText = await file.text();
+      }
+
+      let parsedJson: any = null;
+      try {
+        parsedJson = JSON.parse(jsonText);
+      } catch {
+        throw new Error("Não foi possível ler o conteúdo JSON do arquivo selecionado.");
+      }
+
+      const res = await fetch("/api/backup/preview", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${adminTokenRef.current}`,
+        },
+        body: JSON.stringify({ backup: parsedJson }),
+        cache: "no-store",
+      });
+      const data = await res.json().catch(() => null);
+      if (!res.ok || !data?.ok) {
+        throw new Error(
+          data?.error || "Arquivo de backup inválido ou incompatível.",
+        );
+      }
+
+      setImportBackupPayload(parsedJson);
+      setImportPreviewData({
+        dbLabel: data.dbLabel || "Banco ativo",
+        preview: data.preview,
+      });
+      toast.success("Prévia do backup carregada! Confira os números antes de restaurar.");
+    } catch (err: any) {
+      const message =
+        err?.message || "Erro ao analisar o arquivo de backup selecionado.";
+      setImportRestoreResult({ type: "error", text: message });
+      toast.error(message);
+    } finally {
+      setIsParsingBackupFile(false);
+    }
+  };
+
+  const handleConfirmBackupRestore = () => {
+    if (!importBackupPayload || !adminTokenRef.current) return;
+    const anySelected = Object.values(importSections).some(Boolean);
+    if (!anySelected) {
+      toast.warning("Selecione ao menos uma seção do backup para restaurar.");
+      return;
+    }
+
+    const modeLabel =
+      importRestoreMode === "merge_missing"
+        ? "Somente novos / faltantes (Recomendado)"
+        : "Restaurar e atualizar existentes (sem apagar registros atuais)";
+
+    setConfirmModal({
+      title: "Confirmar Restauração de Backup",
+      message: `Deseja importar "${importBackupFileName}" no modo "${modeLabel}"? Registros que existem apenas no banco atual não serão apagados.`,
+      confirmText: "Confirmar Restauração",
+      cancelText: "Cancelar",
+      type: importRestoreMode === "upsert_all" ? "warning" : "info",
+      onConfirm: async () => {
+        setConfirmModal(null);
+        if (!adminTokenRef.current) return;
+        setIsRestoringBackupFile(true);
+        setImportRestoreResult(null);
+        try {
+          const res = await fetch("/api/backup/restore", {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              Authorization: `Bearer ${adminTokenRef.current}`,
+            },
+            body: JSON.stringify({
+              backup: importBackupPayload,
+              mode: importRestoreMode,
+              includeSections: importSections,
+            }),
+            cache: "no-store",
+          });
+          const data = await res.json().catch(() => null);
+          if (!res.ok || !data?.ok) {
+            throw new Error(
+              data?.error || "Falha ao restaurar o backup no servidor.",
+            );
+          }
+
+          const s = data.summary || {};
+          const details: string[] = [
+            `Clientes: ${s.clientsCreated || 0} novo(s), ${s.clientsUpdated || 0} atualizado(s), ${s.clientsSkipped || 0} mantido(s)`,
+            `Produtos restaurados: ${s.produtosRestored || 0}`,
+            `Conversas de chat: ${s.chatsRestored || 0} (${s.messagesRestored || 0} mensagens)`,
+            `Lançamentos/Caixa: ${s.transactionsRestored || 0}`,
+            `Fila WhatsApp: ${s.scheduleLogsRestored || 0} registro(s)`,
+            `Histórico de auditoria: ${s.auditRestored || 0} registro(s)`,
+            `Configurações: ${s.settingsRestored ? "Restauradas (credenciais mantidas)" : "Não alteradas"}`,
+          ];
+
+          setImportRestoreResult({
+            type: "success",
+            text: "Restauração concluída com sucesso!",
+            details,
+          });
+          toast.success("Backup restaurado com sucesso!");
+
+          // Refresh live data across admin views
+          const clientsRes = await fetch(`/api/clients?fresh=1&_t=${Date.now()}`, {
+            headers: { Authorization: `Bearer ${adminTokenRef.current}` },
+            cache: "no-store",
+          });
+          if (clientsRes.ok) {
+            const clientsData = await clientsRes.json();
+            setClients(clientsData);
+            if (selectedClientRef.current) {
+              const updated = clientsData.find(
+                (c: any) => c.id === selectedClientRef.current.id,
+              );
+              if (updated) setSelectedClient(updated);
+            }
+          }
+          await fetchProdutos(true);
+          fetchChats(true);
+          if (importSections.admin_settings) {
+            const freshSettingsRes = await fetch(
+              `/api/settings?fresh=1&_t=${Date.now()}`,
+              {
+                headers: { Authorization: `Bearer ${adminTokenRef.current}` },
+                cache: "no-store",
+              },
+            );
+            if (freshSettingsRes.ok) {
+              const freshSettings = await freshSettingsRes.json();
+              setAdminSettings((prev) => ({
+                ...prev,
+                ...freshSettings,
+              }));
+            }
+          }
+          await handleCheckDbHealth();
+          setImportPreviewData(null);
+        } catch (err: any) {
+          const message = err?.message || "Erro inesperado ao restaurar backup.";
+          setImportRestoreResult({ type: "error", text: message });
+          toast.error(message);
+        } finally {
+          setIsRestoringBackupFile(false);
+        }
+      },
+    });
+  };
+
   useEffect(() => {
     let isSyncingClient = false;
     const handleUpdateClients = async (evt?: Event) => {
@@ -7660,9 +7948,484 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
     );
   };
 
+  const [uploadingReceiptKey, setUploadingReceiptKey] = useState<string | null>(
+    null,
+  );
+  const [receiptUploadBox, setReceiptUploadBox] = useState<{
+    simIndex: number;
+    parcelaIndex: number;
+    observacao: string;
+  } | null>(null);
+  const [reviewingReceiptKey, setReviewingReceiptKey] = useState<string | null>(
+    null,
+  );
+  const [receiptViewerTarget, setReceiptViewerTarget] = useState<{
+    clientId: string;
+    clientName: string;
+    simIndex: number;
+    parcelaIndex: number;
+    parcelaNumero: number;
+    isLembrete: boolean;
+    valorAtualizado: number;
+    comprovante: ParcelComprovantePix | null;
+  } | null>(null);
+  const [isLoadingReceiptViewer, setIsLoadingReceiptViewer] = useState(false);
+  const [contractModalTarget, setContractModalTarget] =
+    useState<DigitalContractModalTarget | null>(null);
+  const [isLoadingContractSig, setIsLoadingContractSig] = useState(false);
+  const [isSigningContract, setIsSigningContract] = useState(false);
+
+  const pendingPixReceiptsList = useMemo<PendingPixReceiptItem[]>(() => {
+    const list: PendingPixReceiptItem[] = [];
+    const hoje = new Date();
+    hoje.setHours(0, 0, 0, 0);
+
+    for (const c of clients) {
+      if (!c || c.id === "admin-transactions") continue;
+      const sims = Array.isArray(c.simulacoes)
+        ? c.simulacoes
+        : c.simulacao
+          ? [c.simulacao]
+          : [];
+      sims.forEach((sim: any, simIndex: number) => {
+        if (!sim || sim.arquivado || sim.status !== "aprovado") return;
+        const parcelas = Array.isArray(sim.parcelas) ? sim.parcelas : [];
+        parcelas.forEach((p: any, parcelaIndex: number) => {
+          const comp = p?.comprovantePix as ParcelComprovantePix | undefined;
+          if (!p || p.paga || p.status === "pago" || !comp) return;
+          if (comp.status !== "em_conferencia") return;
+          const calc = calculateParcelaDetails(p, {
+            sim,
+            taxaGlobal: adminSettings.taxaAtrasoDia,
+            hoje,
+          });
+          list.push({
+            clientId: c.id,
+            clientName: c.nomeCompleto || "Cliente",
+            clientCpf: c.cpf || "",
+            simIndex,
+            parcelaIndex,
+            parcelaNumero: p.numero || parcelaIndex + 1,
+            isLembrete: sim.prazo === "abater",
+            dataVencimento: p.dataVencimento || "",
+            valorAtualizado: Number(calc.valorAtualizado || p.valor || 0),
+            comprovante: comp,
+          });
+        });
+      });
+    }
+
+    return list.sort(
+      (a, b) =>
+        new Date(b.comprovante.uploadedAt || 0).getTime() -
+        new Date(a.comprovante.uploadedAt || 0).getTime(),
+    );
+  }, [clients, adminSettings.taxaAtrasoDia]);
+
+  const clientCreditScoreMap = useMemo(() => {
+    const map = new Map<string, ClientCreditScoreResult>();
+    const hoje = new Date();
+    hoje.setHours(0, 0, 0, 0);
+    for (const c of clients) {
+      if (!c || c.id === "admin-transactions") continue;
+      map.set(
+        c.id,
+        evaluateClientCreditScore(c, {
+          taxaAtrasoDia: adminSettings.taxaAtrasoDia,
+          hoje,
+        }),
+      );
+    }
+    return map;
+  }, [clients, adminSettings.taxaAtrasoDia]);
+
+  const handleClientUploadParcelReceipt = async (
+    simIndex: number,
+    parcelaIndex: number,
+    file: File,
+    valorAtualizado: number,
+    observacaoCliente?: string,
+  ) => {
+    if (!selectedClient) return;
+    const authToken = clientTokenRef.current || adminTokenRef.current;
+    if (!authToken) {
+      toast.error("Sessão expirada. Entre novamente para enviar o comprovante.");
+      return;
+    }
+
+    const busyId = `${simIndex}:${parcelaIndex}`;
+    setUploadingReceiptKey(busyId);
+    try {
+      const processed = await compressReceiptFileToDataUrl(file);
+      const res = await fetch(
+        `/api/clients/${selectedClient.id}/parcelas/${simIndex}/${parcelaIndex}/comprovante`,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${authToken}`,
+          },
+          body: JSON.stringify({
+            dataUrl: processed.dataUrl,
+            fileName: processed.fileName,
+            mimeType: processed.mimeType,
+            observacaoCliente: observacaoCliente || "",
+            valorInformado: Number(valorAtualizado || 0),
+          }),
+          cache: "no-store",
+        },
+      );
+      const data = await res.json().catch(() => null);
+      if (!res.ok || !data?.ok) {
+        throw new Error(data?.error || "Não foi possível enviar o comprovante.");
+      }
+
+      if (data.client) {
+        setSelectedClient(data.client);
+        setClients((prev) =>
+          prev.map((c) => (c.id === data.client.id ? data.client : c)),
+        );
+      }
+      setReceiptUploadBox(null);
+      toast.success(
+        "Comprovante PIX enviado! Ele foi encaminhado para conferência.",
+      );
+    } catch (err: any) {
+      toast.error(err?.message || "Erro ao enviar comprovante PIX.");
+    } finally {
+      setUploadingReceiptKey(null);
+    }
+  };
+
+  const handleOpenReceiptViewer = async (params: {
+    clientId: string;
+    clientName: string;
+    simIndex: number;
+    parcelaIndex: number;
+    parcelaNumero: number;
+    isLembrete: boolean;
+    valorAtualizado: number;
+    comprovante: ParcelComprovantePix;
+  }) => {
+    setReceiptViewerTarget({
+      ...params,
+      comprovante: params.comprovante,
+    });
+
+    if (params.comprovante?.dataUrl) {
+      setIsLoadingReceiptViewer(false);
+      return;
+    }
+
+    const authToken = adminTokenRef.current || clientTokenRef.current;
+    if (!authToken) return;
+    setIsLoadingReceiptViewer(true);
+    try {
+      const res = await fetch(
+        `/api/clients/${params.clientId}/parcelas/${params.simIndex}/${params.parcelaIndex}/comprovante?_t=${Date.now()}`,
+        {
+          headers: { Authorization: `Bearer ${authToken}` },
+          cache: "no-store",
+        },
+      );
+      const data = await res.json().catch(() => null);
+      if (res.ok && data?.comprovantePix) {
+        setReceiptViewerTarget((prev) =>
+          prev &&
+          prev.clientId === params.clientId &&
+          prev.simIndex === params.simIndex &&
+          prev.parcelaIndex === params.parcelaIndex
+            ? { ...prev, comprovante: data.comprovantePix }
+            : prev,
+        );
+      }
+    } catch {
+      toast.error("Não foi possível carregar a imagem do comprovante.");
+    } finally {
+      setIsLoadingReceiptViewer(false);
+    }
+  };
+
+  const handleAdminReviewPixReceipt = async (
+    clientId: string,
+    simIndex: number,
+    parcelaIndex: number,
+    action: "aprovar" | "recusar",
+    valorFinal?: number,
+    motivoRecusa?: string,
+  ) => {
+    if (!adminTokenRef.current) return;
+    const key = `${clientId}:${simIndex}:${parcelaIndex}`;
+    setReviewingReceiptKey(key);
+    try {
+      const res = await fetch(
+        `/api/clients/${clientId}/parcelas/${simIndex}/${parcelaIndex}/comprovante/review`,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${adminTokenRef.current}`,
+          },
+          body: JSON.stringify({
+            action,
+            ...(valorFinal !== undefined ? { valorFinal } : {}),
+            ...(motivoRecusa ? { motivoRecusa } : {}),
+          }),
+          cache: "no-store",
+        },
+      );
+      const data = await res.json().catch(() => null);
+      if (!res.ok || !data?.ok) {
+        throw new Error(data?.error || "Falha ao processar conferência.");
+      }
+
+      if (data.client) {
+        setClients((prev) =>
+          prev.map((c) => (c.id === data.client.id ? data.client : c)),
+        );
+        if (selectedClientRef.current?.id === data.client.id) {
+          setSelectedClient(data.client);
+        }
+      }
+
+      setReceiptViewerTarget((prev) =>
+        prev &&
+        prev.clientId === clientId &&
+        prev.simIndex === simIndex &&
+        prev.parcelaIndex === parcelaIndex
+          ? null
+          : prev,
+      );
+
+      toast.success(
+        action === "aprovar"
+          ? "Comprovante aprovado e parcela marcada como paga!"
+          : "Comprovante recusado. O cliente verá o motivo no portal.",
+      );
+    } catch (err: any) {
+      toast.error(err?.message || "Erro ao conferir comprovante PIX.");
+    } finally {
+      setReviewingReceiptKey(null);
+    }
+  };
+
+  const renderPixReceiptViewerModal = () => {
+    if (!receiptViewerTarget) return null;
+    const key = `${receiptViewerTarget.clientId}:${receiptViewerTarget.simIndex}:${receiptViewerTarget.parcelaIndex}`;
+    return (
+      <PixReceiptViewerModal
+        isOpen={true}
+        title={`Comprovante PIX — ${receiptViewerTarget.clientName}`}
+        subtitle={`${receiptViewerTarget.isLembrete ? "Lembrete" : "Parcela"} #${receiptViewerTarget.parcelaNumero} · Valor: ${formatCurrency(receiptViewerTarget.valorAtualizado)}`}
+        comprovante={receiptViewerTarget.comprovante}
+        isLoading={isLoadingReceiptViewer}
+        isAdminMode={Boolean(adminTokenRef.current)}
+        isActionBusy={reviewingReceiptKey === key}
+        onClose={() => setReceiptViewerTarget(null)}
+        onApprove={() =>
+          void handleAdminReviewPixReceipt(
+            receiptViewerTarget.clientId,
+            receiptViewerTarget.simIndex,
+            receiptViewerTarget.parcelaIndex,
+            "aprovar",
+            receiptViewerTarget.valorAtualizado,
+          )
+        }
+        onReject={(reason) =>
+          void handleAdminReviewPixReceipt(
+            receiptViewerTarget.clientId,
+            receiptViewerTarget.simIndex,
+            receiptViewerTarget.parcelaIndex,
+            "recusar",
+            undefined,
+            reason,
+          )
+        }
+      />
+    );
+  };
+
+  const buildDigitalContractTarget = (
+    client: any,
+    sim: any,
+    simIndex: number,
+  ): DigitalContractModalTarget => {
+    const clientAddressParts = [
+      client?.endereco,
+      client?.numero ? `nº ${client.numero}` : "",
+      client?.complemento,
+      client?.bairro,
+      client?.cidade && client?.estado
+        ? `${client.cidade}/${client.estado}`
+        : client?.cidade || client?.estado,
+      client?.cep ? `CEP ${client.cep}` : "",
+    ].filter(Boolean);
+
+    const rawParcelas = Array.isArray(sim?.parcelas) ? sim.parcelas : [];
+    const hoje = new Date();
+    hoje.setHours(0, 0, 0, 0);
+
+    const mappedParcelas = rawParcelas.map((p: any, idx: number) => {
+      const calc = calculateParcelaDetails(p, {
+        sim,
+        taxaGlobal: adminSettings.taxaAtrasoDia,
+        hoje,
+      });
+      const paga = Boolean(p?.paga || p?.status === "pago");
+      const statusLabel = paga
+        ? "Paga"
+        : calc.isCongeladoEfetivo
+          ? "Congelada"
+          : calc.diasAtrasoCalendario > 0
+            ? `Vencida (${calc.diasAtrasoCalendario}d)`
+            : "Em aberto";
+      return {
+        numero: Number(p?.numero || idx + 1),
+        dataVencimento: String(p?.dataVencimento || ""),
+        valor: Number(p?.valor || calc.valorAtualizado || 0),
+        paga,
+        statusLabel,
+      };
+    });
+
+    const sumParcelas = mappedParcelas.reduce((acc: number, item: any) => acc + Number(item.valor || 0), 0);
+    const principal = Number(sim?.valorSolicitado || 0);
+    const totalVal = Number(sim?.valorTotal || 0) > 0 ? Number(sim.valorTotal) : sumParcelas;
+
+    return {
+      clientId: String(client?.id || ""),
+      clientName: String(client?.nomeCompleto || "Cliente"),
+      clientCpf: String(client?.cpf || ""),
+      clientPhone: String(client?.telefone || ""),
+      clientAddress: clientAddressParts.join(", "),
+      simIndex,
+      loanNumber: simIndex + 1,
+      loanDate: String(sim?.dataInicial || sim?.dataCriacao || client?.dataCadastro || ""),
+      prazoLabel: getPrazoLabel(sim?.prazo),
+      principalValue: principal,
+      totalValue: totalVal,
+      taxaJurosLabel: `${sim?.taxaJuros || adminSettings.taxaJuros || "40"}%`,
+      taxaMoraLabel: `${sim?.taxaAtrasoDia || adminSettings.taxaAtrasoDia || "8"}% ao dia`,
+      parcelas: mappedParcelas,
+      contratoDigital: sim?.contratoDigital || null,
+    };
+  };
+
+  const openDigitalContractModal = async (
+    client: any,
+    sim: any,
+    simIndex: number,
+  ) => {
+    const initialTarget = buildDigitalContractTarget(client, sim, simIndex);
+    setContractModalTarget(initialTarget);
+
+    if (sim?.contratoDigital?.assinado && !sim?.contratoDigital?.signatureDataUrl) {
+      const authToken = clientTokenRef.current || adminTokenRef.current;
+      if (!authToken) return;
+      setIsLoadingContractSig(true);
+      try {
+        const res = await fetch(
+          `/api/clients/${client.id}/simulacoes/${simIndex}/contrato`,
+          {
+            headers: {
+              Authorization: `Bearer ${authToken}`,
+            },
+            cache: "no-store",
+          },
+        );
+        const data = await res.json().catch(() => null);
+        if (res.ok && data?.ok && data.contratoDigital) {
+          setContractModalTarget((prev) =>
+            prev &&
+            prev.clientId === client.id &&
+            prev.simIndex === simIndex
+              ? { ...prev, contratoDigital: data.contratoDigital }
+              : prev,
+          );
+        }
+      } catch (err) {
+        console.error("Erro ao carregar assinatura do contrato:", err);
+      } finally {
+        setIsLoadingContractSig(false);
+      }
+    }
+  };
+
+  const handleSignDigitalContract = async (payload: {
+    aceiteTermos: boolean;
+    signatureDataUrl?: string;
+    assinaturaTexto?: string;
+  }) => {
+    if (!contractModalTarget) return;
+    const authToken = clientTokenRef.current || adminTokenRef.current;
+    if (!authToken) {
+      toast.error("Sessão expirada. Entre novamente para assinar o contrato.");
+      return;
+    }
+
+    setIsSigningContract(true);
+    try {
+      const res = await fetch(
+        `/api/clients/${contractModalTarget.clientId}/simulacoes/${contractModalTarget.simIndex}/contrato/assinar`,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${authToken}`,
+          },
+          body: JSON.stringify(payload),
+          cache: "no-store",
+        },
+      );
+      const data = await res.json().catch(() => null);
+      if (!res.ok || !data?.ok) {
+        throw new Error(data?.error || "Não foi possível registrar a assinatura.");
+      }
+
+      if (data.client) {
+        setSelectedClient(data.client);
+        setClients((prev) =>
+          prev.map((c) => (c.id === data.client.id ? data.client : c)),
+        );
+      }
+      if (data.contratoDigital) {
+        setContractModalTarget((prev) =>
+          prev ? { ...prev, contratoDigital: data.contratoDigital } : prev,
+        );
+      }
+      setClientActionMessage(
+        "Contrato / Nota Promissória assinado digitalmente e proposta aceita! Você já pode baixar o PDF.",
+      );
+      toast.success("Contrato assinado digitalmente com sucesso!");
+    } catch (err: any) {
+      toast.error(err?.message || "Erro ao assinar contrato digital.");
+    } finally {
+      setIsSigningContract(false);
+    }
+  };
+
+  const renderDigitalContractModal = () => {
+    if (!contractModalTarget) return null;
+    const isClientView = view === "client_dashboard" || (!adminToken && Boolean(clientTokenRef.current));
+    return (
+      <DigitalContractModal
+        target={contractModalTarget}
+        isClientMode={isClientView}
+        isLoadingSignature={isLoadingContractSig}
+        isSubmitting={isSigningContract}
+        formatCurrency={formatCurrency}
+        formatDate={formatDate}
+        onClose={() => setContractModalTarget(null)}
+        onSignSubmit={handleSignDigitalContract}
+      />
+    );
+  };
+
   const renderModals = () => (
     <>
       {renderPixQrModal()}
+      {renderPixReceiptViewerModal()}
+      {renderDigitalContractModal()}
       <a
         ref={waBusinessLauncherRef}
         target="_blank"
@@ -10491,10 +11254,24 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                                   Proposta Aprovada!
                                 </h3>
                                 <p className="text-blue-700 mb-4">
-                                  Sua simulação foi aprovada nas seguintes
-                                  condições caso concorde ou não aperte abaixo
-                                  da sua simulação SIM ou NÃO
+                                  Sua simulação foi aprovada! Leia o Contrato /
+                                  Nota Promissória digital, assine na tela para
+                                  confirmar o aceite ou recuse abaixo.
                                 </p>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    void openDigitalContractModal(
+                                      selectedClient,
+                                      sim,
+                                      sim.originalIndex,
+                                    )
+                                  }
+                                  className="inline-flex items-center gap-2 bg-slate-900 hover:bg-slate-800 text-white font-semibold px-5 py-2.5 rounded-xl text-sm shadow-sm transition-colors"
+                                >
+                                  <FileSignature size={18} />
+                                  Ler e Assinar Contrato Digital (PDF)
+                                </button>
                               </div>
                             )}
 
@@ -10509,6 +11286,33 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                                   nosso WhatsApp, informe que concluiu e mande a
                                   chave do PIx.
                                 </p>
+                                <div className="mt-4 flex flex-col items-center gap-2">
+                                  {sim.contratoDigital?.assinado ? (
+                                    <div className="text-xs text-emerald-800 bg-emerald-100/80 border border-emerald-300 px-3 py-1.5 rounded-lg font-medium">
+                                      Contrato assinado em{" "}
+                                      {sim.contratoDigital.assinadoEmBR || "data registrada"}
+                                      {sim.contratoDigital.codigoAutenticacao
+                                        ? ` · Cód.: ${sim.contratoDigital.codigoAutenticacao}`
+                                        : ""}
+                                    </div>
+                                  ) : null}
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      void openDigitalContractModal(
+                                        selectedClient,
+                                        sim,
+                                        sim.originalIndex,
+                                      )
+                                    }
+                                    className="inline-flex items-center gap-2 bg-emerald-700 hover:bg-emerald-800 text-white font-semibold px-4 py-2 rounded-xl text-sm shadow-sm transition-colors"
+                                  >
+                                    <FileSignature size={16} />
+                                    {sim.contratoDigital?.assinado
+                                      ? "Ver / Baixar Contrato Digital (PDF)"
+                                      : "Assinar Contrato / Promissória (PDF)"}
+                                  </button>
+                                </div>
                               </div>
                             )}
 
@@ -10712,53 +11516,200 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                                     </div>
                                   )}
 
+                                  {p.comprovantePix && (
+                                    <div
+                                      className={`mt-4 p-3 rounded-xl border text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-2 ${
+                                        p.comprovantePix.status === "aprovado"
+                                          ? "bg-emerald-50 border-emerald-200 text-emerald-900"
+                                          : p.comprovantePix.status === "recusado"
+                                            ? "bg-rose-50 border-rose-200 text-rose-900"
+                                            : "bg-amber-50 border-amber-200 text-amber-900"
+                                      }`}
+                                    >
+                                      <div className="space-y-0.5">
+                                        <div className="font-bold flex items-center gap-1.5">
+                                          <Receipt size={14} />
+                                          {p.comprovantePix.status === "aprovado"
+                                            ? "Comprovante PIX conferido e pago"
+                                            : p.comprovantePix.status === "recusado"
+                                              ? "Comprovante PIX recusado na conferência"
+                                              : "Comprovante PIX enviado — em conferência"}
+                                        </div>
+                                        {p.comprovantePix.status === "recusado" &&
+                                          p.comprovantePix.motivoRecusa && (
+                                            <div className="text-[11px]">
+                                              Motivo: {p.comprovantePix.motivoRecusa}
+                                            </div>
+                                          )}
+                                      </div>
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          void handleOpenReceiptViewer({
+                                            clientId: selectedClient.id,
+                                            clientName: selectedClient.nomeCompleto,
+                                            simIndex: sim.originalIndex,
+                                            parcelaIndex: i,
+                                            parcelaNumero: p.numero || i + 1,
+                                            isLembrete: sim.prazo === "abater",
+                                            valorAtualizado: Number(valorAtualizado || p.valor || 0),
+                                            comprovante: p.comprovantePix,
+                                          })
+                                        }
+                                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-white border border-slate-300 hover:bg-slate-50 text-slate-800 font-semibold shrink-0 self-start sm:self-center"
+                                      >
+                                        <Eye size={13} />
+                                        Ver comprovante
+                                      </button>
+                                    </div>
+                                  )}
+
                                   {!p.paga &&
                                     p.status !== "pago" &&
                                     sim.status === "aprovado" &&
                                     Number(valorAtualizado || 0) > 0 && (
-                                      <div className="mt-4 pt-3 border-t border-slate-200/80 flex justify-end">
-                                        <button
-                                          type="button"
-                                          data-testid={`client-qr-pix-btn-${sim.originalIndex}-${i}`}
-                                          onClick={() =>
-                                            setPixQrModalTarget({
-                                              clientName: selectedClient.nomeCompleto,
-                                              clientPhone: selectedClient.telefone,
-                                              referencia:
-                                                sim.prazo === "abater"
-                                                  ? `Lembrete #${p.numero}`
-                                                  : `Parcela #${p.numero}`,
-                                              dataVencimentoLabel: formatDate(
-                                                p.dataVencimento,
-                                              ),
-                                              diasAtraso,
-                                              valor: Number(valorAtualizado || 0),
-                                              txidHint: `${sim.prazo === "abater" ? "LEM" : "PAR"}${p.numero || 1}`,
-                                              tone: isCongeladaAtiva
-                                                ? "frozen"
-                                                : isVencendoHoje
-                                                  ? "today"
-                                                  : isVencida
-                                                    ? "overdue"
-                                                    : "upcoming",
-                                              statusLabel: isCongeladaAtiva
-                                                ? calc.isCongelado7DiasAtivo &&
-                                                  calc.freezeEndDateISO
-                                                  ? `Juros congelados até ${formatISOToBR(calc.freezeEndDateISO)}`
-                                                  : "Juros congelados"
-                                                : isVencendoHoje
-                                                  ? "Vence hoje"
-                                                  : isVencida
-                                                    ? undefined
-                                                    : "Em aberto para pagamento",
-                                              isClientSelfService: true,
-                                            })
-                                          }
-                                          className="inline-flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold text-slate-900 bg-yellow-400 hover:bg-yellow-500 border border-yellow-500 shadow-xs transition-colors"
-                                        >
-                                          <QrCode size={15} />
-                                          <span>Pagar com QR Pix</span>
-                                        </button>
+                                      <div className="mt-4 pt-3 border-t border-slate-200/80 space-y-2.5">
+                                        <div className="flex flex-wrap items-center justify-end gap-2">
+                                          <button
+                                            type="button"
+                                            onClick={() =>
+                                              setReceiptUploadBox((prev) =>
+                                                prev?.simIndex === sim.originalIndex &&
+                                                prev?.parcelaIndex === i
+                                                  ? null
+                                                  : {
+                                                      simIndex: sim.originalIndex,
+                                                      parcelaIndex: i,
+                                                      observacao: "",
+                                                    },
+                                              )
+                                            }
+                                            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-bold text-emerald-900 bg-emerald-100 hover:bg-emerald-200 border border-emerald-300 transition-colors"
+                                          >
+                                            <UploadCloud size={15} />
+                                            <span>
+                                              {p.comprovantePix
+                                                ? "Reenviar Comprovante"
+                                                : "Enviar Comprovante"}
+                                            </span>
+                                          </button>
+                                          <button
+                                            type="button"
+                                            data-testid={`client-qr-pix-btn-${sim.originalIndex}-${i}`}
+                                            onClick={() =>
+                                              setPixQrModalTarget({
+                                                clientName: selectedClient.nomeCompleto,
+                                                clientPhone: selectedClient.telefone,
+                                                referencia:
+                                                  sim.prazo === "abater"
+                                                    ? `Lembrete #${p.numero}`
+                                                    : `Parcela #${p.numero}`,
+                                                dataVencimentoLabel: formatDate(
+                                                  p.dataVencimento,
+                                                ),
+                                                diasAtraso,
+                                                valor: Number(valorAtualizado || 0),
+                                                txidHint: `${sim.prazo === "abater" ? "LEM" : "PAR"}${p.numero || 1}`,
+                                                tone: isCongeladaAtiva
+                                                  ? "frozen"
+                                                  : isVencendoHoje
+                                                    ? "today"
+                                                    : isVencida
+                                                      ? "overdue"
+                                                      : "upcoming",
+                                                statusLabel: isCongeladaAtiva
+                                                  ? calc.isCongelado7DiasAtivo &&
+                                                    calc.freezeEndDateISO
+                                                    ? `Juros congelados até ${formatISOToBR(calc.freezeEndDateISO)}`
+                                                    : "Juros congelados"
+                                                  : isVencendoHoje
+                                                    ? "Vence hoje"
+                                                    : isVencida
+                                                      ? undefined
+                                                      : "Em aberto para pagamento",
+                                                isClientSelfService: true,
+                                              })
+                                            }
+                                            className="inline-flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold text-slate-900 bg-yellow-400 hover:bg-yellow-500 border border-yellow-500 shadow-xs transition-colors"
+                                          >
+                                            <QrCode size={15} />
+                                            <span>Pagar com QR Pix</span>
+                                          </button>
+                                        </div>
+
+                                        {receiptUploadBox?.simIndex === sim.originalIndex &&
+                                          receiptUploadBox?.parcelaIndex === i && (
+                                            <div className="bg-slate-50 border border-emerald-200 rounded-xl p-3 space-y-2.5">
+                                              <div className="text-xs font-bold text-slate-800">
+                                                Anexar comprovante PIX desta parcela (foto ou PDF):
+                                              </div>
+                                              <input
+                                                type="text"
+                                                value={receiptUploadBox.observacao}
+                                                onChange={(e) =>
+                                                  setReceiptUploadBox((prev) =>
+                                                    prev
+                                                      ? { ...prev, observacao: e.target.value }
+                                                      : prev,
+                                                  )
+                                                }
+                                                placeholder="Observação opcional (ex.: pago pelo banco Inter)"
+                                                className="w-full px-3 py-2 text-xs border border-slate-300 rounded-lg bg-white focus:outline-none focus:ring-2 focus:ring-emerald-400"
+                                              />
+                                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                                <label
+                                                  className={`inline-flex items-center gap-2 px-3.5 py-2 rounded-lg text-xs font-bold text-white cursor-pointer transition-colors ${
+                                                    uploadingReceiptKey ===
+                                                    `${sim.originalIndex}:${i}`
+                                                      ? "bg-slate-400 cursor-wait"
+                                                      : "bg-emerald-600 hover:bg-emerald-700"
+                                                  }`}
+                                                >
+                                                  {uploadingReceiptKey ===
+                                                  `${sim.originalIndex}:${i}` ? (
+                                                    <Loader2 size={14} className="animate-spin" />
+                                                  ) : (
+                                                    <UploadCloud size={14} />
+                                                  )}
+                                                  <span>
+                                                    {uploadingReceiptKey ===
+                                                    `${sim.originalIndex}:${i}`
+                                                      ? "Enviando..."
+                                                      : "Escolher Foto ou PDF"}
+                                                  </span>
+                                                  <input
+                                                    type="file"
+                                                    accept="image/*,application/pdf"
+                                                    disabled={
+                                                      uploadingReceiptKey ===
+                                                      `${sim.originalIndex}:${i}`
+                                                    }
+                                                    onChange={(e) => {
+                                                      const file = e.target.files?.[0];
+                                                      if (file) {
+                                                        void handleClientUploadParcelReceipt(
+                                                          sim.originalIndex,
+                                                          i,
+                                                          file,
+                                                          Number(valorAtualizado || 0),
+                                                          receiptUploadBox.observacao,
+                                                        );
+                                                      }
+                                                      e.target.value = "";
+                                                    }}
+                                                    className="hidden"
+                                                  />
+                                                </label>
+                                                <button
+                                                  type="button"
+                                                  onClick={() => setReceiptUploadBox(null)}
+                                                  className="px-2.5 py-1.5 text-xs text-slate-600 hover:text-slate-800 font-medium"
+                                                >
+                                                  Cancelar
+                                                </button>
+                                              </div>
+                                            </div>
+                                          )}
                                       </div>
                                     )}
                                 </div>
@@ -10798,14 +11749,16 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                                 <div className="flex gap-4">
                                   <button
                                     onClick={() => {
-                                      handleClientAcceptance(
+                                      void openDigitalContractModal(
+                                        selectedClient,
+                                        sim,
                                         sim.originalIndex,
-                                        true,
                                       );
                                     }}
-                                    className="flex-1 bg-emerald-500 hover:bg-emerald-600 text-white font-bold py-4 px-6 rounded-xl shadow-md transition-colors text-lg"
+                                    className="flex-1 bg-emerald-500 hover:bg-emerald-600 text-white font-bold py-4 px-6 rounded-xl shadow-md transition-colors text-lg inline-flex items-center justify-center gap-2"
                                   >
-                                    SIM (Aceitar Proposta)
+                                    <FileSignature size={20} />
+                                    SIM (Assinar Contrato e Aceitar)
                                   </button>
                                   <button
                                     onClick={() => {
@@ -16991,7 +17944,412 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                     )}
                   </div>
                 )}
+
+                {/* Importar & Restaurar Backup (Item 1) */}
+                <div className="mt-4 pt-4 border-t border-slate-200">
+                  <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
+                    <div className="flex items-start gap-2.5">
+                      <div className="p-2 bg-emerald-100 rounded-lg text-emerald-700 shrink-0 mt-0.5">
+                        <UploadCloud size={18} />
+                      </div>
+                      <div>
+                        <h4 className="text-sm font-bold text-slate-800">
+                          Restaurar / Importar Backup (JSON ou ZIP)
+                        </h4>
+                        <p className="text-xs text-slate-600 mt-0.5">
+                          Envie um arquivo de backup gerado pelo sistema para visualizar o conteúdo antes de importar clientes, produtos, conversas ou configurações.
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2 shrink-0">
+                      <input
+                        ref={backupFileInputRef}
+                        type="file"
+                        accept=".json,.zip,application/json,application/zip"
+                        onChange={(e) => void handleSelectBackupFile(e)}
+                        className="hidden"
+                      />
+                      <button
+                        type="button"
+                        disabled={isParsingBackupFile || isRestoringBackupFile}
+                        onClick={() => backupFileInputRef.current?.click()}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white text-xs font-semibold transition-colors shadow-sm"
+                      >
+                        <UploadCloud size={14} />
+                        {isParsingBackupFile
+                          ? "Analisando arquivo..."
+                          : "Selecionar Arquivo de Backup"}
+                      </button>
+                      {(importBackupFileName || importPreviewData || importRestoreResult) && (
+                        <button
+                          type="button"
+                          disabled={isParsingBackupFile || isRestoringBackupFile}
+                          onClick={handleClearImportBackup}
+                          className="inline-flex items-center gap-1 px-2.5 py-2 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 text-slate-700 text-xs font-medium transition-colors"
+                        >
+                          <X size={14} />
+                          Limpar
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  {importBackupFileName && (
+                    <div className="mt-2 text-xs text-slate-600 font-medium">
+                      Arquivo selecionado:{" "}
+                      <span className="text-slate-900 font-semibold">
+                        {importBackupFileName}
+                      </span>
+                    </div>
+                  )}
+
+                  {importPreviewData && (
+                    <div className="mt-3 bg-white border border-emerald-200 rounded-xl p-4 space-y-4 shadow-sm">
+                      <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-slate-100">
+                        <div className="text-xs font-bold text-slate-800 flex items-center gap-2">
+                          <CheckCircle2 size={16} className="text-emerald-600" />
+                          <span>Prévia do Backup pronta para conferência</span>
+                        </div>
+                        <div className="text-[11px] text-slate-500 flex flex-wrap items-center gap-2 tabular-nums">
+                          {importPreviewData.preview.backupMeta.generatedAt && (
+                            <span>
+                              Gerado em:{" "}
+                              {new Date(
+                                importPreviewData.preview.backupMeta.generatedAt,
+                              ).toLocaleString("pt-BR")}
+                            </span>
+                          )}
+                          <span>· Origem: {importPreviewData.preview.backupMeta.engine}</span>
+                          <span>· Destino: {importPreviewData.dbLabel}</span>
+                        </div>
+                      </div>
+
+                      {/* Alertas de CPF no arquivo de backup */}
+                      {(importPreviewData.preview.sections.clients.missingCpfCount > 0 ||
+                        importPreviewData.preview.sections.clients.duplicateCpfInBackupCount > 0) && (
+                        <div className="p-2.5 rounded-lg bg-amber-50 border border-amber-200 text-xs text-amber-900 flex items-start gap-2">
+                          <AlertTriangle size={15} className="text-amber-600 shrink-0 mt-0.5" />
+                          <div>
+                            <span className="font-semibold">Aviso nos dados do arquivo: </span>
+                            {importPreviewData.preview.sections.clients.duplicateCpfInBackupCount > 0 && (
+                              <span>
+                                {importPreviewData.preview.sections.clients.duplicateCpfInBackupCount} CPF(s) repetido(s) no backup.{" "}
+                              </span>
+                            )}
+                            {importPreviewData.preview.sections.clients.missingCpfCount > 0 && (
+                              <span>
+                                {importPreviewData.preview.sections.clients.missingCpfCount} ficha(s) sem CPF válido.
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                      )}
+
+                      {/* Seleção do que restaurar */}
+                      <div>
+                        <div className="text-xs font-bold text-slate-700 mb-2">
+                          1. Escolha quais dados deseja importar:
+                        </div>
+                        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+                          <label className="flex items-start gap-2 p-2.5 rounded-lg border border-slate-200 bg-slate-50/70 hover:bg-slate-50 cursor-pointer text-xs">
+                            <input
+                              type="checkbox"
+                              checked={importSections.clients}
+                              onChange={(e) =>
+                                setImportSections((prev) => ({
+                                  ...prev,
+                                  clients: e.target.checked,
+                                }))
+                              }
+                              className="mt-0.5 rounded text-emerald-600"
+                            />
+                            <div>
+                              <div className="font-semibold text-slate-800">
+                                Clientes ({importPreviewData.preview.sections.clients.totalInBackup})
+                              </div>
+                              <div className="text-[11px] text-slate-600 tabular-nums">
+                                <span className="text-emerald-700 font-semibold">
+                                  {importPreviewData.preview.sections.clients.newCount} novo(s)
+                                </span>{" "}
+                                · {importPreviewData.preview.sections.clients.existingCount} já existente(s)
+                              </div>
+                            </div>
+                          </label>
+
+                          <label className="flex items-start gap-2 p-2.5 rounded-lg border border-slate-200 bg-slate-50/70 hover:bg-slate-50 cursor-pointer text-xs">
+                            <input
+                              type="checkbox"
+                              checked={importSections.produtos}
+                              onChange={(e) =>
+                                setImportSections((prev) => ({
+                                  ...prev,
+                                  produtos: e.target.checked,
+                                }))
+                              }
+                              className="mt-0.5 rounded text-emerald-600"
+                            />
+                            <div>
+                              <div className="font-semibold text-slate-800">
+                                Produtos ({importPreviewData.preview.sections.produtos.totalInBackup})
+                              </div>
+                              <div className="text-[11px] text-slate-600 tabular-nums">
+                                <span className="text-emerald-700 font-semibold">
+                                  {importPreviewData.preview.sections.produtos.newCount} novo(s)
+                                </span>{" "}
+                                · {importPreviewData.preview.sections.produtos.existingCount} já existente(s)
+                              </div>
+                            </div>
+                          </label>
+
+                          <label className="flex items-start gap-2 p-2.5 rounded-lg border border-slate-200 bg-slate-50/70 hover:bg-slate-50 cursor-pointer text-xs">
+                            <input
+                              type="checkbox"
+                              checked={importSections.chats}
+                              onChange={(e) =>
+                                setImportSections((prev) => ({
+                                  ...prev,
+                                  chats: e.target.checked,
+                                }))
+                              }
+                              className="mt-0.5 rounded text-emerald-600"
+                            />
+                            <div>
+                              <div className="font-semibold text-slate-800">
+                                Conversas ({importPreviewData.preview.sections.chats.totalInBackup})
+                              </div>
+                              <div className="text-[11px] text-slate-600 tabular-nums">
+                                {importPreviewData.preview.sections.chats.totalMessagesInBackup} mensagens ·{" "}
+                                {importPreviewData.preview.sections.chats.newCount} chat(s) novo(s)
+                              </div>
+                            </div>
+                          </label>
+
+                          <label className="flex items-start gap-2 p-2.5 rounded-lg border border-slate-200 bg-slate-50/70 hover:bg-slate-50 cursor-pointer text-xs">
+                            <input
+                              type="checkbox"
+                              checked={importSections.admin_transactions}
+                              onChange={(e) =>
+                                setImportSections((prev) => ({
+                                  ...prev,
+                                  admin_transactions: e.target.checked,
+                                }))
+                              }
+                              className="mt-0.5 rounded text-emerald-600"
+                            />
+                            <div>
+                              <div className="font-semibold text-slate-800">
+                                Lançamentos / Caixa (
+                                {importPreviewData.preview.sections.admin_transactions.totalInBackup +
+                                  (importPreviewData.preview.sections.admin_transactions.hasLegacyDoc
+                                    ? 1
+                                    : 0)}
+                                )
+                              </div>
+                              <div className="text-[11px] text-slate-600 tabular-nums">
+                                {importPreviewData.preview.sections.admin_transactions.newCount} novo(s)
+                              </div>
+                            </div>
+                          </label>
+
+                          <label className="flex items-start gap-2 p-2.5 rounded-lg border border-slate-200 bg-slate-50/70 hover:bg-slate-50 cursor-pointer text-xs">
+                            <input
+                              type="checkbox"
+                              checked={importSections.whatsapp_schedule_logs}
+                              onChange={(e) =>
+                                setImportSections((prev) => ({
+                                  ...prev,
+                                  whatsapp_schedule_logs: e.target.checked,
+                                }))
+                              }
+                              className="mt-0.5 rounded text-emerald-600"
+                            />
+                            <div>
+                              <div className="font-semibold text-slate-800">
+                                Fila WhatsApp ({importPreviewData.preview.sections.whatsapp_schedule_logs.totalInBackup})
+                              </div>
+                              <div className="text-[11px] text-slate-600 tabular-nums">
+                                {importPreviewData.preview.sections.whatsapp_schedule_logs.newCount} novo(s)
+                              </div>
+                            </div>
+                          </label>
+
+                          <label className="flex items-start gap-2 p-2.5 rounded-lg border border-slate-200 bg-slate-50/70 hover:bg-slate-50 cursor-pointer text-xs">
+                            <input
+                              type="checkbox"
+                              checked={importSections.admin_settings}
+                              disabled={!importPreviewData.preview.sections.admin_settings.available}
+                              onChange={(e) =>
+                                setImportSections((prev) => ({
+                                  ...prev,
+                                  admin_settings: e.target.checked,
+                                }))
+                              }
+                              className="mt-0.5 rounded text-emerald-600"
+                            />
+                            <div>
+                              <div className="font-semibold text-slate-800">
+                                Configurações e Modelos
+                              </div>
+                              <div className="text-[11px] text-slate-600">
+                                {importPreviewData.preview.sections.admin_settings.available
+                                  ? "Senhas e chaves atuais não são alteradas"
+                                  : "Não presente neste arquivo"}
+                              </div>
+                            </div>
+                          </label>
+                        </div>
+                      </div>
+
+                      {importPreviewData.preview.sections.clients.sampleNewNames.length > 0 && (
+                        <div className="p-2.5 rounded-lg bg-emerald-50 border border-emerald-200 text-xs text-emerald-900">
+                          <span className="font-semibold">
+                            Amostra de clientes novos encontrados no backup:{" "}
+                          </span>
+                          <span>
+                            {importPreviewData.preview.sections.clients.sampleNewNames.join(", ")}
+                            {importPreviewData.preview.sections.clients.newCount >
+                            importPreviewData.preview.sections.clients.sampleNewNames.length
+                              ? ` (+${
+                                  importPreviewData.preview.sections.clients.newCount -
+                                  importPreviewData.preview.sections.clients.sampleNewNames.length
+                                } outros)`
+                              : ""}
+                          </span>
+                        </div>
+                      )}
+
+                      {/* Modo de restauração */}
+                      <div>
+                        <div className="text-xs font-bold text-slate-700 mb-2">
+                          2. Como tratar registros que já existem no banco atual:
+                        </div>
+                        <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                          <label
+                            className={`p-3 rounded-lg border cursor-pointer text-xs transition-colors ${
+                              importRestoreMode === "merge_missing"
+                                ? "border-emerald-500 bg-emerald-50/70"
+                                : "border-slate-200 bg-white hover:bg-slate-50"
+                            }`}
+                          >
+                            <div className="flex items-center gap-2 font-bold text-slate-800">
+                              <input
+                                type="radio"
+                                name="backupRestoreMode"
+                                checked={importRestoreMode === "merge_missing"}
+                                onChange={() => setImportRestoreMode("merge_missing")}
+                                className="text-emerald-600"
+                              />
+                              Somente novos / faltantes (Recomendado)
+                            </div>
+                            <p className="text-[11px] text-slate-600 mt-1 pl-5">
+                              Importa apenas o que não existe ainda no sistema (conferido por ID e CPF), preservando todas as alterações já feitas aqui.
+                            </p>
+                          </label>
+
+                          <label
+                            className={`p-3 rounded-lg border cursor-pointer text-xs transition-colors ${
+                              importRestoreMode === "upsert_all"
+                                ? "border-amber-500 bg-amber-50/70"
+                                : "border-slate-200 bg-white hover:bg-slate-50"
+                            }`}
+                          >
+                            <div className="flex items-center gap-2 font-bold text-slate-800">
+                              <input
+                                type="radio"
+                                name="backupRestoreMode"
+                                checked={importRestoreMode === "upsert_all"}
+                                onChange={() => setImportRestoreMode("upsert_all")}
+                                className="text-amber-600"
+                              />
+                              Restaurar e atualizar existentes
+                            </div>
+                            <p className="text-[11px] text-slate-600 mt-1 pl-5">
+                              Importa os novos e sobrescreve quem tem o mesmo ID/CPF com os dados do arquivo. Nunca apaga clientes que existem só na base atual.
+                            </p>
+                          </label>
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap items-center justify-end gap-2 pt-2 border-t border-slate-100">
+                        <button
+                          type="button"
+                          disabled={isRestoringBackupFile}
+                          onClick={handleClearImportBackup}
+                          className="px-3.5 py-2 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 text-slate-700 text-xs font-semibold transition-colors"
+                        >
+                          Cancelar
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isRestoringBackupFile}
+                          onClick={handleConfirmBackupRestore}
+                          className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white text-xs font-bold transition-colors shadow-sm"
+                        >
+                          {isRestoringBackupFile ? (
+                            <Loader2 size={14} className="animate-spin" />
+                          ) : (
+                            <CheckCircle2 size={14} />
+                          )}
+                          {isRestoringBackupFile
+                            ? "Restaurando backup..."
+                            : "Confirmar Restauração do Backup"}
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {importRestoreResult && (
+                    <div
+                      className={`mt-3 p-3 rounded-lg border text-xs flex flex-col gap-1.5 ${
+                        importRestoreResult.type === "success"
+                          ? "bg-emerald-50 border-emerald-300 text-emerald-900"
+                          : "bg-red-50 border-red-300 text-red-900"
+                      }`}
+                    >
+                      <div className="flex items-center gap-2 font-semibold">
+                        {importRestoreResult.type === "success" ? (
+                          <CheckCircle2 size={16} className="text-emerald-600 shrink-0" />
+                        ) : (
+                          <AlertCircle size={16} className="text-red-600 shrink-0" />
+                        )}
+                        <span>{importRestoreResult.text}</span>
+                      </div>
+                      {importRestoreResult.details &&
+                        importRestoreResult.details.length > 0 && (
+                          <ul className="list-disc list-inside space-y-0.5 pl-1 opacity-90 tabular-nums">
+                            {importRestoreResult.details.map((line, i) => (
+                              <li key={i}>{line}</li>
+                            ))}
+                          </ul>
+                        )}
+                    </div>
+                  )}
+                </div>
               </div>
+              <Suspense
+                fallback={
+                  <div className="mt-6 p-6 bg-slate-50 border border-slate-200 rounded-xl text-center text-xs text-slate-500">
+                    Carregando auditoria...
+                  </div>
+                }
+              >
+                <AuditHistoryPanel
+                  adminToken={adminToken}
+                  clients={clients}
+                  onOpenClient={(client) => handleSelectClient(client)}
+                  onClientRestored={(restoredClient) => {
+                    setClients((prev) => {
+                      const exists = prev.some((c) => c.id === restoredClient.id);
+                      return exists
+                        ? prev.map((c) =>
+                            c.id === restoredClient.id ? restoredClient : c,
+                          )
+                        : [restoredClient, ...prev];
+                    });
+                  }}
+                />
+              </Suspense>
             </div>
           )}
 
@@ -17009,12 +18367,23 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                     {(() => {
                       const status = getClientStatus(selectedClient);
                       const statusDisplay = getStatusDisplay(status);
+                      const selectedScore =
+                        clientCreditScoreMap.get(selectedClient.id) ||
+                        evaluateClientCreditScore(selectedClient, {
+                          taxaAtrasoDia: adminSettings.taxaAtrasoDia,
+                        });
                       return (
-                        <span
-                          className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium ${statusDisplay.color} ${statusDisplay.text}`}
-                        >
-                          {statusDisplay.label}
-                        </span>
+                        <>
+                          <span
+                            className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium ${statusDisplay.color} ${statusDisplay.text}`}
+                          >
+                            {statusDisplay.label}
+                          </span>
+                          <CreditScoreMiniBadge
+                            analysis={selectedScore}
+                            onDarkHeader={true}
+                          />
+                        </>
                       );
                     })()}
                   </div>
@@ -17403,6 +18772,23 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                   )}
                 </div>
 
+                {/* Análise de Crédito & Risco Interno */}
+                {(() => {
+                  const selectedScore =
+                    clientCreditScoreMap.get(selectedClient.id) ||
+                    evaluateClientCreditScore(selectedClient, {
+                      taxaAtrasoDia: adminSettings.taxaAtrasoDia,
+                    });
+                  return (
+                    <div className="md:col-span-2 mt-2">
+                      <ClientCreditScoreCard
+                        analysis={selectedScore}
+                        formatCurrency={formatCurrency}
+                      />
+                    </div>
+                  );
+                })()}
+
                 {/* Detalhes do Empréstimo */}
                 {selectedClient.simulacoes &&
                 selectedClient.simulacoes.length > 0 ? (
@@ -17511,6 +18897,15 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                                         Aguardando Cliente
                                       </span>
                                     )}
+                                    {sim.contratoDigital?.assinado && (
+                                      <span
+                                        className="bg-indigo-100 text-indigo-800 px-3 py-1 rounded-full text-sm font-medium ml-2 inline-flex items-center gap-1"
+                                        title={`Assinado em ${sim.contratoDigital.assinadoEmBR || ""} · Cód.: ${sim.contratoDigital.codigoAutenticacao || ""}`}
+                                      >
+                                        <FileSignature size={13} />
+                                        Contrato Assinado
+                                      </span>
+                                    )}
                                   </>
                                 )}
                                 {sim.status === "reprovado" && (
@@ -17528,6 +18923,23 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                                   <span className="bg-slate-200 text-slate-700 px-3 py-1 rounded-full text-sm font-medium ml-2">
                                     Arquivado
                                   </span>
+                                )}
+                                {(sim.status === "aprovado" || !sim.status) && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      void openDigitalContractModal(
+                                        selectedClient,
+                                        sim,
+                                        simIndex,
+                                      )
+                                    }
+                                    className="ml-2 inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-indigo-100 hover:bg-indigo-200 text-indigo-900 text-xs font-semibold transition-colors whitespace-nowrap print:hidden"
+                                    title="Abrir Contrato / Nota Promissória Digital (visualizar, assinar ou baixar PDF)"
+                                  >
+                                    <FileSignature size={14} />
+                                    <span>Contrato / Promissória</span>
+                                  </button>
                                 )}
                                 <button
                                   type="button"
@@ -17727,6 +19139,19 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                                 </button>
                               </div>
                             </div>
+
+                            {sim.status === "pendente" && (
+                              <CreditApprovalAdvisorBanner
+                                analysis={
+                                  clientCreditScoreMap.get(selectedClient.id) ||
+                                  evaluateClientCreditScore(selectedClient, {
+                                    taxaAtrasoDia: adminSettings.taxaAtrasoDia,
+                                  })
+                                }
+                                requestedValue={Number(sim.valorSolicitado || 0)}
+                                formatCurrency={formatCurrency}
+                              />
+                            )}
 
                             {editingSimIndex === simIndex ? (
                               <div className="bg-white p-6 rounded-xl border border-indigo-100 shadow-sm mb-6">
@@ -19939,6 +21364,99 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                                               </div>
                                             )}
 
+                                          {p.comprovantePix && !isEditing && (
+                                            <div
+                                              className={`mt-2 p-2.5 rounded-lg border text-xs space-y-2 print:hidden ${
+                                                p.comprovantePix.status === "aprovado"
+                                                  ? "bg-emerald-50 border-emerald-200 text-emerald-900"
+                                                  : p.comprovantePix.status === "recusado"
+                                                    ? "bg-rose-50 border-rose-200 text-rose-900"
+                                                    : "bg-amber-50 border-amber-300 text-amber-950"
+                                              }`}
+                                            >
+                                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                                <span className="font-bold inline-flex items-center gap-1.5">
+                                                  <Receipt size={14} />
+                                                  {p.comprovantePix.status === "aprovado"
+                                                    ? "Comprovante PIX aprovado"
+                                                    : p.comprovantePix.status === "recusado"
+                                                      ? "Comprovante PIX recusado"
+                                                      : "Comprovante PIX aguardando conferência"}
+                                                </span>
+                                                <button
+                                                  type="button"
+                                                  onClick={() =>
+                                                    void handleOpenReceiptViewer({
+                                                      clientId: selectedClient.id,
+                                                      clientName: selectedClient.nomeCompleto,
+                                                      simIndex,
+                                                      parcelaIndex: i,
+                                                      parcelaNumero: p.numero || i + 1,
+                                                      isLembrete: sim.prazo === "abater",
+                                                      valorAtualizado: Number(valorAtualizado || p.valor || 0),
+                                                      comprovante: p.comprovantePix,
+                                                    })
+                                                  }
+                                                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-white border border-slate-300 hover:bg-slate-50 text-slate-800 font-semibold"
+                                                >
+                                                  <Eye size={13} />
+                                                  Ver Comprovante
+                                                </button>
+                                              </div>
+                                              {p.comprovantePix.observacaoCliente && (
+                                                <div className="text-[11px] opacity-90">
+                                                  Obs.: {p.comprovantePix.observacaoCliente}
+                                                </div>
+                                              )}
+                                              {p.comprovantePix.status === "em_conferencia" && !p.paga && (
+                                                <div className="flex flex-wrap gap-2">
+                                                  <button
+                                                    type="button"
+                                                    disabled={
+                                                      reviewingReceiptKey ===
+                                                      `${selectedClient.id}:${simIndex}:${i}`
+                                                    }
+                                                    onClick={() =>
+                                                      void handleAdminReviewPixReceipt(
+                                                        selectedClient.id,
+                                                        simIndex,
+                                                        i,
+                                                        "aprovar",
+                                                        Number(valorAtualizado || p.valor || 0),
+                                                      )
+                                                    }
+                                                    className="inline-flex items-center gap-1 px-3 py-1.5 rounded bg-emerald-600 hover:bg-emerald-700 text-white font-bold disabled:opacity-60"
+                                                  >
+                                                    <CheckCircle2 size={13} />
+                                                    Aprovar e Dar Baixa
+                                                  </button>
+                                                  <button
+                                                    type="button"
+                                                    disabled={
+                                                      reviewingReceiptKey ===
+                                                      `${selectedClient.id}:${simIndex}:${i}`
+                                                    }
+                                                    onClick={() =>
+                                                      void handleOpenReceiptViewer({
+                                                        clientId: selectedClient.id,
+                                                        clientName: selectedClient.nomeCompleto,
+                                                        simIndex,
+                                                        parcelaIndex: i,
+                                                        parcelaNumero: p.numero || i + 1,
+                                                        isLembrete: sim.prazo === "abater",
+                                                        valorAtualizado: Number(valorAtualizado || p.valor || 0),
+                                                        comprovante: p.comprovantePix,
+                                                      })
+                                                    }
+                                                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded bg-rose-100 hover:bg-rose-200 text-rose-800 font-semibold"
+                                                  >
+                                                    Conferir / Recusar
+                                                  </button>
+                                                </div>
+                                              )}
+                                            </div>
+                                          )}
+
                                           {!isEditing &&
                                             (() => {
                                               const customMsgs =
@@ -20495,6 +22013,48 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
               </div>
             </div>
           ) : !selectedClient && adminTab === "clientes" ? (
+            <>
+              <PixReceiptQueueBanner
+                items={pendingPixReceiptsList}
+                busyKey={reviewingReceiptKey}
+                formatCurrency={formatCurrency}
+                formatDate={formatDate}
+                onOpenClient={(clientId) => {
+                  const found = clients.find((c) => c.id === clientId);
+                  if (found) void handleSelectClient(found);
+                }}
+                onViewReceipt={(item) =>
+                  void handleOpenReceiptViewer({
+                    clientId: item.clientId,
+                    clientName: item.clientName,
+                    simIndex: item.simIndex,
+                    parcelaIndex: item.parcelaIndex,
+                    parcelaNumero: item.parcelaNumero,
+                    isLembrete: item.isLembrete,
+                    valorAtualizado: item.valorAtualizado,
+                    comprovante: item.comprovante,
+                  })
+                }
+                onApproveReceipt={(item) =>
+                  void handleAdminReviewPixReceipt(
+                    item.clientId,
+                    item.simIndex,
+                    item.parcelaIndex,
+                    "aprovar",
+                    item.valorAtualizado,
+                  )
+                }
+                onRejectReceipt={(item, reason) =>
+                  void handleAdminReviewPixReceipt(
+                    item.clientId,
+                    item.simIndex,
+                    item.parcelaIndex,
+                    "recusar",
+                    undefined,
+                    reason,
+                  )
+                }
+              />
             <div className="bg-white rounded-2xl shadow-xl overflow-hidden">
               <div className="p-6 border-b border-slate-200">
                 <div className="flex flex-col md:flex-row gap-4">
@@ -20666,12 +22226,22 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                 </div>
               )}
               {(() => {
+                const compareClients = (a: any, b: any) => {
+                  if (clientesSortOrder !== "nome") {
+                    const scoreA = clientCreditScoreMap.get(a.id)?.score ?? 600;
+                    const scoreB = clientCreditScoreMap.get(b.id)?.score ?? 600;
+                    if (scoreA !== scoreB) {
+                      return clientesSortOrder === "score_desc"
+                        ? scoreB - scoreA
+                        : scoreA - scoreB;
+                    }
+                  }
+                  return (a.nomeCompleto || "").localeCompare(b.nomeCompleto || "");
+                };
                 const searchMatchedClients = clients
                   .filter((c) => c.id !== "admin-transactions")
                   .filter((c) => matchesClientSearchQuery(c, searchTerm))
-                  .sort((a, b) =>
-                    (a.nomeCompleto || "").localeCompare(b.nomeCompleto || ""),
-                  );
+                  .sort(compareClients);
 
                 const hasActiveDropdownFilters =
                   statusFilter !== "todos" ||
@@ -20768,9 +22338,7 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
 
                     return true;
                   })
-                  .sort((a, b) =>
-                    (a.nomeCompleto || "").localeCompare(b.nomeCompleto || ""),
-                  );
+                  .sort(compareClients);
 
                 const hiddenSearchMatchesCount = searchTerm.trim()
                   ? Math.max(0, searchMatchedClients.length - filteredClients.length)
@@ -20857,6 +22425,23 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                         )}
                       </div>
                       <div className="flex flex-wrap items-center gap-2">
+                        <div className="inline-flex items-center gap-1.5 text-xs text-slate-600 bg-white border border-slate-200 rounded-lg px-2 py-1">
+                          <span className="font-medium">Ordenar:</span>
+                          <select
+                            aria-label="Ordenar clientes"
+                            value={clientesSortOrder}
+                            onChange={(e) =>
+                              setClientesSortOrder(
+                                e.target.value as "nome" | "score_desc" | "score_asc",
+                              )
+                            }
+                            className="bg-transparent font-semibold text-slate-800 outline-none cursor-pointer"
+                          >
+                            <option value="nome">Nome (A-Z)</option>
+                            <option value="score_desc">Maior Score</option>
+                            <option value="score_asc">Menor Score</option>
+                          </select>
+                        </div>
                         <div className="inline-flex items-center gap-1.5 text-xs text-slate-600 bg-white border border-slate-200 rounded-lg px-2 py-1">
                           <span className="font-medium">Por vez:</span>
                           {([25, 50, 100, "all"] as const).map((sz) => (
@@ -20967,11 +22552,18 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                                       CPF: {client.cpf || "-"} · {client.telefone || "Sem telefone"}
                                     </p>
                                   </div>
-                                  <span
-                                    className={`inline-flex items-center px-2 py-0.5 rounded-md text-[11px] font-semibold shrink-0 ${statusDisplay.color} ${statusDisplay.text}`}
-                                  >
-                                    {statusDisplay.label}
-                                  </span>
+                                  <div className="flex flex-col items-end gap-1 shrink-0">
+                                    <span
+                                      className={`inline-flex items-center px-2 py-0.5 rounded-md text-[11px] font-semibold ${statusDisplay.color} ${statusDisplay.text}`}
+                                    >
+                                      {statusDisplay.label}
+                                    </span>
+                                    {clientCreditScoreMap.get(client.id) && (
+                                      <CreditScoreMiniBadge
+                                        analysis={clientCreditScoreMap.get(client.id)!}
+                                      />
+                                    )}
+                                  </div>
                                 </div>
 
                                 {(isNovaFicha ||
@@ -20988,6 +22580,18 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                                     {hasPendingSim && (
                                       <span className="bg-yellow-100 text-yellow-800 px-2 py-0.5 rounded-md text-[11px] font-semibold">
                                         Análise Pendente
+                                      </span>
+                                    )}
+                                    {(client.simulacoes || []).some((s: any) =>
+                                      (s.parcelas || []).some(
+                                        (p: any) =>
+                                          !p.paga &&
+                                          p.status !== "pago" &&
+                                          p.comprovantePix?.status === "em_conferencia",
+                                      ),
+                                    ) && (
+                                      <span className="bg-amber-100 text-amber-900 border border-amber-300 px-2 py-0.5 rounded-md text-[11px] font-bold">
+                                        Comprovante PIX
                                       </span>
                                     )}
                                     {status === "congeladas" ? (
@@ -21116,8 +22720,13 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                                       </span>
                                     </td>
                                     <td className="py-4 px-6 font-medium text-slate-800">
-                                      <div className="flex items-center gap-2">
+                                      <div className="flex items-center gap-2 flex-wrap">
                                         <span>{client.nomeCompleto}</span>
+                                        {clientCreditScoreMap.get(client.id) && (
+                                          <CreditScoreMiniBadge
+                                            analysis={clientCreditScoreMap.get(client.id)!}
+                                          />
+                                        )}
                                         {(() => {
                                           const d = client.dataCadastro
                                             ? client.dataCadastro.includes("T")
@@ -21141,6 +22750,18 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                                         ) && (
                                           <span className="bg-yellow-100 text-yellow-700 px-2 py-0.5 rounded-full text-xs font-medium whitespace-nowrap">
                                             Análise Pendente
+                                          </span>
+                                        )}
+                                        {(client.simulacoes || []).some((s: any) =>
+                                          (s.parcelas || []).some(
+                                            (p: any) =>
+                                              !p.paga &&
+                                              p.status !== "pago" &&
+                                              p.comprovantePix?.status === "em_conferencia",
+                                          ),
+                                        ) && (
+                                          <span className="bg-amber-100 text-amber-900 border border-amber-300 px-2 py-0.5 rounded-full text-[11px] font-bold whitespace-nowrap">
+                                            Comprovante PIX
                                           </span>
                                         )}
                                         {status === "congeladas" ? (
@@ -21311,6 +22932,7 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                 );
               })()}
             </div>
+            </>
           ) : null}
 
           {!selectedClient && adminTab === "cronograma" && (
@@ -25005,6 +26627,8 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
           </Suspense>
         )}
         {renderPixQrModal()}
+        {renderPixReceiptViewerModal()}
+        {renderDigitalContractModal()}
         <AdminPersonalReminderModal
           isOpen={isPersonalReminderModalOpen}
           editingReminder={editingPersonalReminder}
