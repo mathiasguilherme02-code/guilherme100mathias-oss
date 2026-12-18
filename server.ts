@@ -62,6 +62,11 @@ import {
 import {
   normalizeAdminPersonalReminders,
 } from './src/utils/adminPersonalReminders';
+import {
+  isSystemClientRecord,
+  verifyClientSecondFactor,
+  enforceNonAdminClientUpdateBoundaries,
+} from './src/utils/clientSecurity';
 
 dotenv.config();
 
@@ -674,8 +679,95 @@ function sanitizeForFirestore(obj: any): any {
 }
 
 const app = express();
+app.disable("x-powered-by");
 app.set("etag", false);
+app.set("trust proxy", 1);
 const PORT = Number(process.env.PORT) || 3000;
+
+// Security headers (preserve iframe embedding inside AI Studio preview)
+app.use((_req, res, next) => {
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
+  res.setHeader("X-XSS-Protection", "0");
+  res.setHeader("Permissions-Policy", "camera=(self), microphone=(), geolocation=()");
+  next();
+});
+
+// Lightweight in-memory sliding-window rate limiter
+type RateBucket = { count: number; resetAt: number };
+const rateLimitStores = new Map<string, Map<string, RateBucket>>();
+
+const getClientIpKey = (req: any): string => {
+  const xff = req.headers?.["x-forwarded-for"];
+  if (typeof xff === "string" && xff.trim()) {
+    return xff.split(",")[0].trim().slice(0, 80);
+  }
+  return String(req.ip || req.socket?.remoteAddress || "unknown").slice(0, 80);
+};
+
+const createRateLimiter = (opts: {
+  keyPrefix: string;
+  windowMs: number;
+  maxRequests: number;
+  message: string;
+  skip?: (req: any) => boolean;
+}) => {
+  const store = new Map<string, RateBucket>();
+  rateLimitStores.set(opts.keyPrefix, store);
+
+  return (req: any, res: any, next: any) => {
+    if (opts.skip && opts.skip(req)) return next();
+    const now = Date.now();
+    const ip = getClientIpKey(req);
+    const existing = store.get(ip);
+    if (!existing || existing.resetAt <= now) {
+      store.set(ip, { count: 1, resetAt: now + opts.windowMs });
+      return next();
+    }
+    existing.count += 1;
+    if (existing.count > opts.maxRequests) {
+      const retryAfterSec = Math.max(1, Math.ceil((existing.resetAt - now) / 1000));
+      res.setHeader("Retry-After", String(retryAfterSec));
+      return res.status(429).json({
+        error: opts.message,
+        code: "RATE_LIMIT_EXCEEDED",
+        retryAfterSec,
+      });
+    }
+    return next();
+  };
+};
+
+setInterval(() => {
+  const now = Date.now();
+  for (const store of rateLimitStores.values()) {
+    for (const [key, bucket] of store.entries()) {
+      if (bucket.resetAt <= now) store.delete(key);
+    }
+  }
+}, 5 * 60 * 1000).unref();
+
+const adminAuthLimiter = createRateLimiter({
+  keyPrefix: "admin_auth",
+  windowMs: 15 * 60 * 1000,
+  maxRequests: 10,
+  message: "Muitas tentativas de login administrativo. Aguarde alguns minutos e tente novamente.",
+});
+
+const clientLoginLimiter = createRateLimiter({
+  keyPrefix: "client_login",
+  windowMs: 10 * 60 * 1000,
+  maxRequests: 20,
+  message: "Muitas consultas em sequência. Aguarde alguns minutos antes de tentar novamente.",
+});
+
+const publicClientCreateLimiter = createRateLimiter({
+  keyPrefix: "public_client_create",
+  windowMs: 15 * 60 * 1000,
+  maxRequests: 15,
+  message: "Limite de envios atingido temporariamente. Aguarde alguns minutos.",
+  skip: (req) => isAdminRequest(req),
+});
 
 // Enable HTTP compression to speed up API responses (skip SSE stream)
 app.use(compression({
@@ -1114,7 +1206,7 @@ app.get("/api/admin/auth-status", async (_req, res) => {
   });
 });
 
-app.post("/api/admin/setup", async (req, res) => {
+app.post("/api/admin/setup", adminAuthLimiter, async (req, res) => {
   if (ENV_ADMIN_PASSWORD) {
     return res.status(403).json({
       error: "A senha do administrador já está configurada no ambiente.",
@@ -1149,7 +1241,7 @@ app.post("/api/admin/setup", async (req, res) => {
 });
 
 // Admin Login
-app.post("/api/admin/login", async (req, res) => {
+app.post("/api/admin/login", adminAuthLimiter, async (req, res) => {
   const password = typeof req.body?.password === "string" ? req.body.password : "";
   if (!password) {
     return res.status(400).json({ error: "Informe a senha." });
@@ -1317,9 +1409,10 @@ function removeClientFromCache(clientId: string) {
 }
 
 const findClientInArrayByCpf = (list: any[] | null | undefined, cpfDigits: string) => {
-  if (!Array.isArray(list) || !cpfDigits) return null;
+  if (!Array.isArray(list) || !cpfDigits || cpfDigits === "00000000000") return null;
   return (
     list.find((c) => {
+      if (isSystemClientRecord(c)) return false;
       const topDigits = normalizeCpfDigits(c?.cpf);
       if (topDigits === cpfDigits) return true;
       if (c?.dados && typeof c.dados === "object") {
@@ -1330,15 +1423,38 @@ const findClientInArrayByCpf = (list: any[] | null | undefined, cpfDigits: strin
   );
 };
 
-// Client Login (Securely fetch only one client's data)
-app.post("/api/clients/login", async (req, res) => {
+
+// Client Login (Securely fetch only one client's data with CPF + 2nd factor)
+app.post("/api/clients/login", clientLoginLimiter, async (req, res) => {
   res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
   const rawCpf = req.body?.cpf;
+  const rawVerification =
+    req.body?.verificacao ??
+    req.body?.dataNascimento ??
+    req.body?.telefoneUltimos4 ??
+    "";
   const formattedCpf = normalizeCpfDigits(rawCpf);
 
   if (formattedCpf.length !== 11) {
     return res.status(400).json({ error: "CPF inválido. Informe os 11 números do CPF." });
   }
+  if (formattedCpf === "00000000000") {
+    return res.status(404).json({ error: "CPF não encontrado em nossa base de dados." });
+  }
+
+  const respondAuthenticatedClient = (clientData: any) => {
+    if (isSystemClientRecord(clientData)) {
+      return res.status(404).json({ error: "CPF não encontrado em nossa base de dados." });
+    }
+    const check = verifyClientSecondFactor(clientData, rawVerification);
+    if ("error" in check) {
+      return res.status(check.status).json({ error: check.error, code: check.code });
+    }
+    return res.json({
+      ...clientData,
+      clientToken: createClientSessionToken(clientData.id, formattedCpf),
+    });
+  };
 
   try {
     if (!db) {
@@ -1347,29 +1463,20 @@ app.post("/api/clients/login", async (req, res) => {
       if (!found) {
         return res.status(404).json({ error: "CPF não encontrado em nossa base de dados." });
       }
-      return res.json({
-        ...found,
-        clientToken: createClientSessionToken(found.id, formattedCpf),
-      });
+      return respondAuthenticatedClient(found);
     }
 
     const now = Date.now();
     const cachedLogin = clientLoginCache.get(formattedCpf);
-    if (cachedLogin && now - cachedLogin.ts < CLIENT_LOGIN_CACHE_TTL_MS) {
-      return res.json({
-        ...cachedLogin.data,
-        clientToken: createClientSessionToken(cachedLogin.data.id, formattedCpf),
-      });
+    if (cachedLogin && now - cachedLogin.ts < CLIENT_LOGIN_CACHE_TTL_MS && !isSystemClientRecord(cachedLogin.data)) {
+      return respondAuthenticatedClient(cachedLogin.data);
     }
 
     if (cachedRawClientsList && now - lastClientsFetchTime < CLIENTS_CACHE_TTL_MS) {
       const foundInRaw = findClientInArrayByCpf(cachedRawClientsList, formattedCpf);
       if (foundInRaw) {
         clientLoginCache.set(formattedCpf, { data: foundInRaw, ts: now });
-        return res.json({
-          ...foundInRaw,
-          clientToken: createClientSessionToken(foundInRaw.id, formattedCpf),
-        });
+        return respondAuthenticatedClient(foundInRaw);
       }
     }
 
@@ -1385,13 +1492,12 @@ app.post("/api/clients/login", async (req, res) => {
     }
 
     if (!querySnapshot.empty) {
-      const docSnap = querySnapshot.docs[0];
-      const merged = mergeClientDocData(docSnap.id, docSnap.data());
-      clientLoginCache.set(formattedCpf, { data: merged, ts: now });
-      return res.json({
-        ...merged,
-        clientToken: createClientSessionToken(merged.id, formattedCpf),
-      });
+      for (const docSnap of querySnapshot.docs) {
+        const merged = mergeClientDocData(docSnap.id, docSnap.data());
+        if (isSystemClientRecord(merged)) continue;
+        clientLoginCache.set(formattedCpf, { data: merged, ts: now });
+        return respondAuthenticatedClient(merged);
+      }
     }
 
     // Fallback: locate matching client ID in lightweight list, then fetch full doc with attachments
@@ -1406,10 +1512,7 @@ app.post("/api/clients/login", async (req, res) => {
         }
       } catch {}
       clientLoginCache.set(formattedCpf, { data: fullFallback, ts: now });
-      return res.json({
-        ...fullFallback,
-        clientToken: createClientSessionToken(fullFallback.id, formattedCpf),
-      });
+      return respondAuthenticatedClient(fullFallback);
     }
 
     return res.status(404).json({ error: "CPF não encontrado em nossa base de dados." });
@@ -1418,17 +1521,11 @@ app.post("/api/clients/login", async (req, res) => {
 
     const staleLogin = clientLoginCache.get(formattedCpf)?.data;
     if (staleLogin) {
-      return res.json({
-        ...staleLogin,
-        clientToken: createClientSessionToken(staleLogin.id, formattedCpf),
-      });
+      return respondAuthenticatedClient(staleLogin);
     }
     const staleRaw = findClientInArrayByCpf(lastKnownRawClientsList, formattedCpf);
     if (staleRaw) {
-      return res.json({
-        ...staleRaw,
-        clientToken: createClientSessionToken(staleRaw.id, formattedCpf),
-      });
+      return respondAuthenticatedClient(staleRaw);
     }
 
     if (isFirestoreQuotaError(error)) {
@@ -2182,7 +2279,7 @@ app.get("/api/clients/:id", async (req, res) => {
     }
     const isAdmin = isAdminRequest(req);
     const clientSession = isAdmin ? null : isAuthorizedClientRequest(req, id);
-    if (!isAdmin && !clientSession) {
+    if (!isAdmin && (!clientSession || isSystemClientRecord({ id }))) {
       return res.status(403).json({ error: "Acesso negado" });
     }
 
@@ -2281,7 +2378,7 @@ const sanitizePublicSubmittedSimulations = (clientObj: any) => {
 };
 
 // Add New Client (Public, for registration; admin requests may pre-approve)
-app.post("/api/clients", async (req, res) => {
+app.post("/api/clients", publicClientCreateLimiter, async (req, res) => {
   try {
     const isAdmin = isAdminRequest(req);
     const client = { ...(req.body || {}) };
@@ -2421,48 +2518,6 @@ app.post("/api/clients", async (req, res) => {
   }
 });
 
-const enforceNonAdminClientUpdateBoundaries = (prevClientData: any, nextClientData: any) => {
-  const prevSims: any[] = Array.isArray(prevClientData?.simulacoes)
-    ? prevClientData.simulacoes
-    : prevClientData?.simulacao
-      ? [prevClientData.simulacao]
-      : [];
-  const nextSims: any[] = Array.isArray(nextClientData?.simulacoes) ? nextClientData.simulacoes : [];
-
-  const prevBySignature = new Map<string, any>();
-  for (const s of prevSims) {
-    const key = `${String(s?.dataCriacao || "")}::${String(s?.valorSolicitado || "")}`;
-    prevBySignature.set(key, s);
-  }
-
-  for (const sim of nextSims) {
-    const key = `${String(sim?.dataCriacao || "")}::${String(sim?.valorSolicitado || "")}`;
-    const prevMatch = prevBySignature.get(key);
-    // Clients cannot self-approve a simulation or mark unpaid installments as paid
-    if (!prevMatch) {
-      if (sim?.status === "aprovado") {
-        sim.status = "pendente";
-        delete sim.clientAccepted;
-      }
-      if (Array.isArray(sim?.parcelas)) {
-        sim.parcelas = sim.parcelas.map((p: any) => ({ ...p, paga: false, status: "pendente" }));
-      }
-    } else {
-      if (prevMatch.status !== "aprovado" && sim.status === "aprovado") {
-        sim.status = prevMatch.status || "pendente";
-      }
-      if (Array.isArray(sim?.parcelas) && Array.isArray(prevMatch?.parcelas)) {
-        sim.parcelas = sim.parcelas.map((p: any, idx: number) => {
-          const prevP = prevMatch.parcelas[idx];
-          if (!prevP?.paga && p?.paga) {
-            return { ...p, paga: false, status: prevP?.status || "pendente" };
-          }
-          return p;
-        });
-      }
-    }
-  }
-};
 
 const restoreMissingAttachmentUrls = (incomingArquivos: any[], existingArquivos: any[]) => {
   if (!Array.isArray(incomingArquivos) || incomingArquivos.length === 0) {
@@ -2515,7 +2570,7 @@ app.put("/api/clients/:id", async (req, res) => {
     }
     const isAdmin = isAdminRequest(req);
     const clientSession = isAdmin ? null : isAuthorizedClientRequest(req, id);
-    if (!isAdmin && !clientSession) {
+    if (!isAdmin && (!clientSession || isSystemClientRecord({ id }))) {
       return res.status(403).json({ error: "Não autorizado" });
     }
 
