@@ -380,6 +380,7 @@ export const renderWhatsAppTemplateShared = (
   vars: {
     cliente: string;
     valor: string;
+    valorParcela?: string;
     valorDivida?: string;
     valorMenos60?: string;
     valor60?: string;
@@ -442,6 +443,7 @@ export const renderWhatsAppTemplateShared = (
     vars.calculoRenovacao ?? fallbackRenovacao?.calculoRenovacao ?? "";
 
   const resolvedValorDivida = vars.valorDivida || vars.valor || "";
+  const resolvedValorParcela = vars.valorParcela || vars.valor || "";
   const resolvedValor = vars.valor || "";
   const resolvedData = vars.data || "";
   const resolvedReferencia = vars.referencia || "";
@@ -454,6 +456,7 @@ export const renderWhatsAppTemplateShared = (
     .replace(/\r\n/g, "\n")
     .replace(/\{(?:cliente_completo|nome_completo)\}/gi, () => fullName || "Cliente")
     .replace(/\{(?:cliente|nome)\}/gi, () => firstName || "Cliente")
+    .replace(/\{(?:valor_parcela|valor_original)\}/gi, () => resolvedValorParcela)
     .replace(/\{(?:valor_divida|valor_total|divida)\}/gi, () => resolvedValorDivida)
     .replace(
       /\{(?:valor_menos_60|parcela_menos_60|resultado_menos_60|menos_60)\}/gi,
@@ -504,6 +507,12 @@ export const generateVencidaMessageShared = (
     ? formatISOToBR(calc.freezeEndDateISO)
     : "";
 
+  const valorOriginalParcela =
+    calc.valorOriginal > 0
+      ? calc.valorOriginal
+      : parseMonetaryValueShared(p?.valor ?? valorAtualizado);
+  const valorOriginalParcelaStr = formatCurrencyShared(valorOriginalParcela);
+
   if (settings.msgLembreteVencido && settings.msgLembreteVencido.trim()) {
     const itemDesc =
       prazo === "abater"
@@ -524,6 +533,7 @@ export const generateVencidaMessageShared = (
     return renderWhatsAppTemplateShared(settings.msgLembreteVencido, {
       cliente: nomeCompleto,
       valor: formatCurrencyShared(valorAtualizado),
+      valorParcela: valorOriginalParcelaStr,
       valorDivida: formatCurrencyShared(resolvedDivida),
       valorMenos60: menos60.valorMenos60,
       valor60: menos60.valor60,
@@ -547,7 +557,7 @@ export const generateVencidaMessageShared = (
     : "";
 
   if (prazo === "abater") {
-    let mensagem = `Olá, ${nome}. A GM-Empréstimo informa que hoje é dia de abater parte ou o total da sua dívida, que está VENCIDA desde ${dataStrVencimento}.\n\n`;
+    let mensagem = `Olá, ${nome}. A GM-Empréstimo informa que hoje é dia de abater parte ou o total da sua dívida no valor de ${valorOriginalParcelaStr}, que está VENCIDA desde ${dataStrVencimento}.\n\n`;
 
     if (p.abatimentos && p.abatimentos.length > 0) {
       mensagem += `Sua dívida (vencida há ${diasAtraso} dias) está no valor atualizado de ${formatCurrencyShared(valorAtualizado)}.\n\n`;
@@ -582,7 +592,7 @@ export const generateVencidaMessageShared = (
   }
 
   const valor40Porcento = formatCurrencyShared(valorAtualizado * 0.4);
-  let mensagem = `Olá, ${nome}. A GM-Empréstimo informa que sua Parcela ${p.numero} está VENCIDA desde ${dataStrVencimento}.\nNossa política de trabalho, permite congelar seus juros diários por até 7 dias, para isso precisa efetuar o pagamento de 40% do valor da parcela, que hoje é ${valor40Porcento}. Porém, se vencer esse prazo de 7 dias, seus juros serão atualizados e será abatido o que foi enviado.\n\n`;
+  let mensagem = `Olá, ${nome}. A GM-Empréstimo informa que sua Parcela ${p.numero} no valor de ${valorOriginalParcelaStr} está VENCIDA desde ${dataStrVencimento}.\nNossa política de trabalho, permite congelar seus juros diários por até 7 dias, para isso precisa efetuar o pagamento de 40% do valor da parcela, que hoje é ${valor40Porcento}. Porém, se vencer esse prazo de 7 dias, seus juros serão atualizados e será abatido o que foi enviado.\n\n`;
 
   const hasAbatimentos = Boolean(p.abatimentos && p.abatimentos.length > 0);
   if (hasAbatimentos) {
@@ -706,6 +716,11 @@ export const buildWhatsAppPaymentMessageShared = (
       ? formatISOToBR(String(params.p.dataCongelamento).split("T")[0])
       : "";
 
+  const formattedValorParcela = formatCurrencyShared(
+    calc.valorOriginal > 0
+      ? calc.valorOriginal
+      : parseMonetaryValueShared(params.p?.valor ?? params.valor),
+  );
   const customOverride = (settings.customWhatsAppTemplates || []).find(
     (tpl) =>
       tpl.situacao === params.type && tpl.text && tpl.text.trim().length > 0,
@@ -714,6 +729,7 @@ export const buildWhatsAppPaymentMessageShared = (
     return renderWhatsAppTemplateShared(customOverride.text, {
       cliente: params.cliente,
       valor: formattedValor,
+      valorParcela: formattedValorParcela,
       valorDivida: formattedValorDivida,
       valorMenos60: menos60.valorMenos60,
       valor60: menos60.valor60,
@@ -768,6 +784,7 @@ export const buildWhatsAppPaymentMessageShared = (
   return renderWhatsAppTemplateShared(selectedTemplate, {
     cliente: params.cliente,
     valor: formattedValor,
+    valorParcela: formattedValorParcela,
     valorDivida: formattedValorDivida,
     valorMenos60: menos60.valorMenos60,
     valor60: menos60.valor60,
@@ -848,10 +865,16 @@ export const getCustomWhatsAppMessagesShared = (
       ? formatISOToBR(String(params.p.dataCongelamento).split("T")[0])
       : "";
 
+  const formattedValorParcelaCustom = formatCurrencyShared(
+    calc.valorOriginal > 0
+      ? calc.valorOriginal
+      : parseMonetaryValueShared(params.p?.valor ?? params.valor),
+  );
   return customList.map((tpl) => {
     const rendered = renderWhatsAppTemplateShared(tpl.text, {
       cliente: params.cliente,
       valor: formattedValor,
+      valorParcela: formattedValorParcelaCustom,
       valorDivida: formattedValorDivida,
       valorMenos60: menos60.valorMenos60,
       valor60: menos60.valor60,

@@ -89,7 +89,7 @@ interface WhatsAppTemplatesControlPanelProps {
 }
 
 const EDITABLE_VENCIDO_STARTER =
-  "Olá {cliente}, a GM-Empréstimo informa que {referencia} no valor atualizado de {valor} está vencida há {dias} dia(s) (vencimento em {data}). Por favor, entre em contato para regularizar.";
+  "Olá {cliente}, a GM-Empréstimo informa que {referencia} no valor de {valor_parcela} está vencida há {dias} dia(s) (vencimento em {data}), no valor atualizado de {valor}. Por favor, entre em contato para regularizar.";
 
 export const WhatsAppTemplatesControlPanel: React.FC<
   WhatsAppTemplatesControlPanelProps

@@ -345,7 +345,8 @@ const WA_TEMPLATE_OPTIONS: Array<{
 
 const WA_DYNAMIC_TAGS: WaDynamicTagItem[] = [
   { tag: "{cliente}", desc: "Primeiro nome do cliente (também aceita {nome})", primary: true },
-  { tag: "{valor}", desc: "Valor da parcela / saldo devedor (ex: R$ 606,80)", primary: true },
+  { tag: "{valor_parcela}", desc: "Valor original da parcela antes dos juros (ex: R$ 350,00)", primary: true },
+  { tag: "{valor}", desc: "Valor da parcela / saldo devedor atualizado (ex: R$ 606,80)", primary: true },
   { tag: "{data}", desc: "Data e dia da semana (ex: (20/11/2026) - Sexta-Feira)", primary: true },
   { tag: "{valor_menos_60}", desc: "Resultado do valor total da parcela menos 60% (ex: R$ 140,00)", primary: true },
   { tag: "{calculo_menos_60}", desc: "Cálculo completo: total da parcela - 60% = resultado", primary: true },
@@ -6462,6 +6463,7 @@ export default function App() {
     vars: {
       cliente: string;
       valor: string;
+      valorParcela?: string;
       valorDivida?: string;
       valorMenos60?: string;
       valor60?: string;
@@ -16074,6 +16076,10 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                     adminSettings,
                     sampleSim ? 0 : 1000,
                   );
+                  const previewValorParcela = formatCurrency(
+                    sampleCalc?.valorOriginal ||
+                      Number(sampleParcela?.valor || (isCongelado ? 606.8 : 350)),
+                  );
                   const previewValor = formatCurrency(previewValorNum);
 
                   const sampleDataISO =
@@ -16166,6 +16172,7 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                   return renderWhatsAppTemplateShared(effectiveTemplateText, {
                     cliente: previewCliente,
                     valor: previewValor,
+                    valorParcela: previewValorParcela,
                     valorDivida: previewValorDivida,
                     valorMenos60: previewMenos60.valorMenos60,
                     valor60: previewMenos60.valor60,

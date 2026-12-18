@@ -58,7 +58,7 @@ const REMINDER_TEMPLATE_FIELDS: ReminderTemplateFieldMeta[] = [
     description:
       "Em branco usa o cálculo automático detalhado (juros, 40% e abatimentos); preenchido usa este texto.",
     defaultText: DEFAULT_WHATSAPP_TEMPLATES.msgLembreteVencido,
-    tags: ["{cliente}", "{referencia}", "{valor}", "{dias}", "{data}", ...RENEWAL_TAGS],
+    tags: ["{cliente}", "{referencia}", "{valor_parcela}", "{valor}", "{dias}", "{data}", ...RENEWAL_TAGS],
     isAutoWhenEmpty: true,
   },
   {
@@ -95,7 +95,7 @@ const REMINDER_TEMPLATE_FIELDS: ReminderTemplateFieldMeta[] = [
 ];
 
 const EDITABLE_VENCIDO_STARTER =
-  "Olá {cliente}, a GM-Empréstimo informa que {referencia} no valor atualizado de {valor} está vencida há {dias} dia(s) (vencimento em {data}). Por favor, entre em contato para regularizar.";
+  "Olá {cliente}, a GM-Empréstimo informa que {referencia} no valor de {valor_parcela} está vencida há {dias} dia(s) (vencimento em {data}), no valor atualizado de {valor}. Por favor, entre em contato para regularizar.";
 
 interface CentralizedReminderTemplatesSectionProps {
   values: Record<CentralizedReminderTemplateKey, string>;
