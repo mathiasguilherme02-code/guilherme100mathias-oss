@@ -218,23 +218,17 @@ export const DigitalContractModal: React.FC<DigitalContractModalProps> = ({
               )}
             </div>
 
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
               <div className="p-2.5 bg-slate-50 rounded-lg border border-slate-100">
                 <div className="text-slate-500">Valor Liberado</div>
                 <div className="font-bold text-slate-900 text-sm tabular-nums mt-0.5">
                   {formatCurrency(target.principalValue)}
                 </div>
               </div>
-              <div className="p-2.5 bg-yellow-50 rounded-lg border border-yellow-200">
-                <div className="text-yellow-800">Total a Pagar</div>
-                <div className="font-bold text-yellow-900 text-sm tabular-nums mt-0.5">
-                  {formatCurrency(target.totalValue)}
-                </div>
-              </div>
               <div className="p-2.5 bg-slate-50 rounded-lg border border-slate-100">
-                <div className="text-slate-500">Plano / Juros</div>
+                <div className="text-slate-500">Plano</div>
                 <div className="font-semibold text-slate-800 mt-0.5">
-                  {target.prazoLabel} ({target.taxaJurosLabel})
+                  {target.prazoLabel}
                 </div>
               </div>
               <div className="p-2.5 bg-slate-50 rounded-lg border border-slate-100">
@@ -250,8 +244,7 @@ export const DigitalContractModal: React.FC<DigitalContractModalProps> = ({
                 <strong>1.</strong> Pelo presente instrumento com força de{" "}
                 <strong>Nota Promissória</strong>, o(a) emitente{" "}
                 <strong>{target.clientName}</strong> (CPF{" "}
-                <strong>{target.clientCpf}</strong>) reconhece dever e compromete-se a pagar à credora <strong>GM-EMPRÉSTIMO</strong> o montante de{" "}
-                <strong>{formatCurrency(target.totalValue)}</strong> nas datas abaixo.
+                <strong>{target.clientCpf}</strong>) reconhece dever e compromete-se a pagar à credora <strong>GM-EMPRÉSTIMO</strong> as parcelas nas datas discriminadas abaixo.
               </p>
               <p>
                 <strong>2.</strong> Em caso de atraso no pagamento de qualquer parcela, incidirão juros diários de mora ({target.taxaMoraLabel}) até a efetiva quitação ou acordo de congelamento.
@@ -402,7 +395,7 @@ export const DigitalContractModal: React.FC<DigitalContractModalProps> = ({
                   className="mt-0.5 rounded text-emerald-600"
                 />
                 <span>
-                  Li e concordo integralmente com o resumo das parcelas, taxas de juros e vencimentos desta Nota Promissória / Contrato.
+                  Li e concordo integralmente com o resumo das parcelas, mora em atraso e vencimentos desta Nota Promissória / Contrato.
                 </span>
               </label>
 
@@ -448,8 +441,6 @@ export const DigitalContractModal: React.FC<DigitalContractModalProps> = ({
                 loanDate: target.loanDate,
                 prazoLabel: target.prazoLabel,
                 principalValue: target.principalValue,
-                totalValue: target.totalValue,
-                taxaJurosLabel: target.taxaJurosLabel,
                 taxaMoraLabel: target.taxaMoraLabel,
                 parcelas: target.parcelas,
                 contratoDigital: target.contratoDigital,

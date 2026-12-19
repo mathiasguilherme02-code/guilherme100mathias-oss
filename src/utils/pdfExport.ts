@@ -832,8 +832,8 @@ export interface ExportDigitalContractPDFParams {
   loanDate: string;
   prazoLabel: string;
   principalValue: number;
-  totalValue: number;
-  taxaJurosLabel: string;
+  totalValue?: number;
+  taxaJurosLabel?: string;
   taxaMoraLabel: string;
   parcelas: Array<{
     numero: number;
@@ -856,8 +856,6 @@ export const exportDigitalContractPDF = ({
   loanDate,
   prazoLabel,
   principalValue,
-  totalValue,
-  taxaJurosLabel,
   taxaMoraLabel,
   parcelas,
   contratoDigital,
@@ -907,12 +905,12 @@ export const exportDigitalContractPDF = ({
   doc.setFontSize(8.8);
   doc.setTextColor(30, 41, 59);
   doc.text(
-    `Valor Liberado (Principal): ${formatCurrency(principalValue)}    ·    Total do Contrato: ${formatCurrency(totalValue)}`,
+    `Valor Liberado (Principal): ${formatCurrency(principalValue)}    ·    Plano / Parcelamento: ${prazoLabel}`,
     18,
     cursorY + 11.5,
   );
   doc.text(
-    `Plano / Parcelamento: ${prazoLabel}    ·    Juros: ${taxaJurosLabel}    ·    Mora em atraso: ${taxaMoraLabel}`,
+    `Mora em atraso: ${taxaMoraLabel}`,
     18,
     cursorY + 17.5,
   );
@@ -930,7 +928,7 @@ export const exportDigitalContractPDF = ({
   doc.setFontSize(8.2);
   doc.setTextColor(51, 65, 85);
   const clauses = [
-    `1. Pelo presente instrumento particular com força de Nota Promissória, o(a) EMITENTE identificado(a) acima reconhece dever e compromete-se a pagar à credora GM-EMPRÉSTIMO o valor total de ${formatCurrency(totalValue)}, dividido nas datas e parcelas discriminadas abaixo.`,
+    `1. Pelo presente instrumento particular com força de Nota Promissória, o(a) EMITENTE identificado(a) acima reconhece dever e compromete-se a pagar à credora GM-EMPRÉSTIMO as parcelas nas datas discriminadas abaixo.`,
     `2. Em caso de atraso no pagamento de qualquer parcela, incidirão juros diários de mora conforme taxa informada (${taxaMoraLabel}) até a efetiva quitação ou eventual acordo de congelamento registrado pelo credor.`,
     `3. O aceite eletrônico acompanhado de assinatura digital na tela, CPF do titular e carimbo de data/hora constitui manifestação inequívoca de vontade e concordância integral com estes termos.`,
   ];
