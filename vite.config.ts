@@ -76,9 +76,7 @@ self.addEventListener('activate', function (event) {
           manualChunks(id) {
             if (!id.includes('node_modules')) return;
             if (id.includes('recharts') || id.includes('d3-')) return 'vendor-charts';
-            if (id.includes('xlsx')) return 'vendor-xlsx';
             if (id.includes('jspdf')) return 'vendor-pdf';
-            if (id.includes('html2canvas')) return 'vendor-canvas';
             if (id.includes('jszip')) return 'vendor-zip';
             if (id.includes('@firebase/firestore') || id.includes('firebase/firestore') || id.includes('@firebase/storage') || id.includes('firebase/storage')) return 'vendor-firebase-db';
             if (id.includes('@firebase/') || id.includes('/firebase/')) return 'vendor-firebase-auth';

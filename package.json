@@ -28,12 +28,10 @@
     "express": "^4.21.2",
     "firebase": "^12.10.0",
     "firebase-admin": "^13.7.0",
-    "html2pdf.js": "^0.14.0",
     "jspdf": "^4.2.1",
     "jspdf-autotable": "^5.0.9",
     "jszip": "^3.10.2",
     "lucide-react": "^0.546.0",
-    "motion": "^12.23.24",
     "pg": "^8.23.1",
     "qrcode": "^1.5.4",
     "react": "^19.0.0",
@@ -42,8 +40,7 @@
     "sonner": "^2.0.7",
     "tailwindcss": "^4.1.14",
     "vite": "^6.4.6",
-    "web-push": "^4.0.0",
-    "xlsx": "^0.18.5"
+    "web-push": "^4.0.0"
   },
   "devDependencies": {
     "@firebase/eslint-plugin-security-rules": "^0.0.2",

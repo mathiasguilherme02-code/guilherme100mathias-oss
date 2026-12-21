@@ -1060,4 +1060,144 @@ export const exportDigitalContractPDF = ({
   doc.save(`contrato-promissoria-${safeSlug}-emprestimo-${loanNumber}.pdf`);
 };
 
+export interface ExportLoanDetailsPDFParams {
+  clientName: string;
+  clientCpf?: string;
+  clientPhone?: string;
+  loanNumber: number;
+  statusLabel: string;
+  prazoLabel: string;
+  startDateLabel?: string;
+  principalValue: number;
+  totalUpdatedValue: number;
+  taxaJurosLabel?: string;
+  taxaMoraLabel?: string;
+  parcelas: Array<{
+    numero: number;
+    dataVencimento: string;
+    valorOriginal: number;
+    abatido: number;
+    jurosAtraso: number;
+    valorAtualizado: number;
+    statusLabel: string;
+    dataPagamento?: string;
+  }>;
+  formatCurrency: (val: number) => string;
+  formatDate: (val: string) => string;
+}
+
+export const exportLoanDetailsPDF = ({
+  clientName,
+  clientCpf,
+  clientPhone,
+  loanNumber,
+  statusLabel,
+  prazoLabel,
+  startDateLabel,
+  principalValue,
+  totalUpdatedValue,
+  taxaJurosLabel,
+  taxaMoraLabel,
+  parcelas,
+  formatCurrency,
+  formatDate,
+}: ExportLoanDetailsPDFParams) => {
+  const doc = new jsPDF({ orientation: "portrait", unit: "mm", format: "a4" });
+  const pageWidth = doc.internal.pageSize.getWidth();
+
+  let cursorY = addPdfHeaderAndFooters(
+    doc,
+    `DETALHES DO EMPRÉSTIMO #${loanNumber} — GM-EMPRÉSTIMO`,
+    `Cliente: ${clientName || "Cliente"}${clientCpf ? ` · CPF: ${clientCpf}` : ""}${clientPhone ? ` · Tel.: ${clientPhone}` : ""}`,
+    `Situação: ${statusLabel} · Emitido em: ${getNowFormatted()}`,
+  );
+
+  doc.setFillColor(248, 250, 252);
+  doc.setDrawColor(226, 232, 240);
+  doc.roundedRect(14, cursorY, pageWidth - 28, 22, 2, 2, "FD");
+
+  doc.setFont("helvetica", "bold");
+  doc.setFontSize(9.5);
+  doc.setTextColor(15, 23, 42);
+  doc.text("RESUMO DO EMPRÉSTIMO", 18, cursorY + 5.5);
+
+  doc.setFont("helvetica", "normal");
+  doc.setFontSize(8.8);
+  doc.setTextColor(51, 65, 85);
+  doc.text(
+    `Valor Solicitado: ${formatCurrency(principalValue)}   ·   Total Atualizado: ${formatCurrency(totalUpdatedValue)}   ·   Prazo: ${prazoLabel}`,
+    18,
+    cursorY + 11.5,
+  );
+  doc.text(
+    `Data Inicial: ${startDateLabel || "Não informada"}${taxaJurosLabel ? `   ·   Taxa: ${taxaJurosLabel}` : ""}${taxaMoraLabel ? `   ·   Mora: ${taxaMoraLabel}` : ""}`,
+    18,
+    cursorY + 17.5,
+  );
+
+  cursorY += 27;
+
+  autoTable(doc, {
+    startY: cursorY,
+    head: [
+      [
+        "Parcela",
+        "Vencimento",
+        "Valor Base",
+        "Abatido",
+        "Juros Atraso",
+        "Atualizado",
+        "Situação",
+      ],
+    ],
+    body:
+      parcelas.length > 0
+        ? parcelas.map((p) => [
+            `#${p.numero}`,
+            formatDate(p.dataVencimento),
+            formatCurrency(p.valorOriginal),
+            p.abatido > 0 ? formatCurrency(p.abatido) : "-",
+            p.jurosAtraso > 0 ? formatCurrency(p.jurosAtraso) : "-",
+            formatCurrency(p.valorAtualizado),
+            p.dataPagamento
+              ? `${p.statusLabel} (${formatDate(p.dataPagamento)})`
+              : p.statusLabel,
+          ])
+        : [["-", "-", "-", "-", "-", "-", "Nenhuma parcela cadastrada"]],
+    margin: { left: 14, right: 14 },
+    styles: { fontSize: 8, cellPadding: 2.2 },
+    headStyles: {
+      fillColor: [30, 41, 59],
+      textColor: [255, 255, 255],
+      fontStyle: "bold",
+    },
+    alternateRowStyles: { fillColor: [248, 250, 252] },
+    columnStyles: {
+      0: { cellWidth: 16, fontStyle: "bold" },
+      1: { cellWidth: 24 },
+      2: { cellWidth: 26, halign: "right" },
+      3: { cellWidth: 22, halign: "right" },
+      4: { cellWidth: 24, halign: "right" },
+      5: { cellWidth: 26, halign: "right", fontStyle: "bold" },
+      6: { cellWidth: 44 },
+    },
+  });
+
+  addPageFooters(
+    doc,
+    `GM-Empréstimo · Empréstimo #${loanNumber} (${clientName || "Cliente"})`,
+  );
+
+  const safeSlug =
+    (clientName || "cliente")
+      .normalize("NFD")
+      .replace(/[\u0300-\u036f]/g, "")
+      .replace(/[^a-zA-Z0-9]+/g, "-")
+      .replace(/^-|-$/g, "")
+      .toLowerCase() || "cliente";
+
+  doc.save(`emprestimo-${safeSlug}-simulacao-${loanNumber}.pdf`);
+};
+
+
 

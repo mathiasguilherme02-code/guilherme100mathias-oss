@@ -7853,7 +7853,6 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
     simIndex: number,
     accepted: boolean,
   ) => {
-    console.log("handleClientAcceptance called with:", { simIndex, accepted });
     setClientActionMessage("");
     setClientActionError("");
 
@@ -13728,36 +13727,89 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
     };
 
     const handleGeneratePDF = async (simIndex: number) => {
-      const element = document.getElementById(`simulacao-detalhes-${simIndex}`);
-      if (!element) return;
-
-      const opt = {
-        margin: 10,
-        filename: `emprestimo-${(selectedClient?.nomeCompleto || "cliente").replace(/\s+/g, "-")}-simulacao-${simIndex + 1}.pdf`,
-        image: { type: "jpeg" as const, quality: 0.98 },
-        html2canvas: { scale: 2, useCORS: true },
-        jsPDF: {
-          unit: "mm" as const,
-          format: "a4",
-          orientation: "portrait" as const,
-        },
-      };
-
-      // Hide buttons during PDF generation
-      const buttons = element.querySelectorAll(".print\\:hidden");
-      buttons.forEach((btn: any) => (btn.style.display = "none"));
+      const sim = selectedClient?.simulacoes?.[simIndex];
+      if (!selectedClient || !sim) return;
 
       try {
-        // @ts-ignore
-        const html2pdfModule = await import("html2pdf.js");
-        const h2p = (html2pdfModule as any).default || html2pdfModule;
-        await (h2p as any)().set(opt).from(element).save();
+        const { exportLoanDetailsPDF } = await import("./utils/pdfExport");
+        const hoje = new Date();
+        hoje.setHours(0, 0, 0, 0);
+
+        const rawParcelas = Array.isArray(sim.parcelas) ? sim.parcelas : [];
+        const parcelas = rawParcelas.map((p: any, idx: number) => {
+          const calc = calculateParcelaDetails(p, {
+            sim,
+            taxaGlobal: adminSettings.taxaAtrasoDia,
+            hoje,
+          });
+          const paga = Boolean(p?.paga || p?.status === "pago");
+          const vencimento = p?.dataVencimento
+            ? parseLocalDate(p.dataVencimento)
+            : null;
+          const isDueToday = Boolean(
+            vencimento && vencimento.getTime() === hoje.getTime(),
+          );
+          const statusLabel = paga
+            ? "Paga"
+            : calc.isCongeladoEfetivo
+              ? "Congelada"
+              : calc.diasAtrasoCalendario > 0
+                ? `Vencida (${calc.diasAtrasoCalendario}d)`
+                : isDueToday
+                  ? "Vence Hoje"
+                  : "Em aberto";
+          return {
+            numero: Number(p?.numero || idx + 1),
+            dataVencimento: String(p?.dataVencimento || ""),
+            valorOriginal: calc.valorOriginal,
+            abatido: calc.abatimentosTotal,
+            jurosAtraso: calc.jurosTotal,
+            valorAtualizado: paga ? calc.valorOriginal : calc.valorAtualizado,
+            statusLabel,
+            dataPagamento: p?.dataPagamento ? String(p.dataPagamento) : undefined,
+          };
+        });
+
+        const rawStartDate =
+          sim.dataInicial ||
+          (sim.dataCriacao ? String(sim.dataCriacao).split("T")[0] : "") ||
+          (selectedClient?.dataCadastro
+            ? String(selectedClient.dataCadastro).split("T")[0]
+            : "");
+
+        const statusLabel =
+          sim.status === "pendente"
+            ? "Em Análise"
+            : sim.status === "reprovado"
+              ? "Reprovado"
+              : sim.status === "cancelado_pelo_cliente"
+                ? "Cancelado pelo Cliente"
+                : sim.status === "renegociado"
+                  ? "Renegociado"
+                  : "Aprovado";
+
+        exportLoanDetailsPDF({
+          clientName: String(selectedClient.nomeCompleto || "Cliente"),
+          clientCpf: selectedClient.cpf ? String(selectedClient.cpf) : undefined,
+          clientPhone: selectedClient.telefone
+            ? String(selectedClient.telefone)
+            : undefined,
+          loanNumber: simIndex + 1,
+          statusLabel,
+          prazoLabel: getPrazoLabel(sim.prazo),
+          startDateLabel: rawStartDate ? formatDate(rawStartDate) : undefined,
+          principalValue: Number(sim.valorSolicitado || 0),
+          totalUpdatedValue: calcularTotalAPagarAtualizado(sim),
+          taxaJurosLabel: `${sim.taxaJuros || adminSettings.taxaJuros || "40"}% (${sim.tipoTaxa || adminSettings.tipoTaxa || "mensal"})`,
+          taxaMoraLabel: `${sim.taxaAtrasoDia || adminSettings.taxaAtrasoDia || "8"}% ao dia`,
+          parcelas,
+          formatCurrency,
+          formatDate,
+        });
+        toast.success("PDF do empréstimo gerado com sucesso!");
       } catch (error) {
         console.error("Error generating PDF:", error);
-        alert("Erro ao gerar PDF. Tente usar o botão Imprimir.");
-      } finally {
-        // Restore buttons
-        buttons.forEach((btn: any) => (btn.style.display = ""));
+        toast.error("Erro ao gerar PDF. Tente usar o botão Imprimir.");
       }
     };
 
@@ -21789,7 +21841,7 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                           onClick={async () => {
                             try {
                               const { exportClientsToExcel } = await import("./utils/clientsExcelExport");
-                              const exportedCount = exportClientsToExcel(clients, {
+                              const exportedCount = await exportClientsToExcel(clients, {
                                 taxaAtrasoDia: adminSettings.taxaAtrasoDia,
                                 getClientStatusLabel: (c) =>
                                   getStatusDisplay(getClientStatus(c)).label,

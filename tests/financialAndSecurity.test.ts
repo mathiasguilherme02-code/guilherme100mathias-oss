@@ -8,6 +8,7 @@ import {
   verifyClientSecondFactor,
   enforceNonAdminClientUpdateBoundaries,
 } from "../src/utils/clientSecurity";
+import JSZip from "jszip";
 import {
   buildGoogleCalendarRecurrenceRules,
   buildNextRecurringReminder,
@@ -15,6 +16,13 @@ import {
   formatReminderRecurrenceBadge,
   normalizeAdminPersonalReminders,
 } from "../src/utils/adminPersonalReminders";
+import {
+  buildClientsExcelRows,
+  buildClientsXlsxZip,
+  generateClientsXlsxBuffer,
+} from "../src/utils/clientsExcelExport";
+import { calculateQuintoDiaUtilDetails } from "../src/utils/holidays";
+import { evaluateFreeze7DaysAdminAlerts } from "../src/utils/installmentMath";
 
 test("calculateParcelaDetails computes late interest and abatimentos accurately", () => {
   const hoje = new Date(2026, 4, 15, 0, 0, 0, 0); // 2026-05-15
@@ -271,4 +279,152 @@ test("admin personal reminder recurrence computes dates, clamps month-ends, and 
     "RRULE:FREQ=MONTHLY",
   ]);
   assert.equal(buildGoogleCalendarRecurrenceRules("none"), undefined);
+});
+
+test("clientsExcelExport generates valid OpenXML XLSX via jszip with escaping and currency formatting", async () => {
+  const rows = buildClientsExcelRows(
+    [
+      { id: "admin-transactions", nomeCompleto: "IGNORAR SISTEMA" },
+      {
+        id: "c-zeta",
+        nomeCompleto: "Zeta & Cia <Teste>",
+        cpf: "11122233344",
+        telefone: "31999990000",
+        dataCadastro: "2026-01-10T12:00:00Z",
+        simulacoes: [
+          {
+            status: "aprovado",
+            clientAccepted: "sim",
+            parcelas: [
+              { numero: 1, valor: "500", dataVencimento: "2026-12-30", paga: false },
+              { numero: 2, valor: "500", dataVencimento: "2026-11-10", paga: true },
+            ],
+          },
+        ],
+      },
+      {
+        id: "c-ana",
+        nomeCompleto: "Ana Beatriz",
+        cpf: "55566677788",
+        telefone: "31988887777",
+        simulacoes: [],
+      },
+    ],
+    {
+      taxaAtrasoDia: "8",
+      getClientStatusLabel: () => "Em dia",
+      getClientMaxDiasAtraso: () => 0,
+    },
+  );
+
+  assert.equal(rows.length, 2);
+  assert.equal(rows[0]["Nome Completo"], "Ana Beatriz");
+  assert.equal(rows[1]["Nome Completo"], "Zeta & Cia <Teste>");
+  assert.equal(rows[1]["Parcelas em Aberto"], 1);
+  assert.equal(rows[1]["Parcelas Pagas"], 1);
+  assert.equal(rows[1]["Valor Total a Pagar (R$)"], 500);
+
+  const bytes = await generateClientsXlsxBuffer(rows);
+  assert.ok(bytes.byteLength > 200);
+
+  const loaded = await JSZip.loadAsync(bytes);
+  for (const part of [
+    "[Content_Types].xml",
+    "_rels/.rels",
+    "xl/workbook.xml",
+    "xl/_rels/workbook.xml.rels",
+    "xl/styles.xml",
+    "xl/worksheets/sheet1.xml",
+  ]) {
+    assert.ok(loaded.file(part), `Missing OpenXML part: ${part}`);
+  }
+
+  const sheetXml = await loaded.file("xl/worksheets/sheet1.xml")!.async("string");
+  assert.match(sheetXml, /Zeta &amp; Cia &lt;Teste&gt;/);
+  assert.match(sheetXml, /state="frozen"/);
+  assert.match(sheetXml, /<autoFilter /);
+  assert.match(sheetXml, /s="2"><v>500<\/v>/);
+
+  const stylesXml = await loaded.file("xl/styles.xml")!.async("string");
+  assert.match(stylesXml, /numFmtId="164"/);
+  assert.ok(buildClientsXlsxZip(rows));
+});
+
+test("calculateQuintoDiaUtilDetails skips weekends and Jan 1 holiday", () => {
+  // January 2026: Jan 1 (Thu, holiday), Jan 2 (Fri, 1st), Jan 3-4 (weekend),
+  // Jan 5 (Mon, 2nd), Jan 6 (Tue, 3rd), Jan 7 (Wed, 4th), Jan 8 (Thu, 5th)
+  const jan2026 = calculateQuintoDiaUtilDetails(2026, 0);
+  assert.equal(jan2026.iso, "2026-01-08");
+  assert.equal(jan2026.skippedHolidays.length >= 1, true);
+  assert.equal(jan2026.skippedHolidays[0].dateISO, "2026-01-01");
+});
+
+test("evaluateFreeze7DaysAdminAlerts classifies freeze phases and excludes admin-transactions", () => {
+  const alerts = evaluateFreeze7DaysAdminAlerts(
+    [
+      { id: "admin-transactions", nomeCompleto: "Ledger" },
+      {
+        id: "c1",
+        nomeCompleto: "Carlos Teste",
+        simulacoes: [
+          {
+            status: "aprovado",
+            clientAccepted: "sim",
+            prazo: "mensal",
+            taxaAtrasoDia: "2",
+            parcelas: [
+              {
+                numero: 1,
+                valor: "500",
+                dataVencimento: "2026-05-01",
+                paga: false,
+                jurosCongelados: true,
+                dataCongelamento: "2026-05-05",
+              },
+              {
+                numero: 2,
+                valor: "500",
+                dataVencimento: "2026-04-01",
+                paga: false,
+                jurosCongelados: true,
+                dataCongelamento: "2026-04-20",
+              },
+            ],
+          },
+        ],
+      },
+    ],
+    { taxaAtrasoDia: "2" },
+    new Date(2026, 4, 12, 0, 0, 0, 0), // 2026-05-12: parcel 1 ends today (5+7), parcel 2 expired pos-7d
+  );
+
+  assert.equal(alerts.length, 2);
+  const p1 = alerts.find((a) => a.parcelaNumero === 1);
+  const p2 = alerts.find((a) => a.parcelaNumero === 2);
+  assert.equal(p1?.phase, "encerra_hoje");
+  assert.equal(p2?.phase, "vencido_pos_7d");
+});
+
+test("calculateParcelaDetails handles multiple chronological abatimentos without negative balance", () => {
+  const calc = calculateParcelaDetails(
+    {
+      numero: 1,
+      valor: "1000",
+      dataVencimento: "2026-05-01",
+      paga: false,
+      abatimentos: [
+        { data: "2026-05-06", valor: 300 },
+        { data: "2026-05-11", valor: 1000 },
+      ],
+    },
+    {
+      sim: { taxaAtrasoDia: "1" },
+      taxaGlobal: "1",
+      hoje: new Date(2026, 4, 11, 0, 0, 0, 0),
+    },
+  );
+
+  assert.equal(calc.abatimentosTotal, 1300);
+  assert.ok(calc.valorAtualizado >= 0);
+  assert.equal(calc.saldoAposUltimoAbatimento, 0);
 });
