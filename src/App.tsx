@@ -727,6 +727,29 @@ const safeStorageRemove = (key: string): void => {
   } catch {}
 };
 
+const safeSessionGet = (key: string): string | null => {
+  try {
+    if (typeof window === "undefined" || !window.sessionStorage) return null;
+    return window.sessionStorage.getItem(key);
+  } catch {
+    return null;
+  }
+};
+
+const safeSessionSet = (key: string, value: string): void => {
+  try {
+    if (typeof window === "undefined" || !window.sessionStorage) return;
+    window.sessionStorage.setItem(key, value);
+  } catch {}
+};
+
+const safeSessionRemove = (key: string): void => {
+  try {
+    if (typeof window === "undefined" || !window.sessionStorage) return;
+    window.sessionStorage.removeItem(key);
+  } catch {}
+};
+
 const PUBLIC_APP_ORIGIN =
   "https://ais-pre-iuaewkhwf2i2wi4bd7n74o-6135474589.us-east1.run.app";
 
@@ -1008,7 +1031,7 @@ export default function App() {
         setUndoState(null);
       } catch (e) {
         console.error("Erro ao desfazer operação:", e);
-        alert("Erro ao desfazer operação.");
+        toast.error("Erro ao desfazer operação.");
       }
     }
   };
@@ -1442,8 +1465,8 @@ export default function App() {
         const email = user?.email || ADMIN_GOOGLE_EMAIL;
         setFirebaseAdminEmail(email);
         try {
-          if (sessionStorage.getItem("gm_pending_google_admin") === "1") {
-            sessionStorage.removeItem("gm_pending_google_admin");
+          if (safeSessionGet("gm_pending_google_admin") === "1") {
+            safeSessionRemove("gm_pending_google_admin");
             void enterFirebaseAdminPanel();
           }
         } catch {}
@@ -1456,12 +1479,12 @@ export default function App() {
 
   useEffect(() => {
     try {
-      if (sessionStorage.getItem("gm_pending_cloudsql_google_admin") !== "1") {
+      if (safeSessionGet("gm_pending_cloudsql_google_admin") !== "1") {
         return;
       }
       void getRedirectResult(cloudSqlAuth)
         .then(async (result) => {
-          sessionStorage.removeItem("gm_pending_cloudsql_google_admin");
+          safeSessionRemove("gm_pending_cloudsql_google_admin");
           if (!result?.user) return;
           const email = (result.user.email || "").trim().toLowerCase();
           if (
@@ -1499,7 +1522,7 @@ export default function App() {
         })
         .catch(() => {
           try {
-            sessionStorage.removeItem("gm_pending_cloudsql_google_admin");
+            safeSessionRemove("gm_pending_cloudsql_google_admin");
           } catch {}
         });
     } catch {}
@@ -4063,7 +4086,7 @@ export default function App() {
 
     let notifiedMap: Record<string, string> = {};
     try {
-      const raw = localStorage.getItem("gm_promise_reminder_notified_ids");
+      const raw = safeStorageGet("gm_promise_reminder_notified_ids");
       if (raw) notifiedMap = JSON.parse(raw) || {};
     } catch {}
 
@@ -4074,7 +4097,7 @@ export default function App() {
       notifiedMap[p.id] = todayISO;
     });
     try {
-      localStorage.setItem(
+      safeStorageSet(
         "gm_promise_reminder_notified_ids",
         JSON.stringify(notifiedMap),
       );
@@ -4098,7 +4121,7 @@ export default function App() {
       if (uniqueNew.length === 0) return prev;
       const merged = [...uniqueNew, ...prev].slice(0, 50);
       try {
-        localStorage.setItem("gm_admin_notifications", JSON.stringify(merged));
+        safeStorageSet("gm_admin_notifications", JSON.stringify(merged));
       } catch {}
       return merged;
     });
@@ -4398,7 +4421,7 @@ export default function App() {
 
     let notifiedMap: Record<string, string> = {};
     try {
-      const raw = localStorage.getItem("gm_data_update_notified_cycles");
+      const raw = safeStorageGet("gm_data_update_notified_cycles");
       if (raw) {
         const parsed = JSON.parse(raw);
         if (parsed && typeof parsed === "object") {
@@ -4417,7 +4440,7 @@ export default function App() {
       updatedMap[item.clientId] = item.cycleKey;
     });
     try {
-      localStorage.setItem(
+      safeStorageSet(
         "gm_data_update_notified_cycles",
         JSON.stringify(updatedMap),
       );
@@ -4460,7 +4483,7 @@ export default function App() {
       if (uniqueNew.length === 0) return prev;
       const merged = [...uniqueNew, ...prev].slice(0, 50);
       try {
-        localStorage.setItem("gm_admin_notifications", JSON.stringify(merged));
+        safeStorageSet("gm_admin_notifications", JSON.stringify(merged));
       } catch {}
       return merged;
     });
@@ -4517,7 +4540,7 @@ export default function App() {
     const todayISO = getBrazilTodayISO();
     let notifiedMap: Record<string, string> = {};
     try {
-      const raw = localStorage.getItem("gm_freeze_7d_notified_map");
+      const raw = safeStorageGet("gm_freeze_7d_notified_map");
       if (raw) {
         const parsed = JSON.parse(raw);
         if (parsed && typeof parsed === "object") {
@@ -4536,7 +4559,7 @@ export default function App() {
       updatedMap[item.id] = `${item.phase}::${todayISO}`;
     });
     try {
-      localStorage.setItem(
+      safeStorageSet(
         "gm_freeze_7d_notified_map",
         JSON.stringify(updatedMap),
       );
@@ -4582,7 +4605,7 @@ export default function App() {
       if (uniqueNew.length === 0) return prev;
       const merged = [...uniqueNew, ...prev].slice(0, 50);
       try {
-        localStorage.setItem("gm_admin_notifications", JSON.stringify(merged));
+        safeStorageSet("gm_admin_notifications", JSON.stringify(merged));
       } catch {}
       return merged;
     });
@@ -5270,7 +5293,7 @@ export default function App() {
             setAdminNotifications((prev) => {
               const updated = [newNotif, ...prev.filter((n) => n.id !== newNotif.id)];
               try {
-                localStorage.setItem("gm_admin_notifications", JSON.stringify(updated.slice(0, 50)));
+                safeStorageSet("gm_admin_notifications", JSON.stringify(updated.slice(0, 50)));
               } catch (err) {}
               return updated;
             });
@@ -5407,7 +5430,7 @@ export default function App() {
               setAdminNotifications((prev) => {
                 const updated = [newNotif, ...prev];
                 try {
-                  localStorage.setItem(
+                  safeStorageSet(
                     "gm_admin_notifications",
                     JSON.stringify(updated.slice(0, 50)),
                   );
@@ -5446,7 +5469,7 @@ export default function App() {
             setAdminNotifications((prev) => {
               const updated = [notif, ...prev].slice(0, 50);
               try {
-                localStorage.setItem(
+                safeStorageSet(
                   "gm_admin_notifications",
                   JSON.stringify(updated),
                 );
@@ -6987,7 +7010,7 @@ export default function App() {
       diasTotais = qtd * 30;
     else if (simulacao.prazo === "única") {
       if (!simulacao.dataVencimentoUnica) {
-        alert("Por favor, informe a data de pagamento.");
+        toast.error("Por favor, informe a data de pagamento.");
         return;
       }
       const dataVenc = parseLocalDate(simulacao.dataVencimentoUnica);
@@ -7122,7 +7145,7 @@ export default function App() {
     if (e.target.files && e.target.files[0]) {
       const file = e.target.files[0];
       if (file.size > 10 * 1024 * 1024) {
-        alert(
+        toast.error(
           `O arquivo ${file.name} é muito grande. O tamanho máximo é 10MB.`,
         );
         e.target.value = "";
@@ -7274,9 +7297,9 @@ export default function App() {
         (cat) => cat.required && !categorizedFiles[cat.id],
       );
       if (missingRequired.length > 0) {
-        alert(
-          `Por favor, envie os seguintes anexos obrigatórios:
-${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
+        toast.error(
+          `Por favor, envie os seguintes anexos obrigatórios:\n${missingRequired.map((c) => `- ${c.label}`).join("\n")}`,
+          { style: { whiteSpace: "pre-line" }, duration: 6000 },
         );
         return;
       }
@@ -7302,7 +7325,7 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
           totalSize += filesToProcess[i][1].size;
         }
         if (totalSize > 20 * 1024 * 1024) {
-          alert(
+          toast.error(
             "O tamanho total dos arquivos excede o limite de 20MB. Por favor, envie arquivos menores ou em menor quantidade.",
           );
           setIsSubmitting(false);
@@ -7317,7 +7340,7 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
 
           // Limit file size to 10MB
           if (file.size > 10 * 1024 * 1024) {
-            alert(
+            toast.error(
               `O arquivo ${file.name} é muito grande. O tamanho máximo é 10MB.`,
             );
             setIsSubmitting(false);
@@ -7507,7 +7530,7 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
             setIsSubmitting(false);
             return;
           }
-          alert(`Erro: ${errorMsg}`);
+          toast.error(`Erro: ${errorMsg}`);
           setIsSubmitting(false);
           return;
         }
@@ -7530,7 +7553,7 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
           } else {
             setView("client_dashboard");
           }
-          alert("Dados do cliente atualizados com sucesso!");
+          toast.success("Dados do cliente atualizados com sucesso!");
         } else {
           const savedClientRecord = {
             ...clientToSave,
@@ -7575,8 +7598,8 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
       }
     } catch (error: any) {
       console.error("Erro ao salvar cliente:", error);
-      alert(
-        `Ocorreu um erro ao processar a solicitação. Verifique sua internet ou tente novamente.`,
+      toast.error(
+        "Ocorreu um erro ao processar a solicitação. Verifique sua internet ou tente novamente.",
       );
     } finally {
       setIsSubmitting(false);
@@ -7626,7 +7649,7 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
     });
 
     if (totalOwed <= 0) {
-      alert("Não há saldo devedor para renegociar.");
+      toast.warning("Não há saldo devedor para renegociar.");
       return;
     }
 
@@ -7675,7 +7698,7 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
           );
 
           if (pendingOrUnacceptedSimulations.length >= 3) {
-            alert(
+            toast.warning(
               "Você pode ter no máximo 3 simulações aguardando análise ou aceite. Reveja as opções já aprovadas ou aguarde a análise do administrador.",
             );
             return;
@@ -7749,7 +7772,7 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
         );
 
         if (!success) {
-          alert("Erro ao adicionar empréstimo.");
+          toast.error("Erro ao adicionar empréstimo.");
           return;
         }
 
@@ -7764,17 +7787,17 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
               notifyIfDisconnected: true,
             });
           }
-          alert("Novo empréstimo adicionado com sucesso!");
+          toast.success("Novo empréstimo adicionado com sucesso!");
         } else {
           setView("client_dashboard");
-          alert(
+          toast.success(
             "Sua solicitação de empréstimo foi enviada com sucesso! Se quiser acrescentar algo, por favor, use o nosso chat.",
           );
         }
       });
     } catch (error) {
       console.error("Erro ao adicionar empréstimo:", error);
-      alert("Ocorreu um erro de conexão ao salvar o empréstimo.");
+      toast.error("Ocorreu um erro de conexão ao salvar o empréstimo.");
     }
   };
 
@@ -10216,7 +10239,7 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                     );
 
                   if (pendingOrUnacceptedSimulations.length >= 3) {
-                    alert(
+                    toast.warning(
                       "Você pode ter no máximo 3 simulações aguardando análise ou aceite. Reveja as opções já aprovadas ou aguarde a análise do administrador.",
                     );
                     return;
@@ -11788,18 +11811,18 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                   setLoginError("");
                   try {
                     try {
-                      sessionStorage.setItem("gm_pending_google_admin", "1");
+                      safeSessionSet("gm_pending_google_admin", "1");
                     } catch {}
                     await signInAdminWithGoogle();
                     try {
-                      sessionStorage.removeItem("gm_pending_google_admin");
+                      safeSessionRemove("gm_pending_google_admin");
                     } catch {}
                     await completeAdminEntry("__FIREBASE_ADMIN__");
                   } catch (err: any) {
                     const msg = err?.message || "Não foi possível entrar com a conta Google.";
                     if (!msg.includes("Redirecionando")) {
                       try {
-                        sessionStorage.removeItem("gm_pending_google_admin");
+                        safeSessionRemove("gm_pending_google_admin");
                       } catch {}
                     }
                     setLoginError(msg);
@@ -11984,7 +12007,7 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                   } catch (err: any) {
                     if (err?.code === "auth/popup-blocked") {
                       try {
-                        sessionStorage.setItem("gm_pending_cloudsql_google_admin", "1");
+                        safeSessionSet("gm_pending_cloudsql_google_admin", "1");
                         await signInWithRedirect(
                           cloudSqlAuth,
                           cloudSqlGoogleProvider,
@@ -13022,10 +13045,10 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
             data: getLocalISODate(),
             tipo: "retirada",
           });
-          alert("Movimentação adicionada com sucesso!");
+          toast.success("Movimentação adicionada com sucesso!");
         });
       } catch (error) {
-        alert("Erro ao adicionar movimentação.");
+        toast.error("Erro ao adicionar movimentação.");
       }
     };
 
@@ -13392,7 +13415,7 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
 
       const valor = parseFloat(editSimData.valorSolicitado);
       if (!valor || isNaN(valor)) {
-        alert("Valor solicitado inválido.");
+        toast.error("Valor solicitado inválido.");
         return;
       }
 
@@ -13433,7 +13456,7 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
         diasTotais = qtd * 30;
       else if (editSimData.prazo === "única") {
         if (!editSimData.dataVencimentoUnica) {
-          alert("Por favor, informe a data de pagamento.");
+          toast.error("Por favor, informe a data de pagamento.");
           return;
         }
         const dataVenc = parseLocalDate(editSimData.dataVencimentoUnica);
@@ -14123,7 +14146,7 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                                 }
                               });
                               try {
-                                localStorage.setItem("gm_admin_notifications", JSON.stringify(marked));
+                                safeStorageSet("gm_admin_notifications", JSON.stringify(marked));
                               } catch (err) {}
                             }}
                             className="text-slate-500 hover:text-slate-800 font-medium"
@@ -14135,7 +14158,7 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                             onClick={() => {
                               setAdminNotifications([]);
                               try {
-                                localStorage.removeItem("gm_admin_notifications");
+                                safeStorageRemove("gm_admin_notifications");
                               } catch (err) {}
                             }}
                             className="text-red-500 hover:text-red-700 font-medium"
@@ -14192,7 +14215,7 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                               );
                               setAdminNotifications(updated);
                               try {
-                                localStorage.setItem("gm_admin_notifications", JSON.stringify(updated));
+                                safeStorageSet("gm_admin_notifications", JSON.stringify(updated));
                               } catch (err) {}
 
                               if (n.type === "data_update_summary") {
@@ -21508,7 +21531,7 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                       onChange={(e) => {
                         setStatusFilter(e.target.value);
                         try {
-                          localStorage.setItem("gm_clientes_status_filter", e.target.value);
+                          safeStorageSet("gm_clientes_status_filter", e.target.value);
                         } catch (err) {}
                       }}
                       className="w-full px-3 py-2 border border-slate-300 rounded-lg focus:ring-2 focus:ring-yellow-500 outline-none transition-all bg-white text-sm"
@@ -21541,7 +21564,7 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                       onChange={(e) => {
                         setClientesMonth(e.target.value);
                         try {
-                          localStorage.setItem("gm_clientes_month", e.target.value);
+                          safeStorageSet("gm_clientes_month", e.target.value);
                         } catch (err) {}
                       }}
                       className="w-full px-3 py-2 border border-slate-300 rounded-lg focus:ring-2 focus:ring-yellow-500 outline-none transition-all bg-white text-sm"
@@ -21567,7 +21590,7 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                       onChange={(e) => {
                         setClientesYear(e.target.value);
                         try {
-                          localStorage.setItem("gm_clientes_year", e.target.value);
+                          safeStorageSet("gm_clientes_year", e.target.value);
                         } catch (err) {}
                       }}
                       className="w-full px-3 py-2 border border-slate-300 rounded-lg focus:ring-2 focus:ring-yellow-500 outline-none transition-all bg-white text-sm"
@@ -22347,7 +22370,7 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                     onChange={(e) => {
                       setCronogramaStatusFilter(e.target.value);
                       try {
-                        localStorage.setItem("gm_cronograma_status_filter", e.target.value);
+                        safeStorageSet("gm_cronograma_status_filter", e.target.value);
                       } catch (err) {}
                     }}
                     className="px-4 py-2 border border-slate-300 rounded-lg focus:ring-2 focus:ring-yellow-500 outline-none bg-white"
@@ -22363,7 +22386,7 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                     onChange={(e) => {
                       setCronogramaMonth(e.target.value);
                       try {
-                        localStorage.setItem("gm_cronograma_month", e.target.value);
+                        safeStorageSet("gm_cronograma_month", e.target.value);
                       } catch (err) {}
                     }}
                     className="px-4 py-2 border border-slate-300 rounded-lg focus:ring-2 focus:ring-yellow-500 outline-none bg-white"
@@ -22387,7 +22410,7 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                     onChange={(e) => {
                       setCronogramaYear(e.target.value);
                       try {
-                        localStorage.setItem("gm_cronograma_year", e.target.value);
+                        safeStorageSet("gm_cronograma_year", e.target.value);
                       } catch (err) {}
                     }}
                     className="px-4 py-2 border border-slate-300 rounded-lg focus:ring-2 focus:ring-yellow-500 outline-none bg-white"
@@ -22996,7 +23019,7 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                       onClick={() => {
                         setLembretesScope("abater");
                         try {
-                          localStorage.setItem("gm_lembretes_scope", "abater");
+                          safeStorageSet("gm_lembretes_scope", "abater");
                         } catch (err) {}
                       }}
                       className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
@@ -23012,7 +23035,7 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                       onClick={() => {
                         setLembretesScope("todos");
                         try {
-                          localStorage.setItem("gm_lembretes_scope", "todos");
+                          safeStorageSet("gm_lembretes_scope", "todos");
                         } catch (err) {}
                       }}
                       className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
@@ -23903,7 +23926,7 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                   onClick={() => {
                     setLembretesStatusFilter("all");
                     try {
-                      localStorage.setItem("gm_lembretes_status_filter", "all");
+                      safeStorageSet("gm_lembretes_status_filter", "all");
                     } catch (err) {}
                   }}
                   className={`text-left p-4 rounded-xl border transition-colors ${
@@ -23929,7 +23952,7 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                   onClick={() => {
                     setLembretesStatusFilter("pendente");
                     try {
-                      localStorage.setItem("gm_lembretes_status_filter", "pendente");
+                      safeStorageSet("gm_lembretes_status_filter", "pendente");
                     } catch (err) {}
                   }}
                   className={`text-left p-4 rounded-xl border transition-colors ${
@@ -23955,7 +23978,7 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                   onClick={() => {
                     setLembretesStatusFilter("vencido");
                     try {
-                      localStorage.setItem("gm_lembretes_status_filter", "vencido");
+                      safeStorageSet("gm_lembretes_status_filter", "vencido");
                     } catch (err) {}
                   }}
                   className={`text-left p-4 rounded-xl border transition-colors ${
@@ -23981,7 +24004,7 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                   onClick={() => {
                     setLembretesStatusFilter("pago");
                     try {
-                      localStorage.setItem("gm_lembretes_status_filter", "pago");
+                      safeStorageSet("gm_lembretes_status_filter", "pago");
                     } catch (err) {}
                   }}
                   className={`text-left p-4 rounded-xl border transition-colors ${
@@ -24016,7 +24039,7 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                     onChange={(e) => {
                       setLembretesClientFilter(e.target.value);
                       try {
-                        localStorage.setItem("gm_lembretes_client_filter", e.target.value);
+                        safeStorageSet("gm_lembretes_client_filter", e.target.value);
                       } catch (err) {}
                     }}
                     placeholder="Buscar cliente por nome ou CPF..."
@@ -24028,7 +24051,7 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                       onClick={() => {
                         setLembretesClientFilter("");
                         try {
-                          localStorage.setItem("gm_lembretes_client_filter", "");
+                          safeStorageSet("gm_lembretes_client_filter", "");
                         } catch (err) {}
                       }}
                       className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600"
@@ -24045,7 +24068,7 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                     onChange={(e) => {
                       setLembretesClientIdFilter(e.target.value);
                       try {
-                        localStorage.setItem("gm_lembretes_client_id_filter", e.target.value);
+                        safeStorageSet("gm_lembretes_client_id_filter", e.target.value);
                       } catch (err) {}
                     }}
                     className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus:ring-2 focus:ring-yellow-500 outline-none bg-white"
@@ -24066,7 +24089,7 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                     onChange={(e) => {
                       setLembretesStatusFilter(e.target.value);
                       try {
-                        localStorage.setItem("gm_lembretes_status_filter", e.target.value);
+                        safeStorageSet("gm_lembretes_status_filter", e.target.value);
                       } catch (err) {}
                     }}
                     className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus:ring-2 focus:ring-yellow-500 outline-none bg-white"
@@ -24091,7 +24114,7 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                     onChange={(e) => {
                       setLembretesDateFilter(e.target.value);
                       try {
-                        localStorage.setItem("gm_lembretes_date_filter", e.target.value);
+                        safeStorageSet("gm_lembretes_date_filter", e.target.value);
                       } catch (err) {}
                     }}
                     className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus:ring-2 focus:ring-yellow-500 outline-none bg-white"
@@ -24104,7 +24127,7 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                       onClick={() => {
                         setLembretesDateFilter("");
                         try {
-                          localStorage.setItem("gm_lembretes_date_filter", "");
+                          safeStorageSet("gm_lembretes_date_filter", "");
                         } catch (err) {}
                       }}
                       className="mt-1 text-xs text-indigo-600 hover:underline font-medium"
@@ -24122,11 +24145,11 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                       if (lembretesDateFilter) {
                         setLembretesDateFilter("");
                         try {
-                          localStorage.setItem("gm_lembretes_date_filter", "");
+                          safeStorageSet("gm_lembretes_date_filter", "");
                         } catch (err) {}
                       }
                       try {
-                        localStorage.setItem("gm_lembretes_month", e.target.value);
+                        safeStorageSet("gm_lembretes_month", e.target.value);
                       } catch (err) {}
                     }}
                     className={`flex-1 px-2.5 py-2 text-sm border border-slate-300 rounded-lg focus:ring-2 focus:ring-yellow-500 outline-none bg-white ${
@@ -24155,11 +24178,11 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                       if (lembretesDateFilter) {
                         setLembretesDateFilter("");
                         try {
-                          localStorage.setItem("gm_lembretes_date_filter", "");
+                          safeStorageSet("gm_lembretes_date_filter", "");
                         } catch (err) {}
                       }
                       try {
-                        localStorage.setItem("gm_lembretes_year", e.target.value);
+                        safeStorageSet("gm_lembretes_year", e.target.value);
                       } catch (err) {}
                     }}
                     className={`w-24 px-2 py-2 text-sm border border-slate-300 rounded-lg focus:ring-2 focus:ring-yellow-500 outline-none bg-white ${
@@ -24758,12 +24781,12 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                         setLembretesClientFilter("");
                         setLembretesClientIdFilter("all");
                         try {
-                          localStorage.setItem("gm_lembretes_status_filter", "all");
-                          localStorage.setItem("gm_lembretes_date_filter", "");
-                          localStorage.setItem("gm_lembretes_month", "all");
-                          localStorage.setItem("gm_lembretes_year", "all");
-                          localStorage.setItem("gm_lembretes_client_filter", "");
-                          localStorage.setItem("gm_lembretes_client_id_filter", "all");
+                          safeStorageSet("gm_lembretes_status_filter", "all");
+                          safeStorageSet("gm_lembretes_date_filter", "");
+                          safeStorageSet("gm_lembretes_month", "all");
+                          safeStorageSet("gm_lembretes_year", "all");
+                          safeStorageSet("gm_lembretes_client_filter", "");
+                          safeStorageSet("gm_lembretes_client_id_filter", "all");
                         } catch (err) {}
                       }}
                       className="px-4 py-2 bg-slate-800 hover:bg-slate-700 text-white text-sm font-medium rounded-lg transition-colors"
@@ -24776,7 +24799,7 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                         onClick={() => {
                           setLembretesScope("todos");
                           try {
-                            localStorage.setItem("gm_lembretes_scope", "todos");
+                            safeStorageSet("gm_lembretes_scope", "todos");
                           } catch (err) {}
                         }}
                         className="px-4 py-2 bg-yellow-100 hover:bg-yellow-200 text-yellow-800 text-sm font-medium rounded-lg transition-colors"
@@ -24821,7 +24844,7 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                       onChange={(e) => {
                         setFluxoTypeFilter(e.target.value);
                         try {
-                          localStorage.setItem("gm_fluxo_type_filter", e.target.value);
+                          safeStorageSet("gm_fluxo_type_filter", e.target.value);
                         } catch (err) {}
                       }}
                       className="px-4 py-2 border border-slate-300 rounded-lg focus:ring-2 focus:ring-yellow-500 outline-none bg-white"
@@ -24844,7 +24867,7 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                       onChange={(e) => {
                         setFluxoMonth(e.target.value);
                         try {
-                          localStorage.setItem("gm_fluxo_month", e.target.value);
+                          safeStorageSet("gm_fluxo_month", e.target.value);
                         } catch (err) {}
                       }}
                       className="px-4 py-2 border border-slate-300 rounded-lg focus:ring-2 focus:ring-yellow-500 outline-none bg-white"
@@ -24868,7 +24891,7 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                       onChange={(e) => {
                         setFluxoYear(e.target.value);
                         try {
-                          localStorage.setItem("gm_fluxo_year", e.target.value);
+                          safeStorageSet("gm_fluxo_year", e.target.value);
                         } catch (err) {}
                       }}
                       className="px-4 py-2 border border-slate-300 rounded-lg focus:ring-2 focus:ring-yellow-500 outline-none bg-white"
@@ -25589,14 +25612,14 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                               const errorData = await res
                                 .json()
                                 .catch(() => ({}));
-                              alert(
+                              toast.error(
                                 "Erro ao salvar produto: " +
                                   (errorData.error || res.statusText),
                               );
                             }
                           } catch (e: any) {
                             console.error(e);
-                            alert(
+                            toast.error(
                               "Erro de conexão ao salvar produto: " +
                                 (e.message || "Erro desconhecido"),
                             );
@@ -26338,7 +26361,7 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                 <button
                   onClick={() => {
                     if (!simulacao.valorSolicitado || !simulacao.quantidade) {
-                      alert(
+                      toast.error(
                         "Por favor, preencha o valor e a quantidade de parcelas.",
                       );
                       return;
@@ -26347,7 +26370,7 @@ ${missingRequired.map((c) => `- ${c.label}`).join("\\n")}`,
                       simulacao.prazo === "única" &&
                       !simulacao.dataVencimentoUnica
                     ) {
-                      alert("Por favor, informe a data de pagamento.");
+                      toast.error("Por favor, informe a data de pagamento.");
                       return;
                     }
 
