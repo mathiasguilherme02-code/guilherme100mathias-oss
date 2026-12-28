@@ -272,6 +272,28 @@ const GoogleCalendarConnectCard = lazy(() =>
     default: m.GoogleCalendarConnectCard,
   })),
 );
+const AdminFluxoCaixaView = lazy(() =>
+  import("./components/AdminFluxoCaixaView").then((m) => ({
+    default: m.AdminFluxoCaixaView,
+  })),
+);
+const AdminProdutosView = lazy(() =>
+  import("./components/AdminProdutosView").then((m) => ({
+    default: m.AdminProdutosView,
+  })),
+);
+const AdminCronogramaView = lazy(() =>
+  import("./components/AdminCronogramaView").then((m) => ({
+    default: m.AdminCronogramaView,
+  })),
+);
+import {
+  type AdminTransactionItem,
+  fetchAdminTransactionsApi,
+  createAdminTransactionApi,
+  updateAdminTransactionApi,
+  deleteAdminTransactionApi,
+} from "./utils/adminTransactionsApi";
 import {
   GoogleCalendarConfirmModal,
   type GoogleCalendarConfirmRequest,
@@ -987,10 +1009,35 @@ export default function App() {
     data: getLocalISODate(),
     tipo: "retirada",
   });
+  const [adminTransactionsStore, setAdminTransactionsStore] = useState<
+    AdminTransactionItem[]
+  >([]);
+  const [adminTransactionsLoaded, setAdminTransactionsLoaded] = useState(false);
 
   const [adminPassword, setAdminPassword] = useState("");
   const [adminConfirmPassword, setAdminConfirmPassword] = useState("");
   const [adminToken, setAdminToken] = useState("");
+  useEffect(() => {
+    if (!adminToken) {
+      setAdminTransactionsStore([]);
+      setAdminTransactionsLoaded(false);
+      return;
+    }
+    if (adminTab === "fluxo_caixa" || !adminTransactionsLoaded) {
+      let cancelled = false;
+      fetchAdminTransactionsApi(adminToken)
+        .then((txs) => {
+          if (!cancelled) {
+            setAdminTransactionsStore(txs);
+            setAdminTransactionsLoaded(true);
+          }
+        })
+        .catch(() => {});
+      return () => {
+        cancelled = true;
+      };
+    }
+  }, [adminToken, adminTab]);
   const [clientToken, setClientToken] = useState("");
   const [needsAdminSetup, setNeedsAdminSetup] = useState<boolean | null>(null);
   const [isClientFirestoreMode, setIsClientFirestoreMode] = useState(false);
@@ -1880,7 +1927,7 @@ export default function App() {
           }
 
           // Insert 'meses' new parcelas for the interest
-          const novasParcelasDeJuros = [];
+          const novasParcelasDeJuros: any[] = [];
           for (let i = 0; i < meses; i++) {
             let d = new Date(firstUnpaidDate);
             d.setMonth(d.getMonth() + i);
@@ -5381,6 +5428,15 @@ export default function App() {
               },
             });
           }
+        } else if (data.type === "UPDATE_ADMIN_TRANSACTIONS") {
+          if (adminToken) {
+            fetchAdminTransactionsApi(adminToken)
+              .then((txs) => {
+                setAdminTransactionsStore(txs);
+                setAdminTransactionsLoaded(true);
+              })
+              .catch(() => {});
+          }
         } else if (data.type === "AUTO_SCHEDULE_RUN") {
           if (adminToken) {
             fetchWaSchedule(adminToken);
@@ -6146,6 +6202,14 @@ export default function App() {
           }
           await fetchProdutos(true);
           fetchChats(true);
+          if (adminTokenRef.current) {
+            fetchAdminTransactionsApi(adminTokenRef.current)
+              .then((txs) => {
+                setAdminTransactionsStore(txs);
+                setAdminTransactionsLoaded(true);
+              })
+              .catch(() => {});
+          }
           if (importSections.admin_settings) {
             const freshSettingsRes = await fetch(
               `/api/settings?fresh=1&_t=${Date.now()}`,
@@ -7023,7 +7087,7 @@ export default function App() {
     const valorTotal = valor + valor * (taxa / 100) * fatorTempo;
     const valorParcela = valorTotal / qtd;
 
-    const novasParcelas = [];
+    const novasParcelas: any[] = [];
 
     for (let i = 1; i <= qtd; i++) {
       let dataVencimento = new Date(dataAtual);
@@ -12570,9 +12634,11 @@ export default function App() {
     const isFluxoTab = adminTab === "fluxo_caixa";
 
     const adminTransactions = isFluxoTab
-      ? clients.find((c) => c.id === "admin-transactions")?.retiradas ||
-        clients.find((c) => c.id === "admin-transactions")?.dados?.retiradas ||
-        []
+      ? adminTransactionsLoaded
+        ? adminTransactionsStore
+        : clients.find((c) => c.id === "admin-transactions")?.retiradas ||
+          clients.find((c) => c.id === "admin-transactions")?.dados?.retiradas ||
+          []
       : [];
 
     const unifiedTransactions = isFluxoTab
@@ -12950,103 +13016,31 @@ export default function App() {
       e.preventDefault();
       if (!newRetirada.valor || !newRetirada.descricao) return;
 
-      const adminClient = clients.find((c) => c.id === "admin-transactions");
-      const generateUUID = () => {
-        if (typeof crypto !== "undefined" && crypto.randomUUID) {
-          return crypto.randomUUID();
-        }
-        return "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(
-          /[xy]/g,
-          function (c) {
-            const r = (Math.random() * 16) | 0,
-              v = c == "x" ? r : (r & 0x3) | 0x8;
-            return v.toString(16);
-          },
-        );
-      };
-
-      const transaction = {
-        id: generateUUID(),
-        valor: parseFloat(newRetirada.valor),
-        descricao: newRetirada.descricao,
-        data: newRetirada.data,
-        tipo: newRetirada.tipo,
-      };
+      const parsedValor = parseFloat(newRetirada.valor);
+      if (!Number.isFinite(parsedValor) || parsedValor < 0) {
+        toast.error("Informe um valor válido.");
+        return;
+      }
 
       try {
-        await runSerializedClientMutation("admin-transactions", async () => {
-          if (adminClient) {
-            const latestAdminClient = await fetchLatestClientFresh(
-              adminClient.id,
-              adminTokenRef.current,
-            ).catch(() => adminClient);
-            const currentRetiradas =
-              latestAdminClient.retiradas ||
-              latestAdminClient.dados?.retiradas ||
-              [];
-            const updatedClient = {
-              ...latestAdminClient,
-              retiradas: [...currentRetiradas, transaction],
-            };
-            if (updatedClient.dados) {
-              updatedClient.dados.retiradas = updatedClient.retiradas;
-            }
-            const putRes = await fetch(`/api/clients/${adminClient.id}`, {
-              method: "PUT",
-              headers: {
-                "Content-Type": "application/json",
-                Authorization: `Bearer ${adminTokenRef.current}`,
-              },
-              cache: "no-store",
-              body: JSON.stringify(prepareClientLitePutPayload(updatedClient)),
-            });
-            if (!putRes.ok) {
-              const errText = await putRes.text().catch(() => "");
-              handleAdminAuthFailure(putRes.status, errText);
-              throw new Error("Falha ao atualizar movimentação");
-            }
-            bumpClientSaveEpoch(updatedClient.id);
-            markLocalClientSaved(updatedClient.id);
-            setClients((prev) =>
-              prev.map((c) => (c.id === adminClient.id ? updatedClient : c)),
-            );
-          } else {
-            const newAdminClient = {
-              id: "admin-transactions",
-              nomeCompleto: "Admin Transactions",
-              cpf: "00000000000",
-              dataCadastro: getLocalISODateTime(),
-              retiradas: [transaction],
-            };
-            const postRes = await fetch("/api/clients", {
-              method: "POST",
-              headers: {
-                "Content-Type": "application/json",
-                ...(adminTokenRef.current ? { Authorization: `Bearer ${adminTokenRef.current}` } : {}),
-              },
-              cache: "no-store",
-              body: JSON.stringify(newAdminClient),
-            });
-            if (!postRes.ok) {
-              const errText = await postRes.text().catch(() => "");
-              handleAdminAuthFailure(postRes.status, errText);
-              throw new Error("Falha ao salvar movimentação");
-            }
-            bumpClientSaveEpoch(newAdminClient.id);
-            markLocalClientSaved(newAdminClient.id);
-            setClients((prev) => [
-              ...prev.filter((c) => c.id !== newAdminClient.id),
-              newAdminClient,
-            ]);
-          }
-          setNewRetirada({
-            valor: "",
-            descricao: "",
-            data: getLocalISODate(),
-            tipo: "retirada",
-          });
-          toast.success("Movimentação adicionada com sucesso!");
+        const created = await createAdminTransactionApi(adminTokenRef.current, {
+          valor: parsedValor,
+          descricao: newRetirada.descricao,
+          data: newRetirada.data,
+          tipo: newRetirada.tipo,
         });
+        setAdminTransactionsStore((prev) => [
+          created,
+          ...prev.filter((t) => t.id !== created.id),
+        ]);
+        setAdminTransactionsLoaded(true);
+        setNewRetirada({
+          valor: "",
+          descricao: "",
+          data: getLocalISODate(),
+          tipo: "retirada",
+        });
+        toast.success("Movimentação adicionada com sucesso!");
       } catch (error) {
         toast.error("Erro ao adicionar movimentação.");
       }
@@ -13073,19 +13067,39 @@ export default function App() {
       const newTipo = editTransactionData.tipo;
 
       try {
-        let cId = "";
-        let sIdx, pNum, aIdx;
-        const parts = id.split("-");
-        const typePrefix = parts[0];
-
         if (
           tipo === "aporte" ||
           tipo === "retirada" ||
           tipo === "despesa_prevista" ||
           tipo === "despesa_fixa"
         ) {
-          cId = "admin-transactions";
-        } else if (tipo === "entrada" || tipo === "entrada_prevista") {
+          const updated = await updateAdminTransactionApi(
+            adminTokenRef.current,
+            id,
+            {
+              valor: newVal,
+              descricao: newDesc,
+              data: newDate,
+              tipo: newTipo,
+            },
+          );
+          setAdminTransactionsStore((prev) =>
+            prev.some((t) => t.id === id)
+              ? prev.map((t) => (t.id === id ? updated : t))
+              : [updated, ...prev],
+          );
+          setAdminTransactionsLoaded(true);
+          setEditingTransaction(null);
+          toast.success("Lançamento corrigido com sucesso!");
+          return;
+        }
+
+        let cId = "";
+        let sIdx, pNum, aIdx;
+        const parts = id.split("-");
+        const typePrefix = parts[0];
+
+        if (tipo === "entrada" || tipo === "entrada_prevista") {
           if (typePrefix === "a") {
             aIdx = parseInt(parts[parts.length - 1]);
             pNum = parseInt(parts[parts.length - 2]);
@@ -13215,19 +13229,27 @@ export default function App() {
 
       const performDelete = async () => {
         try {
-          let cId = "";
-          let sIdx, pNum, aIdx;
-          const parts = id.split("-");
-          const typePrefix = parts[0];
-
           if (
             tipo === "aporte" ||
             tipo === "retirada" ||
             tipo === "despesa_prevista" ||
             tipo === "despesa_fixa"
           ) {
-            cId = "admin-transactions";
-          } else if (tipo === "entrada" || tipo === "entrada_prevista") {
+            await deleteAdminTransactionApi(adminTokenRef.current, id);
+            setAdminTransactionsStore((prev) => prev.filter((t) => t.id !== id));
+            setAdminTransactionsLoaded(true);
+            setConfirmModal(null);
+            setEditingTransaction(null);
+            toast.success("Lançamento excluído com sucesso!");
+            return;
+          }
+
+          let cId = "";
+          let sIdx, pNum, aIdx;
+          const parts = id.split("-");
+          const typePrefix = parts[0];
+
+          if (tipo === "entrada" || tipo === "entrada_prevista") {
             if (typePrefix === "a") {
               aIdx = parseInt(parts[parts.length - 1]);
               pNum = parseInt(parts[parts.length - 2]);
@@ -13486,7 +13508,7 @@ export default function App() {
             latestClient.simulacoes ||
             (latestClient.simulacao ? [latestClient.simulacao] : []);
           const updatedSimulacoes = [...clientSimulacoes];
-          const novasParcelas = [];
+          const novasParcelas: any[] = [];
           const existingParcelas = updatedSimulacoes[simIndex].parcelas || [];
           const oldDataInicial = updatedSimulacoes[simIndex].dataCriacao
             ? updatedSimulacoes[simIndex].dataCriacao.split("T")[0]
@@ -14818,6 +14840,14 @@ export default function App() {
               onClick={() => {
                 setAdminTab("fluxo_caixa");
                 setSelectedClient(null);
+                if (adminTokenRef.current) {
+                  fetchAdminTransactionsApi(adminTokenRef.current)
+                    .then((txs) => {
+                      setAdminTransactionsStore(txs);
+                      setAdminTransactionsLoaded(true);
+                    })
+                    .catch(() => {});
+                }
               }}
               className={`pb-3 px-4 text-sm font-medium transition-colors whitespace-nowrap shrink-0 ${adminTab === "fluxo_caixa" ? "border-b-2 border-yellow-500 text-yellow-600" : "text-slate-500 hover:text-slate-700"}`}
             >
@@ -19271,7 +19301,7 @@ export default function App() {
                                                           const isNowPaid =
                                                             !novasParcelas[i].paga;
 
-                                                          let computedDataPagamento =
+                                                          let computedDataPagamento: string | null =
                                                             null;
                                                           if (isNowPaid) {
                                                             const todayStr =
@@ -22328,675 +22358,42 @@ export default function App() {
           ) : null}
 
           {!selectedClient && adminTab === "cronograma" && (
-            <div className="bg-white rounded-2xl shadow-xl p-6 mb-8">
-              <div className="flex flex-wrap justify-between items-center gap-3 mb-6">
-                <h2 className="text-xl font-bold text-slate-800 flex items-center gap-2">
-                  <Calendar size={24} className="text-yellow-500" />
-                  Cronograma de Clientes
-                </h2>
-                <div className="flex flex-wrap gap-2 print:hidden">
-                  <div className="relative">
-                    <Search
-                      className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400"
-                      size={16}
-                    />
-                    <input
-                      type="text"
-                      value={cronogramaSearch}
-                      onChange={(e) => setCronogramaSearch(e.target.value)}
-                      placeholder="Buscar cliente..."
-                      className="pl-9 pr-8 py-2 text-sm border border-slate-300 rounded-lg focus:ring-2 focus:ring-yellow-500 outline-none bg-white w-52"
-                    />
-                    {cronogramaSearch && (
-                      <button
-                        type="button"
-                        onClick={() => setCronogramaSearch("")}
-                        title="Limpar busca"
-                        className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600"
-                      >
-                        <X size={14} />
-                      </button>
-                    )}
-                  </div>
-                  <button
-                    onClick={() => window.print()}
-                    className="bg-yellow-100 text-yellow-700 p-2 rounded-lg hover:bg-yellow-200 transition-colors flex items-center justify-center"
-                    title="Salvar PDF/Imprimir"
-                  >
-                    <Printer size={20} />
-                  </button>
-                  <select
-                    value={cronogramaStatusFilter}
-                    onChange={(e) => {
-                      setCronogramaStatusFilter(e.target.value);
-                      try {
-                        safeStorageSet("gm_cronograma_status_filter", e.target.value);
-                      } catch (err) {}
-                    }}
-                    className="px-4 py-2 border border-slate-300 rounded-lg focus:ring-2 focus:ring-yellow-500 outline-none bg-white"
-                  >
-                    <option value="all">Todos os Status</option>
-                    <option value="congeladas">Congeladas</option>
-                    <option value="vencidas">Vencidas</option>
-                    <option value="hoje">Vencendo Hoje</option>
-                    <option value="a_vencer">A Vencer</option>
-                  </select>
-                  <select
-                    value={cronogramaMonth}
-                    onChange={(e) => {
-                      setCronogramaMonth(e.target.value);
-                      try {
-                        safeStorageSet("gm_cronograma_month", e.target.value);
-                      } catch (err) {}
-                    }}
-                    className="px-4 py-2 border border-slate-300 rounded-lg focus:ring-2 focus:ring-yellow-500 outline-none bg-white"
-                  >
-                    <option value="all">Ano Todo</option>
-                    <option value="01">Janeiro</option>
-                    <option value="02">Fevereiro</option>
-                    <option value="03">Março</option>
-                    <option value="04">Abril</option>
-                    <option value="05">Maio</option>
-                    <option value="06">Junho</option>
-                    <option value="07">Julho</option>
-                    <option value="08">Agosto</option>
-                    <option value="09">Setembro</option>
-                    <option value="10">Outubro</option>
-                    <option value="11">Novembro</option>
-                    <option value="12">Dezembro</option>
-                  </select>
-                  <select
-                    value={cronogramaYear}
-                    onChange={(e) => {
-                      setCronogramaYear(e.target.value);
-                      try {
-                        safeStorageSet("gm_cronograma_year", e.target.value);
-                      } catch (err) {}
-                    }}
-                    className="px-4 py-2 border border-slate-300 rounded-lg focus:ring-2 focus:ring-yellow-500 outline-none bg-white"
-                  >
-                    <option value="all">Todos os Anos</option>
-                    <option value="2024">2024</option>
-                    <option value="2025">2025</option>
-                    <option value="2026">2026</option>
-                    <option value="2027">2027</option>
-                    <option value="2028">2028</option>
-                    <option value="2029">2029</option>
-                    <option value="2030">2030</option>
-                  </select>
-                </div>
-              </div>
-
-              {cronogramaSearch.trim() && cronogramaData.hiddenByPeriodOrStatusCount > 0 && (
-                <div className="mb-6 p-3 rounded-xl bg-amber-50 border border-amber-200 flex flex-wrap items-center justify-between gap-3 text-sm print:hidden">
-                  <span className="text-amber-900">
-                    Encontramos <strong>{cronogramaData.hiddenByPeriodOrStatusCount}</strong> parcela(s) para &ldquo;{cronogramaSearch.trim()}&rdquo; em outro mês/ano ou status
-                    {cronogramaData.sampleHiddenDate ? ` (ex.: ${formatDate(cronogramaData.sampleHiddenDate)})` : ""}.
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setCronogramaStatusFilter("all");
-                      setCronogramaMonth("all");
-                      setCronogramaYear("all");
-                      safeStorageSet("gm_cronograma_status_filter", "all");
-                      safeStorageSet("gm_cronograma_month", "all");
-                      safeStorageSet("gm_cronograma_year", "all");
-                    }}
-                    className="px-3 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-600 text-slate-950 font-semibold text-xs transition-colors"
-                  >
-                    Ver todos os meses e anos
-                  </button>
-                </div>
-              )}
-
-              {Object.keys(groupedCronograma).length > 0 ? (
-                <div className="space-y-8">
-                  {Object.entries(groupedCronograma).map(
-                    ([date, parcelas]: [string, any[]]) => {
-                      const hoje = new Date();
-                      hoje.setHours(0, 0, 0, 0);
-                      const vencimento = parseLocalDate(date);
-                      vencimento.setHours(0, 0, 0, 0);
-
-                      const amanha = new Date(hoje);
-                      amanha.setDate(amanha.getDate() + 1);
-
-                      const isVencida = vencimento < hoje;
-                      const isVencendoHoje =
-                        vencimento.getTime() === hoje.getTime();
-
-                      const diffParaVencimento =
-                        vencimento.getTime() - hoje.getTime();
-                      const diasParaVencimento = Math.round(
-                        diffParaVencimento / (1000 * 60 * 60 * 24),
-                      );
-                      const maxDiasAntecipado = Math.min(
-                        60,
-                        Math.max(
-                          1,
-                          parseInt(
-                            String(adminSettings.diasLembreteAntecipado || "3"),
-                            10,
-                          ) || 3,
-                        ),
-                      );
-                      const isPreVencimento =
-                        diasParaVencimento >= 1 &&
-                        diasParaVencimento <= maxDiasAntecipado;
-
-                      let dateLabel = formatDate(date);
-                      let dateColor = "text-slate-700 bg-slate-100";
-
-                      const allFrozen =
-                        parcelas.length > 0 &&
-                        parcelas.every((p: any) => Boolean(p.isCongeladoEfetivo));
-
-                      if (cronogramaStatusFilter === "congeladas" || allFrozen) {
-                        dateLabel += " (Congeladas)";
-                        dateColor = "text-blue-800 bg-blue-100 border-blue-200";
-                      } else if (isVencendoHoje) {
-                        dateLabel += " (Vence Hoje)";
-                        dateColor =
-                          "text-yellow-800 bg-yellow-100 border-yellow-200";
-                      } else if (isVencida) {
-                        dateLabel += " (Vencida)";
-                        dateColor = "text-red-800 bg-red-100 border-red-200";
-                      } else if (isPreVencimento) {
-                        dateLabel += ` (Vence em ${diasParaVencimento} dia${diasParaVencimento > 1 ? "s" : ""})`;
-                        dateColor = "text-blue-800 bg-blue-100 border-blue-200";
-                      } else {
-                        dateLabel += " (A Vencer)";
-                        dateColor = "text-blue-800 bg-blue-100 border-blue-200";
-                      }
-
-                      return (
-                        <div
-                          key={date}
-                          className="border border-slate-200 rounded-xl overflow-hidden"
-                        >
-                          <div
-                            className={`px-6 py-3 border-b font-semibold flex items-center gap-2 ${dateColor}`}
-                          >
-                            <Calendar size={18} />
-                            {dateLabel}
-                          </div>
-                          <div className="overflow-x-auto">
-                            <table className="w-full text-left border-collapse">
-                              <thead>
-                                <tr className="bg-slate-50 border-b border-slate-200">
-                                  <th className="py-3 px-6 font-semibold text-slate-700">
-                                    Cliente
-                                  </th>
-                                  <th className="py-3 px-6 font-semibold text-slate-700">
-                                    Telefone
-                                  </th>
-                                  <th className="py-3 px-6 font-semibold text-slate-700">
-                                    Parcela / Lembrete
-                                  </th>
-                                  <th className="py-3 px-6 font-semibold text-slate-700">
-                                    Status
-                                  </th>
-                                  <th className="py-3 px-6 font-semibold text-slate-700">
-                                    Valor
-                                  </th>
-                                  <th className="py-3 px-6 font-semibold text-slate-700 text-right print:hidden">
-                                    Ação
-                                  </th>
-                                </tr>
-                              </thead>
-                              <tbody>
-                                {parcelas.map((p, idx) => (
-                                  <tr
-                                    key={idx}
-                                    className="border-b border-slate-100 hover:bg-slate-50 transition-colors"
-                                  >
-                                    <td className="py-3 px-6 font-medium text-slate-800">
-                                      {p.clientName}
-                                    </td>
-                                    <td className="py-3 px-6 text-slate-600">
-                                      {p.clientPhone}
-                                    </td>
-                                    <td className="py-3 px-6 text-slate-600">
-                                      {p.prazo === "abater" ? "Lembrete" : p.numero}
-                                    </td>
-                                    <td className="py-3 px-6">
-                                      {p.isCongeladoEfetivo ? (
-                                        <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-semibold bg-blue-100 text-blue-800 border border-blue-200 whitespace-nowrap">
-                                          {p.isCongelado7DiasAtivo && p.freezeEndDateISO
-                                            ? `❄️ ${p.isManualFrozen ? "Congelada (7d" : "Congelada 40% ("} até ${formatISOToBR(p.freezeEndDateISO)})`
-                                            : `❄️ Congeladas${p.dataCongelamento ? ` (${formatDate(p.dataCongelamento)})` : ""}`}
-                                        </span>
-                                      ) : isVencendoHoje ? (
-                                        <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-semibold bg-yellow-100 text-yellow-800 border border-yellow-200 whitespace-nowrap">
-                                          Vence Hoje
-                                        </span>
-                                      ) : isVencida ? (
-                                        <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-semibold bg-red-100 text-red-800 border border-red-200 whitespace-nowrap">
-                                          Vencida ({p.diasAtraso}d{p.isPrazo7DiasVencido ? " · Pós-7d" : ""})
-                                        </span>
-                                      ) : (
-                                        <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-semibold bg-emerald-100 text-emerald-800 border border-emerald-200 whitespace-nowrap">
-                                          A Vencer
-                                        </span>
-                                      )}
-                                      {(p.isCongeladoEfetivo ||
-                                        p.isPrazo7DiasVencido ||
-                                        Boolean(p.jurosCongelados) ||
-                                        Boolean(p.isCongelamento) ||
-                                        Boolean(p.freezeStartDateISO)) && (
-                                        <div className="mt-1">
-                                          <button
-                                            type="button"
-                                            disabled={Boolean(
-                                              busyActionKeys[
-                                                `freeze:${p.clientId}:${p.simIndex}:${p.parcelaIndex}`
-                                              ],
-                                            )}
-                                            onClick={() =>
-                                              handleUpdateParcelaFreezePolicy(
-                                                p.simIndex,
-                                                p.parcelaIndex,
-                                                !p.calcDetails?.cobrarJurosApos7Dias,
-                                                p.clientId,
-                                              )
-                                            }
-                                            className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded border text-[11px] font-semibold transition-colors cursor-pointer disabled:opacity-60 ${
-                                              p.calcDetails?.cobrarJurosApos7Dias !== false
-                                                ? "bg-amber-50 text-amber-800 border-amber-300 hover:bg-amber-100"
-                                                : "bg-emerald-50 text-emerald-800 border-emerald-300 hover:bg-emerald-100"
-                                            }`}
-                                            title="Clique para alternar se os juros diários serão cobrados após os 7 dias"
-                                          >
-                                            <span>
-                                              {p.calcDetails?.cobrarJurosApos7Dias !== false
-                                                ? "Pós-7d: Cobrar juros"
-                                                : "Pós-7d: Sem juros"}
-                                            </span>
-                                          </button>
-                                        </div>
-                                      )}
-                                    </td>
-                                    <td className="py-3 px-6 text-slate-600">
-                                      {formatCurrency(p.valorRestante)}
-                                    </td>
-                                    <td className="py-3 px-6 text-right print:hidden">
-                                      <div className="flex items-center justify-end gap-2">
-                                        {(() => {
-                                          const cronoWa = (() => {
-                                            if (p.isCongeladoEfetivo) {
-                                              return {
-                                                phone: resolveWhatsAppTargetPhone(p.clientPhone, "congelado"),
-                                                msg: buildWhatsAppPaymentMessage({
-                                                  type: "congelado",
-                                                  cliente: p.clientName,
-                                                  p,
-                                                  sim: p.sim,
-                                                  client: p.client,
-                                                  prazo: p.prazo,
-                                                  valor: p.valorRestante,
-                                                  valorDivida: p.valorComJuros,
-                                                  dataStr: p.freezeStartDateISO || p.dataCongelamento || p.dataVencimento,
-                                                }),
-                                              };
-                                            }
-                                            if (isVencendoHoje) {
-                                              return {
-                                                phone: resolveWhatsAppTargetPhone(p.clientPhone, "vence_hoje"),
-                                                msg: buildWhatsAppPaymentMessage({
-                                                  type: "vence_hoje",
-                                                  cliente: p.clientName,
-                                                  p,
-                                                  sim: p.sim,
-                                                  client: p.client,
-                                                  prazo: p.prazo,
-                                                  valor: p.valorRestante,
-                                                  dataStr: p.dataVencimento,
-                                                }),
-                                              };
-                                            }
-                                            if (isPreVencimento) {
-                                              return {
-                                                phone: resolveWhatsAppTargetPhone(p.clientPhone, "pre_vencimento"),
-                                                msg: buildWhatsAppPaymentMessage({
-                                                  type: "pre_vencimento",
-                                                  cliente: p.clientName,
-                                                  p,
-                                                  sim: p.sim,
-                                                  client: p.client,
-                                                  prazo: p.prazo,
-                                                  valor: p.valorRestante,
-                                                  dias: diasParaVencimento,
-                                                  dataStr: p.dataVencimento,
-                                                }),
-                                              };
-                                            }
-                                            if (isVencida) {
-                                              return {
-                                                phone: resolveWhatsAppTargetPhone(p.clientPhone, "vencido"),
-                                                msg: buildWhatsAppPaymentMessage({
-                                                  type: "vencido",
-                                                  cliente: p.clientName,
-                                                  p,
-                                                  sim: p.sim,
-                                                  client: p.client,
-                                                  prazo: p.prazo,
-                                                  valor: p.valorRestante,
-                                                  valorDivida: p.valorComJuros,
-                                                  dias: p.diasAtraso,
-                                                  dataStr: p.dataVencimento,
-                                                }),
-                                              };
-                                            }
-                                            return {
-                                              phone: resolveWhatsAppTargetPhone(p.clientPhone, "a_vencer"),
-                                              msg: buildWhatsAppPaymentMessage({
-                                                type: "a_vencer",
-                                                cliente: p.clientName,
-                                                p,
-                                                sim: p.sim,
-                                                client: p.client,
-                                                prazo: p.prazo,
-                                                valor: p.valorRestante,
-                                                dataStr: p.dataVencimento,
-                                              }),
-                                            };
-                                          })();
-                                          return (
-                                            <>
-                                              <a
-                                                href={formatWhatsAppHref(cronoWa.phone, cronoWa.msg)}
-                                                target="_blank"
-                                                rel="noopener noreferrer"
-                                                onClick={(e) =>
-                                                  handleWhatsAppLinkClick(
-                                                    e,
-                                                    cronoWa.phone,
-                                                    p.clientName,
-                                                    cronoWa.msg,
-                                                  )
-                                                }
-                                                className="text-green-600 hover:text-green-800 p-1 rounded-full hover:bg-green-50 transition-colors"
-                                                title="Notificar via WhatsApp Business"
-                                              >
-                                                <Phone size={18} />
-                                              </a>
-                                              <button
-                                                type="button"
-                                                onClick={() =>
-                                                  openManualWhatsAppSend(
-                                                    p.clientName,
-                                                    cronoWa.msg,
-                                                  )
-                                                }
-                                                className="text-emerald-700 hover:text-emerald-900 p-1 rounded-full hover:bg-emerald-50 transition-colors"
-                                                title="Digitar número manual e enviar mensagem"
-                                              >
-                                                <Send size={15} />
-                                              </button>
-                                            </>
-                                          );
-                                        })()}
-                                        {!p.paga &&
-                                          p.status !== "pago" &&
-                                          Number(p.valorRestante || 0) > 0 && (
-                                            <button
-                                              type="button"
-                                              data-testid={`crono-qr-pix-btn-${p.clientId}-${p.simIndex}-${p.parcelaIndex}`}
-                                              onClick={() =>
-                                                setPixQrModalTarget({
-                                                  clientName: p.clientName,
-                                                  clientPhone: p.clientPhone,
-                                                  referencia:
-                                                    p.prazo === "abater"
-                                                      ? `Lembrete #${p.numero}`
-                                                      : `Parcela #${p.numero}`,
-                                                  dataVencimentoLabel: formatDate(
-                                                    p.dataVencimento,
-                                                  ),
-                                                  diasAtraso: Number(
-                                                    p.diasAtraso || 0,
-                                                  ),
-                                                  valor: Number(
-                                                    p.valorRestante || 0,
-                                                  ),
-                                                  txidHint: `${p.prazo === "abater" ? "LEM" : "PAR"}${p.numero || 1}`,
-                                                  tone: p.isCongeladoEfetivo
-                                                    ? "frozen"
-                                                    : isVencendoHoje
-                                                      ? "today"
-                                                      : isVencida
-                                                        ? "overdue"
-                                                        : "upcoming",
-                                                  statusLabel: p.isCongeladoEfetivo
-                                                    ? p.isCongelado7DiasAtivo &&
-                                                      p.freezeEndDateISO
-                                                      ? `Juros congelados até ${formatISOToBR(p.freezeEndDateISO)}`
-                                                      : "Juros congelados"
-                                                    : isVencendoHoje
-                                                      ? "Vence hoje"
-                                                      : isVencida
-                                                        ? undefined
-                                                        : isPreVencimento
-                                                          ? `Vence em ${diasParaVencimento} ${diasParaVencimento === 1 ? "dia" : "dias"}`
-                                                          : "Parcela a vencer",
-                                                })
-                                              }
-                                              className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-xs font-semibold bg-amber-50 text-amber-800 hover:bg-amber-100 border border-amber-300 transition-colors whitespace-nowrap shrink-0"
-                                              title="Gerar QR Code e código Pix copia-e-cola para esta cobrança"
-                                            >
-                                              <QrCode size={13} />
-                                              <span>QR Pix</span>
-                                            </button>
-                                          )}
-                                        {!p.paga && p.status !== "pago" && (
-                                          p.googleCalendarEventId ? (
-                                            p.googleCalendarHtmlLink ? (
-                                              <a
-                                                href={p.googleCalendarHtmlLink}
-                                                target="_blank"
-                                                rel="noopener noreferrer"
-                                                className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-xs font-semibold bg-sky-50 text-sky-800 hover:bg-sky-100 border border-sky-200 transition-colors whitespace-nowrap shrink-0"
-                                                title="Salvo no Google Agenda — abrir"
-                                              >
-                                                <ExternalLink size={12} />
-                                                <span>Na Agenda</span>
-                                              </a>
-                                            ) : (
-                                              <span className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-xs font-semibold bg-sky-50 text-sky-800 border border-sky-200 whitespace-nowrap shrink-0">
-                                                Na Agenda
-                                              </span>
-                                            )
-                                          ) : (
-                                            <button
-                                              type="button"
-                                              disabled={
-                                                syncingParcelaCalendarKey ===
-                                                `crono:${p.clientId}:${p.simIndex}:${p.parcelaIndex}`
-                                              }
-                                              onClick={() =>
-                                                void handleAddInstallmentToGoogleCalendar({
-                                                  uniqueKey: `crono:${p.clientId}:${p.simIndex}:${p.parcelaIndex}`,
-                                                  clientId: p.clientId,
-                                                  simIndex: p.simIndex,
-                                                  parcelaIndex: p.parcelaIndex,
-                                                  clientName: p.clientName,
-                                                  clientPhone: p.clientPhone,
-                                                  referencia:
-                                                    p.prazo === "abater"
-                                                      ? `Lembrete #${p.numero}`
-                                                      : `Parcela #${p.numero}`,
-                                                  dateISO: p.dataVencimento,
-                                                  valor: Number(
-                                                    p.valorRestante || 0,
-                                                  ),
-                                                  statusLabel: isVencendoHoje
-                                                    ? "Vence hoje"
-                                                    : isVencida
-                                                      ? `Vencida (${p.diasAtraso}d)`
-                                                      : "Parcela a vencer",
-                                                })
-                                              }
-                                              className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-xs font-semibold bg-sky-50 text-sky-800 hover:bg-sky-100 border border-sky-200 transition-colors whitespace-nowrap shrink-0 disabled:opacity-60"
-                                              title="Adicionar vencimento desta parcela ao Google Agenda"
-                                            >
-                                              <CalendarPlus size={13} />
-                                              <span>
-                                                {syncingParcelaCalendarKey ===
-                                                `crono:${p.clientId}:${p.simIndex}:${p.parcelaIndex}`
-                                                  ? "..."
-                                                  : "Agenda"}
-                                              </span>
-                                            </button>
-                                          )
-                                        )}
-                                        {(() => {
-                                          const customMsgs =
-                                            getCustomWhatsAppMessages({
-                                              cliente: p.clientName,
-                                              p,
-                                              sim: p.sim,
-                                              client: p.client,
-                                              prazo: p.prazo,
-                                              valor: p.valorRestante,
-                                              valorDivida: p.valorComJuros,
-                                              dias: isVencida
-                                                ? p.diasAtraso
-                                                : Math.max(
-                                                    0,
-                                                    diasParaVencimento,
-                                                  ),
-                                              dataStr: p.isCongeladoEfetivo
-                                                ? p.freezeStartDateISO ||
-                                                  p.dataCongelamento ||
-                                                  p.dataVencimento
-                                                : p.dataVencimento,
-                                              clientPhoneOverride:
-                                                p.clientPhone,
-                                            });
-                                          if (customMsgs.length === 0)
-                                            return null;
-                                          const menuKey = `crono-${p.clientId}-${p.simIndex}-${p.parcelaIndex}`;
-                                          const isOpen =
-                                            openCustomWaMenuKey === menuKey;
-                                          return (
-                                            <div className="relative">
-                                              <button
-                                                type="button"
-                                                onClick={() =>
-                                                  setOpenCustomWaMenuKey(
-                                                    isOpen ? null : menuKey,
-                                                  )
-                                                }
-                                                className="text-slate-600 hover:text-emerald-700 p-1 rounded-full hover:bg-slate-100 transition-colors"
-                                                title="Enviar outro modelo personalizado via WhatsApp"
-                                              >
-                                                <MessageSquare size={16} />
-                                              </button>
-                                              {isOpen && (
-                                                <div className="absolute right-0 mt-1 w-56 bg-white border border-slate-200 rounded-xl shadow-lg z-30 py-1 text-left">
-                                                  <div className="px-3 py-1.5 text-[11px] font-semibold text-slate-500 border-b border-slate-100">
-                                                    Modelos Personalizados
-                                                  </div>
-                                                  {customMsgs.map((cm) => (
-                                                    <a
-                                                      key={cm.id}
-                                                      href={formatWhatsAppHref(
-                                                        cm.phone,
-                                                        cm.message,
-                                                      )}
-                                                      target="_blank"
-                                                      rel="noopener noreferrer"
-                                                      onClick={(e) => {
-                                                        setOpenCustomWaMenuKey(
-                                                          null,
-                                                        );
-                                                        handleWhatsAppLinkClick(
-                                                          e,
-                                                          cm.phone,
-                                                          p.clientName,
-                                                          cm.message,
-                                                        );
-                                                      }}
-                                                      className="flex items-center justify-between gap-2 px-3 py-2 text-xs text-slate-700 hover:bg-emerald-50 hover:text-emerald-800 transition-colors"
-                                                    >
-                                                      <div className="min-w-0">
-                                                        <div className="truncate font-medium">
-                                                          {cm.label}
-                                                        </div>
-                                                        {cm.hasCustomPhone && (
-                                                          <div className="text-[10px] text-slate-500 tabular-nums truncate">
-                                                            Para: {cm.phone}
-                                                          </div>
-                                                        )}
-                                                      </div>
-                                                      <Phone
-                                                        size={12}
-                                                        className="text-emerald-600 shrink-0"
-                                                      />
-                                                    </a>
-                                                  ))}
-                                                </div>
-                                              )}
-                                            </div>
-                                          );
-                                        })()}
-                                        <button
-                                          onClick={() => {
-                                            const client = clients.find(
-                                              (c) => c.id === p.clientId,
-                                            );
-                                            if (client) {
-                                              handleSelectClient(client);
-                                              setAdminTab("clientes");
-                                            }
-                                          }}
-                                          className="text-indigo-600 hover:text-indigo-900 font-medium text-sm"
-                                        >
-                                          Ver Cliente
-                                        </button>
-                                      </div>
-                                    </td>
-                                  </tr>
-                                ))}
-                                <tr className="bg-slate-50 font-bold border-t-2 border-slate-200">
-                                  <td
-                                    colSpan={4}
-                                    className="py-3 px-6 text-right text-slate-800"
-                                  >
-                                    Total a Receber no Dia:
-                                  </td>
-                                  <td className="py-3 px-6 text-slate-800">
-                                    {formatCurrency(
-                                      parcelas.reduce(
-                                        (acc, p) =>
-                                          acc + (p.valorRestante || 0),
-                                        0,
-                                      ),
-                                    )}
-                                  </td>
-                                  <td className="print:hidden"></td>
-                                </tr>
-                              </tbody>
-                            </table>
-                          </div>
-                        </div>
-                      );
-                    },
-                  )}
-                </div>
-              ) : (
-                <div className="p-12 text-center flex flex-col items-center justify-center">
-                  <Calendar size={64} className="text-slate-300 mb-4" />
-                  <h3 className="text-xl font-medium text-slate-700 mb-2">
-                    Nenhuma parcela encontrada
-                  </h3>
-                  <p className="text-slate-500">
-                    Não há vencimentos para os filtros selecionados.
-                  </p>
-                </div>
-              )}
-            </div>
+            <Suspense fallback={<div className="py-12 text-center text-sm text-slate-400">Carregando cronograma...</div>}>
+              <AdminCronogramaView
+                clients={clients}
+                cronogramaSearch={cronogramaSearch}
+                setCronogramaSearch={setCronogramaSearch}
+                cronogramaStatusFilter={cronogramaStatusFilter}
+                setCronogramaStatusFilter={setCronogramaStatusFilter}
+                cronogramaMonth={cronogramaMonth}
+                setCronogramaMonth={setCronogramaMonth}
+                cronogramaYear={cronogramaYear}
+                setCronogramaYear={setCronogramaYear}
+                safeStorageSet={safeStorageSet}
+                cronogramaData={cronogramaData}
+                groupedCronograma={groupedCronograma}
+                diasLembreteAntecipado={adminSettings.diasLembreteAntecipado}
+                busyActionKeys={busyActionKeys}
+                handleUpdateParcelaFreezePolicy={handleUpdateParcelaFreezePolicy}
+                resolveWhatsAppTargetPhone={resolveWhatsAppTargetPhone}
+                buildWhatsAppPaymentMessage={buildWhatsAppPaymentMessage}
+                formatWhatsAppHref={formatWhatsAppHref}
+                handleWhatsAppLinkClick={handleWhatsAppLinkClick}
+                openManualWhatsAppSend={openManualWhatsAppSend}
+                setPixQrModalTarget={setPixQrModalTarget}
+                syncingParcelaCalendarKey={syncingParcelaCalendarKey}
+                handleAddInstallmentToGoogleCalendar={handleAddInstallmentToGoogleCalendar}
+                getCustomWhatsAppMessages={getCustomWhatsAppMessages}
+                openCustomWaMenuKey={openCustomWaMenuKey}
+                setOpenCustomWaMenuKey={setOpenCustomWaMenuKey}
+                handleSelectClient={handleSelectClient}
+                setAdminTab={setAdminTab}
+                parseLocalDate={parseLocalDate}
+                formatDate={formatDate}
+                formatISOToBR={formatISOToBR}
+                formatCurrency={formatCurrency}
+              />
+            </Suspense>
           )}
 
           {!selectedClient && adminTab === "lembretes" && (
@@ -24814,828 +24211,53 @@ export default function App() {
           )}
 
           {!selectedClient && adminTab === "fluxo_caixa" && (
-            <div className="space-y-6">
-              <div className="bg-white rounded-2xl shadow-xl p-6 mb-8">
-                <div className="flex justify-between items-center mb-6">
-                  <h2 className="text-xl font-bold text-slate-800 flex items-center gap-2">
-                    <TrendingUp size={24} className="text-yellow-500" />
-                    Fluxo de Caixa
-                  </h2>
-                  <div className="flex flex-wrap gap-2 print:hidden">
-                    <button
-                      type="button"
-                      onClick={handleExportFluxoPDF}
-                      className="bg-slate-800 hover:bg-slate-700 text-white px-3.5 py-2 rounded-lg transition-colors flex items-center gap-1.5 text-xs font-semibold whitespace-nowrap shrink-0"
-                      title="Exportar resumo financeiro mensal para PDF"
-                    >
-                      <Download size={16} />
-                      Exportar PDF
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => window.print()}
-                      className="bg-yellow-100 text-yellow-700 p-2 rounded-lg hover:bg-yellow-200 transition-colors flex items-center justify-center shrink-0"
-                      title="Imprimir"
-                    >
-                      <Printer size={20} />
-                    </button>
-                    <select
-                      value={fluxoTypeFilter}
-                      onChange={(e) => {
-                        setFluxoTypeFilter(e.target.value);
-                        try {
-                          safeStorageSet("gm_fluxo_type_filter", e.target.value);
-                        } catch (err) {}
-                      }}
-                      className="px-4 py-2 border border-slate-300 rounded-lg focus:ring-2 focus:ring-yellow-500 outline-none bg-white"
-                    >
-                      <option value="all">Todos os Tipos</option>
-                      <option value="entrada">Entradas Efetivadas</option>
-                      <option value="entrada_prevista">
-                        Entradas Pendentes
-                      </option>
-                      <option value="saida">Saídas (Empréstimos)</option>
-                      <option value="renegociado">Renegociados</option>
-                      <option value="retirada">Despesas Efetivadas</option>
-                      <option value="despesa_prevista">
-                        Despesas Previstas
-                      </option>
-                      <option value="aporte">Aportes</option>
-                    </select>
-                    <select
-                      value={fluxoMonth}
-                      onChange={(e) => {
-                        setFluxoMonth(e.target.value);
-                        try {
-                          safeStorageSet("gm_fluxo_month", e.target.value);
-                        } catch (err) {}
-                      }}
-                      className="px-4 py-2 border border-slate-300 rounded-lg focus:ring-2 focus:ring-yellow-500 outline-none bg-white"
-                    >
-                      <option value="all">Ano Todo</option>
-                      <option value="01">Janeiro</option>
-                      <option value="02">Fevereiro</option>
-                      <option value="03">Março</option>
-                      <option value="04">Abril</option>
-                      <option value="05">Maio</option>
-                      <option value="06">Junho</option>
-                      <option value="07">Julho</option>
-                      <option value="08">Agosto</option>
-                      <option value="09">Setembro</option>
-                      <option value="10">Outubro</option>
-                      <option value="11">Novembro</option>
-                      <option value="12">Dezembro</option>
-                    </select>
-                    <select
-                      value={fluxoYear}
-                      onChange={(e) => {
-                        setFluxoYear(e.target.value);
-                        try {
-                          safeStorageSet("gm_fluxo_year", e.target.value);
-                        } catch (err) {}
-                      }}
-                      className="px-4 py-2 border border-slate-300 rounded-lg focus:ring-2 focus:ring-yellow-500 outline-none bg-white"
-                    >
-                      {Array.from(
-                        { length: 11 },
-                        (_, i) => new Date().getFullYear() - 5 + i,
-                      ).map((year) => (
-                        <option key={year} value={year}>
-                          {year}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                </div>
-
-                {/* Fundo de Caixa - Destaque */}
-                <div className="mb-6">
-                  <div
-                    className={`border p-6 rounded-2xl flex flex-col justify-center items-center text-center shadow-sm ${saldo >= 0 ? "bg-gradient-to-br from-blue-50 to-indigo-50 border-blue-200" : "bg-gradient-to-br from-rose-50 to-red-50 border-rose-200"}`}
-                  >
-                    <div className="flex items-center gap-2 mb-2">
-                      <Landmark
-                        size={24}
-                        className={
-                          saldo >= 0 ? "text-blue-600" : "text-rose-600"
-                        }
-                      />
-                      <p
-                        className={`text-sm font-bold uppercase tracking-widest ${saldo >= 0 ? "text-blue-600" : "text-rose-600"}`}
-                      >
-                        Fundo de Caixa (Disponível no Período)
-                      </p>
-                    </div>
-                    <p
-                      className={`text-4xl font-black ${saldo >= 0 ? "text-blue-700" : "text-rose-700"}`}
-                    >
-                      {formatCurrency(saldo)}
-                    </p>
-                    <p
-                      className={`text-xs mt-2 font-medium ${saldo >= 0 ? "text-blue-500" : "text-rose-500"}`}
-                    >
-                      Saldo estrito do período selecionado (Aportes + Entradas -
-                      Saídas - Retiradas Efetivadas)
-                    </p>
-                  </div>
-                </div>
-
-                {/* Outras Métricas */}
-                <div className="grid grid-cols-1 md:grid-cols-3 gap-4 mb-8">
-                  <div className="bg-green-50 border border-green-100 p-5 rounded-xl flex flex-col justify-between shadow-sm">
-                    <div className="flex items-center gap-2 mb-3">
-                      <ArrowUpRight size={20} className="text-green-600" />
-                      <p className="text-xs font-bold text-green-600 uppercase tracking-wider">
-                        Entradas Efetivadas
-                      </p>
-                    </div>
-                    <p className="text-2xl font-black text-green-700">
-                      {formatCurrency(monthEntradas)}
-                    </p>
-                  </div>
-
-                  <div className="bg-yellow-50 border border-yellow-100 p-5 rounded-xl flex flex-col justify-between shadow-sm">
-                    <div className="flex items-center gap-2 mb-3">
-                      <Clock size={20} className="text-yellow-600" />
-                      <p className="text-xs font-bold text-yellow-600 uppercase tracking-wider">
-                        Entradas Pendentes
-                      </p>
-                    </div>
-                    <p className="text-2xl font-black text-yellow-700">
-                      {formatCurrency(monthPendentes)}
-                    </p>
-                  </div>
-
-                  <div className="bg-rose-50 border border-rose-200 p-5 rounded-xl flex flex-col justify-between shadow-sm">
-                    <div className="flex items-center gap-2 mb-3">
-                      <AlertTriangle size={20} className="text-rose-600" />
-                      <p className="text-xs font-bold text-rose-600 uppercase tracking-wider">
-                        Inadimplências
-                      </p>
-                    </div>
-                    <p className="text-2xl font-black text-rose-700">
-                      {formatCurrency(monthInadimplencia)}
-                    </p>
-                  </div>
-
-                  <div className="bg-red-50 border border-red-100 p-5 rounded-xl flex flex-col justify-between shadow-sm">
-                    <div className="flex items-center gap-2 mb-3">
-                      <ArrowDownRight size={20} className="text-red-600" />
-                      <p className="text-xs font-bold text-red-600 uppercase tracking-wider">
-                        Saídas de Empréstimos
-                      </p>
-                    </div>
-                    <p className="text-2xl font-black text-red-700">
-                      {formatCurrency(monthSaidas)}
-                    </p>
-                  </div>
-
-                  <div className="bg-orange-50 border border-orange-100 p-5 rounded-xl flex flex-col justify-between shadow-sm">
-                    <div className="flex items-center gap-2 mb-3">
-                      <CreditCard size={20} className="text-orange-600" />
-                      <p className="text-xs font-bold text-orange-600 uppercase tracking-wider">
-                        Despesas Efetivadas
-                      </p>
-                    </div>
-                    <p className="text-2xl font-black text-orange-700">
-                      {formatCurrency(monthRetiradas)}
-                    </p>
-                  </div>
-
-                  <div className="bg-slate-50 border border-slate-200 p-5 rounded-xl flex flex-col justify-between shadow-sm">
-                    <div className="flex items-center gap-2 mb-3">
-                      <Clock size={20} className="text-slate-600" />
-                      <p className="text-xs font-bold text-slate-600 uppercase tracking-wider">
-                        Despesas Previstas
-                      </p>
-                    </div>
-                    <p className="text-2xl font-black text-slate-700">
-                      {formatCurrency(monthDespesasPrevistas)}
-                    </p>
-                  </div>
-
-                  <div className="md:col-span-3 bg-indigo-50 border border-indigo-200 p-4 rounded-xl flex flex-col sm:flex-row sm:items-center justify-between gap-2 shadow-sm">
-                    <div className="flex items-center gap-2">
-                      <RefreshCw size={20} className="text-indigo-600" />
-                      <div>
-                        <p className="text-xs font-bold text-indigo-700 uppercase tracking-wider">
-                          Renegociados / Abater
-                        </p>
-                        <p className="text-xs text-indigo-600">
-                          Dívidas renegociadas ou para abater no período (não computadas como saída de caixa)
-                        </p>
-                      </div>
-                    </div>
-                    <p className="text-2xl font-black text-indigo-700">
-                      {formatCurrency(monthRenegociados)}
-                    </p>
-                  </div>
-                </div>
-
-                <div className="border-t pt-6 print:hidden">
-                  <h3 className="text-lg font-bold text-slate-800 mb-4">
-                    Registrar Movimentação (Admin)
-                  </h3>
-                  <form
-                    onSubmit={handleAddRetirada}
-                    className="flex flex-wrap gap-4 items-end"
-                  >
-                    <div className="w-48">
-                      <label className="block text-sm font-medium text-slate-700 mb-1">
-                        Tipo
-                      </label>
-                      <select
-                        value={newRetirada.tipo}
-                        onChange={(e) =>
-                          setNewRetirada({
-                            ...newRetirada,
-                            tipo: e.target.value,
-                          })
-                        }
-                        className="w-full px-4 py-2 border border-slate-300 rounded-lg focus:ring-2 focus:ring-yellow-500 outline-none bg-white"
-                      >
-                        <option value="retirada">Despesa Efetivada</option>
-                        <option value="despesa_prevista">
-                          Despesa Prevista
-                        </option>
-                        <option value="despesa_fixa">Despesa Fixa</option>
-                        <option value="aporte">Aporte (Entrada)</option>
-                      </select>
-                    </div>
-                    <div className="flex-1 min-w-[200px]">
-                      <label className="block text-sm font-medium text-slate-700 mb-1">
-                        Descrição
-                      </label>
-                      <input
-                        type="text"
-                        value={newRetirada.descricao}
-                        onChange={(e) =>
-                          setNewRetirada({
-                            ...newRetirada,
-                            descricao: e.target.value,
-                          })
-                        }
-                        placeholder={
-                          newRetirada.tipo === "aporte"
-                            ? "Ex: Investimento inicial, Aporte dos sócios..."
-                            : "Ex: Pagamento de contas, Retirada de lucro..."
-                        }
-                        className="w-full px-4 py-2 border border-slate-300 rounded-lg focus:ring-2 focus:ring-yellow-500 outline-none"
-                        required
-                      />
-                    </div>
-                    <div className="w-40">
-                      <label className="block text-sm font-medium text-slate-700 mb-1">
-                        Valor (R$)
-                      </label>
-                      <input
-                        type="number"
-                        step="0.01"
-                        value={newRetirada.valor}
-                        onChange={(e) =>
-                          setNewRetirada({
-                            ...newRetirada,
-                            valor: e.target.value,
-                          })
-                        }
-                        className="w-full px-4 py-2 border border-slate-300 rounded-lg focus:ring-2 focus:ring-yellow-500 outline-none"
-                        required
-                      />
-                    </div>
-                    <div className="w-40">
-                      <label className="block text-sm font-medium text-slate-700 mb-1">
-                        Data
-                      </label>
-                      <input
-                        type="date"
-                        value={newRetirada.data}
-                        onChange={(e) =>
-                          setNewRetirada({
-                            ...newRetirada,
-                            data: e.target.value,
-                          })
-                        }
-                        className="w-full px-4 py-2 border border-slate-300 rounded-lg focus:ring-2 focus:ring-yellow-500 outline-none"
-                        required
-                      />
-                    </div>
-                    <button
-                      type="submit"
-                      className={`flex items-center gap-2 text-white px-6 py-2 rounded-lg transition-colors font-medium h-[42px] ${newRetirada.tipo === "aporte" ? "bg-emerald-600 hover:bg-emerald-700" : "bg-slate-800 hover:bg-slate-700"}`}
-                    >
-                      <Plus size={20} />
-                      Registrar
-                    </button>
-                  </form>
-                </div>
-              </div>
-
-              <Suspense fallback={<div className="py-6 text-center text-xs text-slate-400">Carregando gráfico...</div>}>
-                <DelinquencyEvolutionChart
-                  clients={clients}
-                  taxaAtrasoDia={adminSettings.taxaAtrasoDia}
-                />
-              </Suspense>
-
-              <div className="bg-white rounded-2xl shadow-xl p-6">
-                <h3 className="text-lg font-bold text-slate-800 mb-4">
-                  Histórico de Movimentações (
-                  {fluxoMonth === "all"
-                    ? fluxoYear
-                    : `${fluxoMonth}/${fluxoYear}`}
-                  )
-                </h3>
-                {transactionsWithBalance.filter(
-                  (t: any) =>
-                    (t.data || "").startsWith(fluxoFilter) &&
-                    (fluxoTypeFilter === "all" || t.tipo === fluxoTypeFilter),
-                ).length > 0 ? (
-                  <div className="space-y-6">
-                    {Object.entries(
-                      [...transactionsWithBalance]
-                        .filter(
-                          (t: any) =>
-                            (t.data || "").startsWith(fluxoFilter) &&
-                            (fluxoTypeFilter === "all" ||
-                              t.tipo === fluxoTypeFilter),
-                        )
-                        .sort((a: any, b: any) => {
-                          const dateA = new Date(a.data).getTime();
-                          const dateB = new Date(b.data).getTime();
-                          if (dateA !== dateB) return dateA - dateB;
-                          const descA = a.descricao || "";
-                          const descB = b.descricao || "";
-                          return descA.localeCompare(descB);
-                        })
-                        .reduce((acc: any, t: any) => {
-                          const dateKey = (t.data || "").split("T")[0];
-                          if (!acc[dateKey]) acc[dateKey] = [];
-                          acc[dateKey].push(t);
-                          return acc;
-                        }, {}),
-                    )
-                      .sort(
-                        ([dateA], [dateB]) =>
-                          new Date(dateA).getTime() - new Date(dateB).getTime(),
-                      )
-                      .map(([date, transactions]: [string, any]) => (
-                        <div
-                          key={date}
-                          className="border border-slate-200 rounded-xl overflow-hidden shadow-sm mb-6 last:mb-0"
-                        >
-                          <div className="bg-slate-100 px-4 py-2 border-b border-slate-200 font-bold text-slate-700">
-                            {formatDate(date)}
-                          </div>
-                          <div className="overflow-x-auto">
-                            <table className="w-full text-left border-collapse">
-                              <thead>
-                                <tr className="bg-slate-50 border-b border-slate-200 text-xs">
-                                  <th className="py-2 px-4 font-semibold text-slate-600">
-                                    Tipo
-                                  </th>
-                                  <th className="py-2 px-4 font-semibold text-slate-600">
-                                    Descrição Detalhada
-                                  </th>
-                                  <th className="py-2 px-4 font-semibold text-slate-600 text-right">
-                                    Valor
-                                  </th>
-                                  <th className="py-2 px-4 font-semibold text-slate-600 text-right">
-                                    Saldo
-                                  </th>
-                                  <th className="py-2 px-4 font-semibold text-slate-600 text-center print:hidden">
-                                    Ações
-                                  </th>
-                                </tr>
-                              </thead>
-                              <tbody>
-                                {transactions.map((t: any, idx: number) => (
-                                  <tr
-                                    key={t.id || idx}
-                                    className="border-b border-slate-100 hover:bg-slate-50 transition-colors"
-                                  >
-                                    <td className="py-3 px-4">
-                                      <span
-                                        className={`px-2 py-1 rounded-full text-[10px] uppercase tracking-wider font-bold ${
-                                          t.tipo === "aporte"
-                                            ? "bg-emerald-100 text-emerald-700"
-                                            : t.tipo === "entrada"
-                                              ? "bg-green-100 text-green-700"
-                                              : t.tipo === "entrada_prevista"
-                                                ? "bg-yellow-100 text-yellow-700"
-                                                : t.tipo === "saida"
-                                                  ? "bg-red-100 text-red-700"
-                                                  : t.tipo === "renegociado"
-                                                    ? "bg-indigo-100 text-indigo-700"
-                                                    : t.tipo === "despesa_fixa"
-                                                      ? "bg-purple-100 text-purple-700"
-                                                      : "bg-orange-100 text-orange-700"
-                                        }`}
-                                      >
-                                        {t.tipo === "aporte"
-                                          ? "Aporte"
-                                          : t.tipo === "entrada"
-                                            ? "Entrada"
-                                            : t.tipo === "entrada_prevista"
-                                              ? "Previsto"
-                                              : t.tipo === "saida"
-                                                ? "Saída"
-                                                : t.tipo === "renegociado"
-                                                  ? "Renegociado"
-                                                  : t.tipo === "despesa_fixa"
-                                                    ? "Despesa Fixa"
-                                                    : "Retirada"}
-                                      </span>
-                                    </td>
-                                    <td className="py-3 px-4">
-                                      <div className="text-slate-800 font-semibold">
-                                        {t.descricao}
-                                      </div>
-                                      <div className="text-xs text-slate-500">
-                                        {t.detalhes}
-                                      </div>
-                                    </td>
-                                    <td
-                                      className={`py-3 px-4 text-right font-bold ${["aporte", "entrada", "entrada_prevista"].includes(t.tipo) ? "text-emerald-600" : t.tipo === "renegociado" ? "text-indigo-600" : "text-rose-600"}`}
-                                    >
-                                      {[
-                                        "aporte",
-                                        "entrada",
-                                        "entrada_prevista",
-                                      ].includes(t.tipo)
-                                        ? "+ "
-                                        : t.tipo === "renegociado"
-                                          ? ""
-                                          : "- "}
-                                      {formatCurrency(t.valor)}
-                                    </td>
-                                    <td className="py-3 px-4 text-right font-medium text-slate-600 bg-slate-50/50">
-                                      {t.tipo === "entrada_prevista" ||
-                                      t.tipo === "renegociado"
-                                        ? "-"
-                                        : formatCurrency(t.saldoApos)}
-                                    </td>
-                                    <td className="py-3 px-4 print:hidden">
-                                      {t.tipo !== "entrada_prevista" && (
-                                        <div className="flex justify-center gap-2">
-                                          <button
-                                            onClick={() =>
-                                              handleEditFluxoItem(t)
-                                            }
-                                            className="p-1.5 text-slate-400 hover:text-blue-600 transition-colors"
-                                            title="Editar / Corrigir"
-                                          >
-                                            <Edit2 size={16} />
-                                          </button>
-                                          <button
-                                            type="button"
-                                            onClick={() =>
-                                              handleDeleteFluxoItem(t)
-                                            }
-                                            className="p-1.5 text-slate-400 hover:text-red-600 transition-colors"
-                                            title="Excluir Lançamento"
-                                          >
-                                            <Trash2 size={16} />
-                                          </button>
-                                        </div>
-                                      )}
-                                    </td>
-                                  </tr>
-                                ))}
-                              </tbody>
-                            </table>
-                          </div>
-                        </div>
-                      ))}
-                  </div>
-                ) : (
-                  <p className="text-slate-500 text-center py-4">
-                    Nenhuma movimentação registrada neste ano.
-                  </p>
-                )}
-              </div>
-            </div>
+            <Suspense fallback={<div className="py-12 text-center text-sm text-slate-400">Carregando fluxo de caixa...</div>}>
+              <AdminFluxoCaixaView
+                clients={clients}
+                taxaAtrasoDia={adminSettings.taxaAtrasoDia}
+                fluxoTypeFilter={fluxoTypeFilter}
+                setFluxoTypeFilter={setFluxoTypeFilter}
+                fluxoMonth={fluxoMonth}
+                setFluxoMonth={setFluxoMonth}
+                fluxoYear={fluxoYear}
+                setFluxoYear={setFluxoYear}
+                fluxoFilter={fluxoFilter}
+                safeStorageSet={safeStorageSet}
+                saldo={saldo}
+                monthEntradas={monthEntradas}
+                monthPendentes={monthPendentes}
+                monthInadimplencia={monthInadimplencia}
+                monthSaidas={monthSaidas}
+                monthRetiradas={monthRetiradas}
+                monthDespesasPrevistas={monthDespesasPrevistas}
+                monthRenegociados={monthRenegociados}
+                newRetirada={newRetirada}
+                setNewRetirada={setNewRetirada}
+                handleAddRetirada={handleAddRetirada}
+                handleExportFluxoPDF={handleExportFluxoPDF}
+                handleEditFluxoItem={handleEditFluxoItem}
+                handleDeleteFluxoItem={handleDeleteFluxoItem}
+                transactionsWithBalance={transactionsWithBalance}
+                formatCurrency={formatCurrency}
+                formatDate={formatDate}
+              />
+            </Suspense>
           )}
 
           {adminTab === "produtos" && (
-            <div className="bg-white rounded-xl shadow-sm border border-slate-200 overflow-hidden">
-              <div className="p-6 border-b border-slate-100 flex justify-between items-center bg-slate-50">
-                <h2 className="text-lg font-bold text-slate-800">
-                  Gerenciar Produtos
-                </h2>
-                <button
-                  onClick={() =>
-                    setEditingProduto({
-                      nome: "",
-                      descricao: "",
-                      preco: "",
-                      precoOferta: "",
-                      imagemUrl: "",
-                    })
-                  }
-                  className="bg-yellow-500 hover:bg-yellow-600 text-white px-4 py-2 rounded-lg font-medium transition-colors"
-                >
-                  Novo Produto
-                </button>
-              </div>
-              <div className="p-6">
-                {produtos.length === 0 ? (
-                  <div className="text-center py-12 text-slate-500 bg-slate-50 rounded-lg border border-dashed border-slate-300">
-                    Nenhum produto cadastrado no momento. Clique em "Novo
-                    Produto" para começar.
-                  </div>
-                ) : (
-                  <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
-                    {produtos.map((p) => (
-                      <div
-                        key={p.id}
-                        className="border border-slate-200 rounded-lg p-4 flex flex-col"
-                      >
-                        {p.imagemUrl && (
-                          <img
-                            src={p.imagemUrl}
-                            alt={p.nome}
-                            className="w-full h-40 object-cover rounded-md mb-4"
-                          />
-                        )}
-                        <h3 className="font-bold text-lg mb-2">{p.nome}</h3>
-                        <p className="text-slate-600 text-sm mb-4 flex-grow">
-                          {p.descricao}
-                        </p>
-                        <div className="flex justify-between items-end mb-4">
-                          <div>
-                            {p.precoOferta ? (
-                              <>
-                                <span className="line-through text-slate-400 text-sm mr-2">
-                                  {formatCurrency(parseFloat(p.preco))}
-                                </span>
-                                <span className="font-bold text-green-600">
-                                  {formatCurrency(parseFloat(p.precoOferta))}
-                                </span>
-                              </>
-                            ) : (
-                              <span className="font-bold text-slate-800">
-                                {formatCurrency(parseFloat(p.preco))}
-                              </span>
-                            )}
-                          </div>
-                        </div>
-                        <div className="flex gap-2 mt-auto">
-                          <button
-                            onClick={() => setEditingProduto(p)}
-                            className="flex-1 border border-slate-300 rounded py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 transition-colors"
-                          >
-                            Editar
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setConfirmModal({
-                                isOpen: true,
-                                title: "Excluir Produto",
-                                message: "Deseja realmente excluir este produto?",
-                                confirmText: "Excluir",
-                                cancelText: "Cancelar",
-                                type: "danger",
-                                onConfirm: async () => {
-                                  setConfirmModal(null);
-                                  try {
-                                    const res = await fetch(
-                                      `/api/produtos/${p.id}`,
-                                      {
-                                        method: "DELETE",
-                                        headers: {
-                                          Authorization: `Bearer ${adminToken}`,
-                                        },
-                                      },
-                                    );
-                                    if (res.ok) fetchProdutos();
-                                  } catch (e) {
-                                    console.error(e);
-                                  }
-                                },
-                              });
-                            }}
-                            className="flex-1 border border-red-200 text-red-600 rounded py-2 text-sm font-medium hover:bg-red-50 transition-colors"
-                          >
-                            Excluir
-                          </button>
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </div>
-
-              {editingProduto && (
-                <div className="fixed inset-0 bg-slate-900/50 backdrop-blur-sm flex items-center justify-center p-4 z-50">
-                  <div className="bg-white rounded-2xl w-full max-w-lg shadow-xl flex flex-col max-h-[90vh]">
-                    <div className="p-6 border-b border-slate-100 flex justify-between items-center">
-                      <h2 className="text-xl font-bold text-slate-800">
-                        {editingProduto.id ? "Editar Produto" : "Novo Produto"}
-                      </h2>
-                      <button
-                        onClick={() => setEditingProduto(null)}
-                        className="text-slate-400 hover:text-slate-600"
-                      >
-                        <X size={24} />
-                      </button>
-                    </div>
-                    <div className="p-6 overflow-y-auto space-y-4">
-                      <div>
-                        <label className="block text-sm font-medium text-slate-700 mb-1">
-                          Nome
-                        </label>
-                        <input
-                          type="text"
-                          value={editingProduto.nome}
-                          onChange={(e) =>
-                            setEditingProduto({
-                              ...editingProduto,
-                              nome: e.target.value,
-                            })
-                          }
-                          className="w-full px-4 py-2 border border-slate-300 rounded-lg focus:ring-2 focus:ring-yellow-500 outline-none"
-                        />
-                      </div>
-                      <div>
-                        <label className="block text-sm font-medium text-slate-700 mb-1">
-                          Descrição
-                        </label>
-                        <textarea
-                          value={editingProduto.descricao}
-                          onChange={(e) =>
-                            setEditingProduto({
-                              ...editingProduto,
-                              descricao: e.target.value,
-                            })
-                          }
-                          className="w-full px-4 py-2 border border-slate-300 rounded-lg focus:ring-2 focus:ring-yellow-500 outline-none"
-                          rows={3}
-                        />
-                      </div>
-                      <div className="grid grid-cols-2 gap-4">
-                        <div>
-                          <label className="block text-sm font-medium text-slate-700 mb-1">
-                            Preço Normal
-                          </label>
-                          <input
-                            type="number"
-                            value={editingProduto.preco}
-                            onChange={(e) =>
-                              setEditingProduto({
-                                ...editingProduto,
-                                preco: e.target.value,
-                              })
-                            }
-                            className="w-full px-4 py-2 border border-slate-300 rounded-lg focus:ring-2 focus:ring-yellow-500 outline-none"
-                          />
-                        </div>
-                        <div>
-                          <label className="block text-sm font-medium text-slate-700 mb-1">
-                            Preço Oferta (Opcional)
-                          </label>
-                          <input
-                            type="number"
-                            value={editingProduto.precoOferta}
-                            onChange={(e) =>
-                              setEditingProduto({
-                                ...editingProduto,
-                                precoOferta: e.target.value,
-                              })
-                            }
-                            className="w-full px-4 py-2 border border-slate-300 rounded-lg focus:ring-2 focus:ring-yellow-500 outline-none"
-                          />
-                        </div>
-                      </div>
-                      <div>
-                        <label className="block text-sm font-medium text-slate-700 mb-2">
-                          Imagem do Produto
-                        </label>
-                        <div className="flex flex-col gap-4">
-                          {editingProduto.imagemUrl && (
-                            <img
-                              src={editingProduto.imagemUrl}
-                              alt="Preview"
-                              className="w-full h-48 object-cover rounded-lg border border-slate-200"
-                            />
-                          )}
-                          <input
-                            type="file"
-                            accept="image/*"
-                            onChange={(e) => {
-                              const file = e.target.files?.[0];
-                              if (file) {
-                                const reader = new FileReader();
-                                reader.onloadend = () => {
-                                  const img = new Image();
-                                  img.onload = () => {
-                                    const canvas =
-                                      document.createElement("canvas");
-                                    let width = img.width;
-                                    let height = img.height;
-                                    const maxDim = 800;
-
-                                    if (width > maxDim || height > maxDim) {
-                                      if (width > height) {
-                                        height = Math.round(
-                                          (height * maxDim) / width,
-                                        );
-                                        width = maxDim;
-                                      } else {
-                                        width = Math.round(
-                                          (width * maxDim) / height,
-                                        );
-                                        height = maxDim;
-                                      }
-                                    }
-
-                                    canvas.width = width;
-                                    canvas.height = height;
-                                    const ctx = canvas.getContext("2d");
-                                    if (ctx) {
-                                      ctx.drawImage(img, 0, 0, width, height);
-                                      const compressedDataUrl =
-                                        canvas.toDataURL("image/jpeg", 0.7);
-                                      setEditingProduto({
-                                        ...editingProduto,
-                                        imagemUrl: compressedDataUrl,
-                                      });
-                                    } else {
-                                      setEditingProduto({
-                                        ...editingProduto,
-                                        imagemUrl: reader.result as string,
-                                      });
-                                    }
-                                  };
-                                  img.src = reader.result as string;
-                                };
-                                reader.readAsDataURL(file);
-                              }
-                            }}
-                            className="w-full px-4 py-2 border border-slate-300 rounded-lg focus:ring-2 focus:ring-yellow-500 outline-none bg-white file:mr-4 file:py-2 file:px-4 file:rounded-full file:border-0 file:text-sm file:font-semibold file:bg-yellow-50 file:text-yellow-700 hover:file:bg-yellow-100"
-                          />
-                        </div>
-                      </div>
-                    </div>
-                    <div className="p-6 border-t border-slate-100 flex justify-end gap-3">
-                      <button
-                        onClick={() => setEditingProduto(null)}
-                        className="px-6 py-2 border border-slate-300 rounded-lg text-slate-700 font-medium"
-                      >
-                        Cancelar
-                      </button>
-                      <button
-                        type="button"
-                        disabled={isSavingProduto}
-                        onClick={async () => {
-                          if (isSavingProduto) return;
-                          setIsSavingProduto(true);
-                          try {
-                            const method = editingProduto.id ? "PUT" : "POST";
-                            const url = editingProduto.id
-                              ? `/api/produtos/${editingProduto.id}`
-                              : "/api/produtos";
-                            const res = await fetch(url, {
-                              method,
-                              headers: {
-                                "Content-Type": "application/json",
-                                Authorization: `Bearer ${adminToken}`,
-                              },
-                              cache: "no-store",
-                              body: JSON.stringify(editingProduto),
-                            });
-                            if (res.ok) {
-                              setEditingProduto(null);
-                              await fetchProdutos(true);
-                              toast.success("Produto salvo com sucesso!");
-                            } else {
-                              const errorData = await res
-                                .json()
-                                .catch(() => ({}));
-                              toast.error(
-                                "Erro ao salvar produto: " +
-                                  (errorData.error || res.statusText),
-                              );
-                            }
-                          } catch (e: any) {
-                            console.error(e);
-                            toast.error(
-                              "Erro de conexão ao salvar produto: " +
-                                (e.message || "Erro desconhecido"),
-                            );
-                          } finally {
-                            setIsSavingProduto(false);
-                          }
-                        }}
-                        className="px-6 py-2 bg-yellow-500 hover:bg-yellow-600 disabled:opacity-50 text-white rounded-lg font-medium transition-colors"
-                      >
-                        {isSavingProduto ? "Salvando..." : "Salvar"}
-                      </button>
-                    </div>
-                  </div>
-                </div>
-              )}
-            </div>
+            <Suspense fallback={<div className="py-12 text-center text-sm text-slate-400">Carregando produtos...</div>}>
+              <AdminProdutosView
+                produtos={produtos}
+                editingProduto={editingProduto}
+                setEditingProduto={setEditingProduto}
+                isSavingProduto={isSavingProduto}
+                setIsSavingProduto={setIsSavingProduto}
+                adminToken={adminToken}
+                fetchProdutos={fetchProdutos}
+                setConfirmModal={setConfirmModal}
+                formatCurrency={formatCurrency}
+              />
+            </Suspense>
           )}
           {adminTab === "mensagens" && (
             <div className="bg-white rounded-2xl shadow-xl p-6 mb-8 flex flex-col md:flex-row gap-6 h-[600px]">

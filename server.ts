@@ -5,13 +5,22 @@ import admin from "firebase-admin";
 import { ZipArchive } from "archiver";
 import fs, { readFileSync, existsSync } from "fs";
 import crypto from "crypto";
-import dns from "dns/promises";
-import net from "net";
 import dotenv from 'dotenv';
 import * as webpush from "web-push";
 import { isCloudSqlConfigured } from './src/db/index.ts';
 import { createCloudSqlDbAdapter, makePgIncrement } from './src/db/pgStoreAdapter.ts';
 import { requireAuth, AuthRequest } from './src/middleware/auth.ts';
+import {
+  safeEqualStrings,
+  extractBearerToken,
+  escapeHtml,
+  validateExternalWebhookUrl,
+  sanitizeForFirestore,
+} from './server/lib/securityHelpers.ts';
+import { createRateLimiter } from './server/lib/rateLimiters.ts';
+import { registerAdminTransactionsRoutes, AdminTransactionRecord } from './server/routes/adminTransactions.ts';
+import { registerProdutosRoutes } from './server/routes/produtos.ts';
+import { registerPushRoutes } from './server/routes/push.ts';
 import {
   DEFAULT_WHATSAPP_TEMPLATES,
   DEFAULT_AUTO_SCHEDULE_CONFIG,
@@ -138,6 +147,7 @@ const loadData = () => {
       { id: "mock10", nome: "Consórcio de Imóveis", descricao: "A forma mais econômica de planejar a compra da sua casa própria.", preco: "150000", imagemUrl: "" }
     ],
     mockClients: [],
+    mockAdminTransactions: [],
     mockSettings: null,
     mockScheduleLogs: [],
     mockPushSubscriptions: [],
@@ -154,6 +164,9 @@ const saveData = (data: any) => {
 let appData = loadData();
 let mockProdutos = appData.mockProdutos || [];
 let mockClients = appData.mockClients || [];
+let mockAdminTransactions: AdminTransactionRecord[] = Array.isArray(appData.mockAdminTransactions)
+  ? appData.mockAdminTransactions
+  : [];
 let mockSettings: any = appData.mockSettings || null;
 let mockScheduleLogs: ScheduledWhatsAppNotification[] = Array.isArray(appData.mockScheduleLogs)
   ? appData.mockScheduleLogs
@@ -175,6 +188,7 @@ const syncData = () => {
   saveData({
     mockProdutos,
     mockClients,
+    mockAdminTransactions,
     mockSettings,
     mockScheduleLogs,
     mockPushSubscriptions,
@@ -376,11 +390,7 @@ async function ensurePersistentSessionSecret(): Promise<void> {
   }
 }
 
-const safeEqualStrings = (a: string, b: string): boolean => {
-  const digestA = crypto.createHash("sha256").update(String(a || "")).digest();
-  const digestB = crypto.createHash("sha256").update(String(b || "")).digest();
-  return crypto.timingSafeEqual(digestA, digestB);
-};
+
 
 const issueAdminSessionToken = (): string => {
   if (ENV_ADMIN_TOKEN) return ENV_ADMIN_TOKEN;
@@ -471,7 +481,7 @@ const loadStoredAdminCredential = async (): Promise<StoredAdminCredential | null
     const docSnap = await getDoc(doc(db, "admin_settings", "1"));
     const cred = docSnap.exists() ? docSnap.data()?.adminCredential : null;
     cachedAdminCredential = cred?.salt && cred?.hash ? cred : null;
-    return cachedAdminCredential;
+    return cachedAdminCredential ?? null;
   } catch {
     return cachedAdminCredential ?? null;
   }
@@ -535,12 +545,7 @@ const verifyClientSessionToken = (token: string): { clientId: string; cpf: strin
   }
 };
 
-const extractBearerToken = (req: any): string => {
-  const authHeader = req.headers?.authorization || req.headers?.Authorization;
-  if (typeof authHeader !== "string") return "";
-  const match = authHeader.match(/^Bearer\s+(.+)$/i);
-  return match ? match[1].trim() : "";
-};
+
 
 const isAdminRequest = (req: any): boolean => {
   const token = extractBearerToken(req);
@@ -567,116 +572,7 @@ const requireAdmin = (req: any, res: any, next: any) => {
   }
 };
 
-const escapeHtml = (value: unknown): string => {
-  return String(value ?? "")
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&#39;");
-};
 
-const isPrivateOrLocalIPv4 = (ip: string): boolean => {
-  const parts = ip.split(".").map((p) => Number(p));
-  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
-    return true;
-  }
-  const [a, b] = parts;
-  if (a === 0) return true; // 0.0.0.0/8
-  if (a === 10) return true; // 10.0.0.0/8
-  if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10
-  if (a === 127) return true; // 127.0.0.0/8 loopback
-  if (a === 169 && b === 254) return true; // 169.254.0.0/16 link-local / metadata
-  if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12
-  if (a === 192 && b === 0 && parts[2] === 0) return true; // 192.0.0.0/24
-  if (a === 192 && b === 168) return true; // 192.168.0.0/16
-  if (a >= 224) return true; // multicast / reserved
-  return false;
-};
-
-const isDisallowedIpAddress = (ipRaw: string): boolean => {
-  const ip = String(ipRaw || "").trim().toLowerCase();
-  if (!ip) return true;
-  if (net.isIPv4(ip)) {
-    return isPrivateOrLocalIPv4(ip);
-  }
-  if (net.isIPv6(ip)) {
-    const cleanIp = ip.split("%")[0];
-    if (cleanIp === "::" || cleanIp === "::1") return true;
-    if (cleanIp.startsWith("::ffff:")) {
-      const mappedV4 = cleanIp.slice(7);
-      if (net.isIPv4(mappedV4)) return isPrivateOrLocalIPv4(mappedV4);
-    }
-    if (/^(fc|fd)[0-9a-f]{2}:/i.test(cleanIp)) return true; // ULA fc00::/7
-    if (/^fe[89ab][0-9a-f]:/i.test(cleanIp)) return true; // Link-local fe80::/10
-    if (/^ff[0-9a-f]{2}:/i.test(cleanIp)) return true; // Multicast ff00::/8
-    return false;
-  }
-  return true;
-};
-
-const validateExternalWebhookUrl = async (
-  rawUrl: string,
-): Promise<{ ok: boolean; parsedUrl?: URL; error?: string }> => {
-  if (!rawUrl || typeof rawUrl !== "string") {
-    return { ok: false, error: "URL do Webhook/API inválida ou não configurada." };
-  }
-  let parsed: URL;
-  try {
-    parsed = new URL(rawUrl.trim());
-  } catch {
-    return { ok: false, error: "Formato de URL inválido para o Webhook." };
-  }
-  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-    return { ok: false, error: "O Webhook deve utilizar protocolo HTTP ou HTTPS." };
-  }
-  if (parsed.username || parsed.password) {
-    return { ok: false, error: "A URL do Webhook não pode conter credenciais embutidas." };
-  }
-  const hostname = parsed.hostname.replace(/^\[|\]$/g, "").toLowerCase();
-  if (
-    !hostname ||
-    hostname === "localhost" ||
-    hostname.endsWith(".localhost") ||
-    hostname.endsWith(".local") ||
-    hostname.endsWith(".internal") ||
-    hostname === "metadata.google.internal"
-  ) {
-    return { ok: false, error: "Endereços locais ou internos não são permitidos como Webhook." };
-  }
-  if (net.isIP(hostname)) {
-    if (isDisallowedIpAddress(hostname)) {
-      return { ok: false, error: "Endereços IP privados, locais ou reservados não são permitidos." };
-    }
-    return { ok: true, parsedUrl: parsed };
-  }
-  try {
-    const records = await dns.lookup(hostname, { all: true });
-    if (!records || records.length === 0) {
-      return { ok: false, error: "Não foi possível resolver o domínio do Webhook." };
-    }
-    if (records.some((r) => isDisallowedIpAddress(r.address))) {
-      return { ok: false, error: "O domínio do Webhook resolve para um endereço interno não permitido." };
-    }
-  } catch {
-    return { ok: false, error: "Domínio do Webhook inacessível ou inválido." };
-  }
-  return { ok: true, parsedUrl: parsed };
-};
-
-
-function sanitizeForFirestore(obj: any): any {
-  if (obj === undefined) return null;
-  if (typeof obj !== 'object' || obj === null) return obj;
-  if (Array.isArray(obj)) return obj.map(sanitizeForFirestore);
-  const result: any = {};
-  for (const key of Object.keys(obj)) {
-    if (obj[key] !== undefined) {
-      result[key] = sanitizeForFirestore(obj[key]);
-    }
-  }
-  return result;
-}
 
 const app = express();
 app.disable("x-powered-by");
@@ -693,59 +589,7 @@ app.use((_req, res, next) => {
   next();
 });
 
-// Lightweight in-memory sliding-window rate limiter
-type RateBucket = { count: number; resetAt: number };
-const rateLimitStores = new Map<string, Map<string, RateBucket>>();
 
-const getClientIpKey = (req: any): string => {
-  const xff = req.headers?.["x-forwarded-for"];
-  if (typeof xff === "string" && xff.trim()) {
-    return xff.split(",")[0].trim().slice(0, 80);
-  }
-  return String(req.ip || req.socket?.remoteAddress || "unknown").slice(0, 80);
-};
-
-const createRateLimiter = (opts: {
-  keyPrefix: string;
-  windowMs: number;
-  maxRequests: number;
-  message: string;
-  skip?: (req: any) => boolean;
-}) => {
-  const store = new Map<string, RateBucket>();
-  rateLimitStores.set(opts.keyPrefix, store);
-
-  return (req: any, res: any, next: any) => {
-    if (opts.skip && opts.skip(req)) return next();
-    const now = Date.now();
-    const ip = getClientIpKey(req);
-    const existing = store.get(ip);
-    if (!existing || existing.resetAt <= now) {
-      store.set(ip, { count: 1, resetAt: now + opts.windowMs });
-      return next();
-    }
-    existing.count += 1;
-    if (existing.count > opts.maxRequests) {
-      const retryAfterSec = Math.max(1, Math.ceil((existing.resetAt - now) / 1000));
-      res.setHeader("Retry-After", String(retryAfterSec));
-      return res.status(429).json({
-        error: opts.message,
-        code: "RATE_LIMIT_EXCEEDED",
-        retryAfterSec,
-      });
-    }
-    return next();
-  };
-};
-
-setInterval(() => {
-  const now = Date.now();
-  for (const store of rateLimitStores.values()) {
-    for (const [key, bucket] of store.entries()) {
-      if (bucket.resetAt <= now) store.delete(key);
-    }
-  }
-}, 5 * 60 * 1000).unref();
 
 const adminAuthLimiter = createRateLimiter({
   keyPrefix: "admin_auth",
@@ -913,157 +757,55 @@ const fetchPublicFirestoreSettingsRest = async (): Promise<any | null> => {
   }
 };
 
-app.get("/api/produtos", async (req, res) => {
-  res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
-  try {
-    const forceFresh = req.query.fresh === '1' || req.query.fresh === 'true';
-    const now = Date.now();
-    if (!forceFresh && cachedProdutosList && now - lastProdutosFetchTime < PRODUTOS_CACHE_TTL_MS) {
-      return res.json(cachedProdutosList);
-    }
-    if (!db) {
-      const restProdutos = await fetchPublicFirestoreProdutosRest();
-      const resultProdutos = restProdutos || mockProdutos;
-      cachedProdutosList = resultProdutos;
-      lastKnownProdutosList = resultProdutos;
-      lastProdutosFetchTime = now;
-      return res.json(resultProdutos);
-    }
-    const querySnapshot = await db.collection("produtos").get();
-    let produtos = querySnapshot.docs.map((doc: any) => ({ ...doc.data(), id: doc.id }));
-    if (db?.isCloudSql && produtos.length === 0) {
-      const restProdutos = await fetchPublicFirestoreProdutosRest();
-      if (Array.isArray(restProdutos) && restProdutos.length > 0) {
-        const seeded: any[] = [];
-        for (const item of restProdutos) {
-          const itemId = String(item.id || crypto.randomUUID());
-          const payload = {
-            nome: String(item.nome || ''),
-            descricao: String(item.descricao || ''),
-            preco: String(item.preco ?? ''),
-            precoOferta: String(item.precoOferta ?? ''),
-            imagemUrl: String(item.imagemUrl || ''),
-          };
-          await setDoc(doc(db, "produtos", itemId), payload).catch(() => {});
-          seeded.push({ id: itemId, ...payload });
-        }
-        if (seeded.length > 0) {
-          produtos = seeded;
-        }
-      }
-    }
-    cachedProdutosList = produtos;
-    lastKnownProdutosList = produtos;
+registerProdutosRoutes(app, {
+  getDb: () => db,
+  getStorage: () => storage,
+  clearStorage: () => {
+    storage = null;
+  },
+  requireAdmin,
+  collection,
+  doc,
+  setDoc,
+  addDoc,
+  updateDoc,
+  ref,
+  uploadString,
+  getDownloadURL,
+  getMockProdutos: () => mockProdutos,
+  setMockProdutos: (next) => {
+    mockProdutos = next;
+  },
+  syncData,
+  fetchPublicFirestoreProdutosRest,
+  getCachedProdutos: () => ({
+    list: cachedProdutosList,
+    lastKnown: lastKnownProdutosList,
+    lastFetchTime: lastProdutosFetchTime,
+    ttlMs: PRODUTOS_CACHE_TTL_MS,
+  }),
+  setCachedProdutos: (list, now) => {
+    cachedProdutosList = list;
+    lastKnownProdutosList = list;
     lastProdutosFetchTime = now;
-    res.json(produtos);
-  } catch (error) {
-    console.error("Error fetching produtos:", error);
-    if (lastKnownProdutosList) {
-      return res.json(lastKnownProdutosList);
-    }
-    if (Array.isArray(mockProdutos) && mockProdutos.length > 0) {
-      return res.json(mockProdutos);
-    }
-    res.status(500).json({ error: "Falha ao buscar produtos" });
-  }
+  },
+  invalidateProdutosCache,
 });
 
-app.post("/api/produtos", requireAdmin, async (req, res) => {
-  try {
-    const produto = { ...(req.body || {}) };
-    
-    if (!db) {
-      const p = { id: Date.now().toString(), ...produto };
-      mockProdutos.push(p);
-      syncData();
-      invalidateProdutosCache();
-      return res.json(p);
-    }
-    
-    if (storage && produto.imagemUrl && produto.imagemUrl.startsWith('data:')) {
-      try {
-        const fileRef = ref(storage, `produtos/${Date.now()}_imagem`);
-        await uploadString(fileRef, produto.imagemUrl, 'data_url');
-        produto.imagemUrl = await getDownloadURL(fileRef);
-      } catch (e: any) {
-        if (e?.code === 404 || String(e?.message || '').includes('does not exist')) {
-          storage = null;
-        } else {
-          console.warn("Storage upload skipped for produto image:", e?.message || e);
-        }
-      }
-    }
-
-    const docRef = await addDoc(collection(db, "produtos"), produto);
-    invalidateProdutosCache();
-    res.json({ id: docRef.id, ...produto });
-  } catch (error) {
-    console.error("Error adding produto:", error);
-    res.status(500).json({ error: "Falha ao adicionar produto" });
-  }
-});
-
-app.put("/api/produtos/:id", requireAdmin, async (req, res) => {
-  try {
-    const { id } = req.params;
-    if (!id || typeof id !== "string" || id.includes("/") || id.length > 128) {
-      return res.status(400).json({ error: "ID de produto inválido" });
-    }
-    const produto = { ...(req.body || {}) };
-    
-    if (!db) {
-      const idx = mockProdutos.findIndex(p => p.id === id);
-      if (idx === -1) {
-        return res.status(404).json({ error: "Produto não encontrado" });
-      }
-      mockProdutos[idx] = { ...mockProdutos[idx], ...produto, id };
-      syncData();
-      invalidateProdutosCache();
-      return res.json(mockProdutos[idx]);
-    }
-    
-    if (storage && produto.imagemUrl && produto.imagemUrl.startsWith('data:')) {
-      try {
-        const fileRef = ref(storage, `produtos/${Date.now()}_imagem`);
-        await uploadString(fileRef, produto.imagemUrl, 'data_url');
-        produto.imagemUrl = await getDownloadURL(fileRef);
-      } catch (e: any) {
-        if (e?.code === 404 || String(e?.message || '').includes('does not exist')) {
-          storage = null;
-        } else {
-          console.warn("Storage upload skipped for produto image:", e?.message || e);
-        }
-      }
-    }
-
-    await updateDoc(doc(db, "produtos", id), produto);
-    invalidateProdutosCache();
-    res.json({ id, ...produto });
-  } catch (error) {
-    console.error("Error updating produto:", error);
-    res.status(500).json({ error: "Falha ao atualizar produto" });
-  }
-});
-
-app.delete("/api/produtos/:id", requireAdmin, async (req, res) => {
-  try {
-    const { id } = req.params;
-    if (!id || typeof id !== "string" || id.includes("/") || id.length > 128) {
-      return res.status(400).json({ error: "ID de produto inválido" });
-    }
-    if (!db) {
-      mockProdutos = mockProdutos.filter(p => p.id !== id);
-      syncData();
-      invalidateProdutosCache();
-      return res.json({ success: true });
-    }
-    await db.collection("produtos").doc(id).delete();
-    invalidateProdutosCache();
-    res.json({ success: true });
-  } catch (error) {
-    console.error("Error deleting produto:", error);
-    res.status(500).json({ error: "Falha ao excluir produto" });
-  }
+registerAdminTransactionsRoutes(app, {
+  getDb: () => db,
+  requireAdmin,
+  doc,
+  getDoc,
+  setDoc,
+  sanitizeForFirestore,
+  getMockAdminTransactions: () => mockAdminTransactions,
+  setMockAdminTransactions: (next) => {
+    mockAdminTransactions = next;
+  },
+  getMockClients: () => mockClients,
+  syncData,
+  broadcastUpdate: (type, payload) => broadcastUpdate(type, payload),
 });
 // Server-Sent Events for Real-time Updates (scoped by role)
 type SseClientEntry = {
@@ -2328,7 +2070,7 @@ app.get("/api/clients/:id", async (req, res) => {
 });
 
 async function processClientFiles(client: any) {
-  const arraysToProcess = [];
+  const arraysToProcess: any[][] = [];
   if (client.arquivos && Array.isArray(client.arquivos)) arraysToProcess.push(client.arquivos);
   if (client.dados && client.dados.arquivos && Array.isArray(client.dados.arquivos)) arraysToProcess.push(client.dados.arquivos);
   
@@ -4261,6 +4003,7 @@ app.get("/api/backup", requireAdmin, async (req, res) => {
 
     if (!db) {
       dbData.clients = mockClients.map((c) => mergeClientDocData(c.id, c));
+      dbData.admin_transactions = mockAdminTransactions;
       dbData.produtos = mockProdutos;
       dbData.chats = Object.entries(mockChats).map(([id, entry]) => ({
         id,
@@ -6539,218 +6282,34 @@ const runPaymentReminderPushCheck = async (options: {
   }
 };
 
-app.get("/api/push/status", requireAdmin, async (req, res) => {
-  res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
-  try {
-    const vapid = await ensureVapidKeys();
-    const settings = await loadServerSettings();
-    const subs = await loadPushSubscriptionsFromStore();
-    const quietHoursConfig = normalizeQuietHoursConfig(settings.quietHoursConfig);
-    const businessHoursConfig = normalizeBusinessHoursConfig(settings.businessHoursConfig);
-    const nowHHMM = getBrazilTimeHHMM();
-    const dayOfWeek = getBrazilDayOfWeek();
-    res.json({
-      supported: true,
-      publicKey: vapid.publicKey,
-      config: normalizePushConfig(settings.pushConfig),
-      quietHoursConfig,
-      quietHoursActive: isTimeInQuietWindow(quietHoursConfig, nowHHMM),
-      businessHoursConfig,
-      businessHoursOpen: isWithinBusinessHours(businessHoursConfig, nowHHMM, dayOfWeek),
-      subscriptionCount: subs.length,
-      subscriptions: subs.map((s) => ({
-        id: s.id,
-        endpoint: s.endpoint,
-        deviceLabel: s.deviceLabel,
-        createdAt: s.createdAt,
-        lastSuccessAt: s.lastSuccessAt,
-      })),
-    });
-  } catch (error: any) {
-    console.error("Error fetching push status:", error);
-    res.status(500).json({ error: "Falha ao carregar status das notificações push" });
-  }
-});
-
-app.post("/api/push/subscribe", requireAdmin, async (req, res) => {
-  try {
-    const { subscription, deviceLabel } = req.body || {};
-    let isValidEndpoint = false;
-    if (subscription && typeof subscription.endpoint === "string") {
-      try {
-        const parsedEndpoint = new URL(subscription.endpoint);
-        isValidEndpoint = parsedEndpoint.protocol === "https:" || parsedEndpoint.protocol === "http:";
-      } catch {
-        isValidEndpoint = false;
-      }
-    }
-    if (
-      !subscription ||
-      !isValidEndpoint ||
-      !subscription.keys?.p256dh ||
-      !subscription.keys?.auth
-    ) {
-      return res.status(400).json({ error: "Assinatura Web Push inválida." });
-    }
-    const saved = await upsertPushSubscriptionToStore(subscription, String(deviceLabel || "Navegador"));
-    res.json({
-      success: true,
-      subscription: {
-        id: saved.id,
-        endpoint: saved.endpoint,
-        deviceLabel: saved.deviceLabel,
-        createdAt: saved.createdAt,
-        lastSuccessAt: saved.lastSuccessAt,
-      },
-    });
-  } catch (error: any) {
-    console.error("Error saving push subscription:", error);
-    res.status(500).json({ error: "Falha ao registrar dispositivo para notificações push" });
-  }
-});
-
-app.delete("/api/push/subscribe", requireAdmin, async (req, res) => {
-  try {
-    const endpoint = typeof req.body?.endpoint === "string"
-      ? req.body.endpoint
-      : typeof req.query?.endpoint === "string"
-        ? req.query.endpoint
-        : undefined;
-    const id = typeof req.body?.id === "string"
-      ? req.body.id
-      : typeof req.query?.id === "string"
-        ? req.query.id
-        : undefined;
-
-    await deletePushSubscriptionFromStore({ id, endpoint });
-    res.json({ success: true });
-  } catch (error: any) {
-    console.error("Error deleting push subscription:", error);
-    res.status(500).json({ error: "Falha ao remover dispositivo push" });
-  }
-});
-
-app.put("/api/push/config", requireAdmin, async (req, res) => {
-  try {
-    const currentSettings = await loadServerSettings();
-    const merged = normalizePushConfig({
-      ...currentSettings.pushConfig,
-      ...(req.body || {}),
-      lastReminderPushDate: currentSettings.pushConfig?.lastReminderPushDate || "",
-      lastReminderPushAt: currentSettings.pushConfig?.lastReminderPushAt || "",
-      lastDataUpdatePushDate: currentSettings.pushConfig?.lastDataUpdatePushDate || "",
-      lastAlertDispatchDates: {
-        ...(currentSettings.pushConfig?.lastAlertDispatchDates || {}),
-      },
-    });
-    if (!db) {
-      mockSettings = { ...(mockSettings || {}), pushConfig: merged };
-      syncData();
-    } else {
-      await setDoc(
-        doc(db, "admin_settings", "1"),
-        sanitizeForFirestore({ pushConfig: merged }),
-        { merge: true },
-      );
-      invalidateSettingsCache();
-    }
-    broadcastUpdate("UPDATE_SETTINGS");
-    res.json({ success: true, config: merged });
-  } catch (error: any) {
-    console.error("Error updating push config:", error);
-    res.status(500).json({ error: "Falha ao salvar preferências de push" });
-  }
-});
-
-app.post("/api/push/test", requireAdmin, async (req, res) => {
-  try {
-    const onlyEndpoint = typeof req.body?.endpoint === "string" ? req.body.endpoint : undefined;
-    const scenario = req.body?.scenario === "new_client" ? "new_client" : "general";
-
-    const settings = await loadServerSettings();
-    const quietHoursActive = isTimeInQuietWindow(
-      normalizeQuietHoursConfig(settings.quietHoursConfig),
-      getBrazilTimeHHMM(),
-    );
-    const bypassQuietHours = req.body?.bypassQuietHours !== false;
-
-    if (scenario === "new_client") {
-      const sampleName =
-        typeof req.body?.clientName === "string" && req.body.clientName.trim()
-          ? req.body.clientName.trim()
-          : "Cliente Exemplo (Teste)";
-      const sampleCpf =
-        typeof req.body?.cpf === "string" && req.body.cpf.trim()
-          ? req.body.cpf.trim()
-          : "123.456.789-00";
-      const sampleVal = Number(req.body?.valorSolicitado);
-      const valorLabel =
-        Number.isFinite(sampleVal) && sampleVal > 0
-          ? ` • Valor: R$ ${sampleVal.toLocaleString("pt-BR", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
-          : " • Valor: R$ 1.500,00";
-
-      const result = await sendAdminWebPushNotification(
-        {
-          title: "📋 Novo Cadastro Recebido! (Teste)",
-          body: `${sampleName} • CPF: ${sampleCpf}${valorLabel}`,
-          tag: `gm-push-test-new-client-${Date.now()}`,
-          type: "new_client",
-          tab: "clientes",
-          url: "/?view=admin&tab=clientes",
-          requireInteraction: true,
-        },
-        onlyEndpoint,
-        { bypassQuietHours, bypassBusinessHours: true },
-      );
-      return res.json({ success: true, scenario, quietHoursActive, ...result });
-    }
-
-    const result = await sendAdminWebPushNotification(
-      {
-        title: "🔔 Notificação Push Ativa — GM-Empréstimo",
-        body: "Teste concluído! Você receberá novos cadastros e lembretes de pagamento em tempo real, mesmo em segundo plano.",
-        tag: `gm-push-test-${Date.now()}`,
-        type: "test",
-        tab: "configuracoes",
-        url: "/?view=admin&tab=configuracoes",
-        requireInteraction: false,
-      },
-      onlyEndpoint,
-      { bypassQuietHours, bypassBusinessHours: true },
-    );
-    res.json({ success: true, scenario, quietHoursActive, ...result });
-  } catch (error: any) {
-    console.error("Error sending test push:", error);
-    res.status(500).json({ error: error?.message || "Falha ao enviar notificação push de teste" });
-  }
-});
-
-app.post("/api/push/send-reminders-now", requireAdmin, async (req, res) => {
-  try {
-    const force = Boolean(req.body?.force);
-    const bypassBusinessHours = Boolean(req.body?.bypassBusinessHours);
-    const result = await runPaymentReminderPushCheck({
-      trigger: "manual",
-      dateISO: getBrazilTodayISO(),
-      force,
-      bypassBusinessHours,
-    });
-    if ((result as any).blockedByBusinessHours) {
-      return res.status(409).json({
-        success: false,
-        error: (result as any).businessHoursReason || "Disparo bloqueado fora do horário comercial.",
-        ...result,
-      });
-    }
-    res.json({ success: true, ...result });
-  } catch (error: any) {
-    console.error("Error triggering payment reminder push:", error);
-    res.status(500).json({ error: error?.message || "Falha ao disparar lembretes push" });
-  }
-});
-
-app.all("/api/push/send-reminders-now", (_req, res) => {
-  res.status(405).json({ error: "Método não permitido. Utilize POST para disparar lembretes." });
+registerPushRoutes(app, {
+  getDb: () => db,
+  requireAdmin,
+  doc,
+  setDoc,
+  sanitizeForFirestore,
+  getMockSettings: () => mockSettings,
+  setMockSettings: (next) => {
+    mockSettings = next;
+  },
+  syncData,
+  invalidateSettingsCache,
+  broadcastUpdate: (type, payload) => broadcastUpdate(type, payload),
+  ensureVapidKeys,
+  loadServerSettings,
+  loadPushSubscriptionsFromStore,
+  upsertPushSubscriptionToStore,
+  deletePushSubscriptionFromStore,
+  normalizeQuietHoursConfig,
+  normalizeBusinessHoursConfig,
+  normalizePushConfig,
+  isTimeInQuietWindow,
+  isWithinBusinessHours,
+  getBrazilTimeHHMM,
+  getBrazilDayOfWeek,
+  getBrazilTodayISO,
+  sendAdminWebPushNotification,
+  runPaymentReminderPushCheck,
 });
 
 app.get("/api/whatsapp-schedule", requireAdmin, async (req, res) => {

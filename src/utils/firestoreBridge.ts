@@ -31,7 +31,7 @@ function getNativeFetch(): typeof window.fetch {
   if (!capturedNativeFetch) {
     capturedNativeFetch = window.fetch.bind(window);
   }
-  return capturedNativeFetch;
+  return capturedNativeFetch!;
 }
 
 export type BackendEngineType =
